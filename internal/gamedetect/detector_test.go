@@ -173,6 +173,80 @@ func TestExtractGameTagLookalikesAndFuzzyRival(t *testing.T) {
 	}
 }
 
+func TestExtractTagWithFallbackAndCodeSplit(t *testing.T) {
+	cases := []struct {
+		full     string
+		code     string
+		wantTag  string
+		wantCode bool
+	}{
+		{"NOVA #7410", "", "NOVA#7410", false},
+		{"NOVA 7410", "", "NOVA#7410", false},
+		{"NOVA", "#7410", "NOVA#7410", true},
+		{"NOVA", "7410", "NOVA#7410", true},
+		{"NOVA", "t74lO", "NOVA#7410", true},
+		{"NOVA", "# 74 10", "NOVA#7410", true},
+		{"FREE PLAY", "7410", "", false},
+		{"GUEST", "#1234", "", false},
+		{"NOVA", "ab", "", false},
+	}
+	for _, tc := range cases {
+		got, usedCode := extractTagWithFallback(tc.full, tc.code)
+		if got != tc.wantTag || usedCode != tc.wantCode {
+			t.Errorf("extractTagWithFallback(%q, %q) = (%q, %v), want (%q, %v)",
+				tc.full, tc.code, got, usedCode, tc.wantTag, tc.wantCode)
+		}
+	}
+
+	// Build a synthetic 288x35 P1 AMPass crop matching 1080p PIU Phoenix 2:
+	// yellow-green top bar, dark right edge, tall "NAME" glyphs, shorter "#NNNN" glyphs.
+	tagImg := image.NewRGBA(image.Rect(0, 0, 288, 35))
+	fillRect(tagImg, 0, 0, 288, 35, color.RGBA{248, 248, 248, 255})
+	fillRect(tagImg, 0, 0, 288, 6, color.RGBA{185, 225, 45, 255})   // yellow-green top bar
+	fillRect(tagImg, 278, 0, 288, 35, color.RGBA{10, 10, 10, 255})  // dark right border
+	fillRect(tagImg, 80, 10, 140, 30, color.RGBA{25, 25, 25, 255})  // tall "NOVA" (h=20)
+	fillRect(tagImg, 148, 16, 198, 30, color.RGBA{95, 95, 95, 255}) // shorter gray "#7410" (h=14)
+
+	plate, ok := isolateTagPlate(tagImg)
+	if !ok {
+		t.Fatal("expected isolateTagPlate to isolate the white plate")
+	}
+	codeCrop := extractTagCodeCrop(plate)
+	if codeCrop == nil {
+		t.Fatal("expected extractTagCodeCrop to isolate the #NNNN suffix")
+	}
+	if codeCrop.Bounds().Dx() < 40 || codeCrop.Bounds().Dx() > 70 {
+		t.Fatalf("unexpected codeCrop width: %d", codeCrop.Bounds().Dx())
+	}
+
+	// Verify full Detect stitches p1_tag ("NOVA") + p1_tag_code ("#7410").
+	frame := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+	fillSpec(frame, piuPhoenix2Regions.P1Banner, color.RGBA{200, 200, 200, 255})
+	fillSpec(frame, piuPhoenix2Regions.P1Tag, color.RGBA{248, 248, 248, 255})
+	res, err := (piuPhoenix2Detector{}).Detect(context.Background(), frame, mockOCR{texts: map[string]string{
+		"p1_banner":   "[LEGACY] ADVANCED LV.2",
+		"p1_tag":      "NOVA",
+		"p1_tag_code": "#7410",
+		"p2_banner":   "",
+		"p2_tag":      "",
+	}}, true)
+	if err != nil {
+		t.Fatalf("Detect: %v", err)
+	}
+	if !slices.Equal(res.Tags, []string{"NOVA#7410"}) {
+		t.Fatalf("Tags = %v, want [NOVA#7410]", res.Tags)
+	}
+	var sawCodeNote bool
+	for _, r := range res.Regions {
+		if r.Key == "p1_tag" && strings.Contains(r.OCRText, "[code: #7410]") && strings.Contains(r.OCRText, "NOVA#7410") {
+			sawCodeNote = true
+		}
+	}
+	if !sawCodeNote {
+		t.Fatalf("expected p1_tag debug note to show code stitch, got %+v", res.Regions)
+	}
+}
+
 func TestTagsMatch(t *testing.T) {
 	cases := []struct {
 		cfg  string
