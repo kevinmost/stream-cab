@@ -88,9 +88,10 @@ die() {
   exit "${2:-1}"
 }
 
+# Returns non-zero on an unknown option or a missing value.
 parse_args() {
   while [[ $# -gt 0 ]]; do
-    [[ $# -ge 2 ]] || usage
+    [[ $# -ge 2 ]] || return 1
     case "$1" in
       --version) VERSION="$2" ;;
       --host) HOST="$2" ;;
@@ -100,7 +101,7 @@ parse_args() {
       --ca-file) CA_FILE="$2" ;;
       --cert) CERT_SRC="$2" ;;
       --key) KEY_SRC="$2" ;;
-      *) usage ;;
+      *) return 1 ;;
     esac
     shift 2
   done
@@ -151,15 +152,36 @@ unit_running() {
   esac
 }
 
+delete_secret() { # path
+  if [[ -n "$1" && -f "$1" && ! -L "$1" ]] && ! is_live_path "$1"; then
+    rm -f -- "$1" || echo "WARN: Could not delete $1." >&2
+  fi
+}
+
+# For a command line that could not be parsed: deletes every file named as --env or --key anywhere
+# in it. The launcher leaves stage directories alone, because a running worker may be using them.
+delete_secrets_in_args() { # mode, arguments...
+  local mode="$1" file
+  shift
+  while [[ $# -gt 0 ]]; do
+    file=""
+    case "$1" in
+      --env | --key) file="${2:-}" ;;
+      --env=* | --key=*) file="${1#*=}" ;;
+    esac
+    shift
+    if [[ "${mode}" == "launch" && "$(realpath -m -- "${file}" 2>/dev/null)" == "${STAGE_PREFIX}"* ]]; then
+      continue
+    fi
+    delete_secret "${file}"
+  done
+}
+
 # Deletes the staged secrets. The launcher leaves them alone while its worker is still running.
 cleanup_staged() {
   unit_running && return 0
-  local file
-  for file in "${ENV_SRC}" "${KEY_SRC}"; do
-    if [[ -n "${file}" && -f "${file}" && ! -L "${file}" ]] && ! is_live_path "${file}"; then
-      rm -f -- "${file}" || echo "WARN: Could not delete ${file}." >&2
-    fi
-  done
+  delete_secret "${ENV_SRC}"
+  delete_secret "${KEY_SRC}"
   if [[ -n "${STAGE}" ]]; then
     rm -rf -- "${STAGE}" || echo "WARN: Could not delete ${STAGE}." >&2
   fi
@@ -422,24 +444,33 @@ wait_for() {
   done
 }
 
-# Returns 0 only if the previous release is restored and healthy (first install: stopped) and
-# Caddy loaded the restored config. A Caddy failure never stops the app from being restored.
+# Returns 0 only if every file is restored, the previous release is healthy (first install: stopped)
+# and Caddy loaded the restored config. A failed step does not stop the later ones, except that
+# Caddy is not reloaded from partly restored Caddy files. The backup is kept if any restore failed.
 rollback() {
-  local previous files_ok=1 app_ok=1 caddy_ok=1
+  local previous app_files_ok=1 caddy_files_ok=1 app_ok=1 caddy_ok=1
   previous="$(previous_release)"
   echo "==> Rolling back..." >&2
-  if ! restore_app_files; then
-    echo "ERROR: Could not restore every file. Backup kept in ${BACKUP}." >&2
+  if [[ ! -d "${BACKUP}" ]]; then
+    echo "ERROR: The backup ${BACKUP} is missing; nothing was restored." >&2
     return 1
   fi
-  if restore_caddy_files; then
-    discard_backup
-  else
-    files_ok=0
+  if ! restore_app_files; then
+    app_files_ok=0
+    echo "ERROR: Could not restore every file. Backup kept in ${BACKUP}." >&2
+  fi
+  if ! restore_caddy_files; then
+    caddy_files_ok=0
     echo "ERROR: Could not restore the Caddy files. Backup kept in ${BACKUP}." >&2
+  fi
+  if ((app_files_ok == 1 && caddy_files_ok == 1)); then
+    discard_backup
   fi
 
   if [[ -z "${previous}" ]]; then
+    # Also cancels a pending automatic restart. The unit may already be gone, which is fine:
+    # the is-active check below decides.
+    systemctl stop "${APP}" 2>/dev/null || echo "==> systemctl stop ${APP}: nothing to stop." >&2
     if systemctl is-active --quiet "${APP}"; then
       app_ok=0
       echo "ERROR: ${APP} is still running after a failed first install." >&2
@@ -452,7 +483,7 @@ rollback() {
     echo "ERROR: Restored ${previous}, but it is not healthy: ${LAST_FAILURE}." >&2
   fi
 
-  ((files_ok == 1)) || return 1
+  ((caddy_files_ok == 1)) || return 1
   if ! load_caddy; then
     caddy_ok=0
     echo "ERROR: Caddy could not be reloaded with the restored config. Check journalctl -u caddy." >&2
@@ -462,7 +493,7 @@ rollback() {
     caddy_ok=0
     echo "ERROR: Restored ${previous}, but it is not healthy: ${LAST_FAILURE}." >&2
   fi
-  ((app_ok == 1 && caddy_ok == 1)) || return 1
+  ((app_files_ok == 1 && app_ok == 1 && caddy_ok == 1)) || return 1
   if [[ -n "${previous}" ]]; then
     echo "==> Restored and verified ${previous}." >&2
   fi
@@ -740,7 +771,10 @@ main() {
     --worker) mode="worker" && shift ;;
     --render-caddyfile) mode="render" && shift ;;
   esac
-  parse_args "$@"
+  if ! parse_args "$@"; then
+    [[ "${mode}" == "render" ]] || delete_secrets_in_args "${mode}" "$@"
+    usage
+  fi
   if [[ "${mode}" == "render" ]]; then
     check_host_and_tls
     render_caddyfile
