@@ -442,13 +442,14 @@ mode_is() { # path under the fake server, octal mode
 }
 # What is said about an install whose staging directory was kept, by what is known about it.
 says_running() {
-  says "An install unit is running: it continues, or rolls back, by itself"
+  says "An install unit is running on the server; it should finish or roll back by itself."
   says "may still be using it"
   never_says "state is not known"
   never_says "No install is running"
 }
 says_interrupted() {
-  says "No install is running, but an interrupted install will be undone by the next deploy."
+  says "No install is running, but one was interrupted. The next deploy will try to undo it; if it cannot, it will say how to repair it by hand."
+  never_says "will be undone"
   never_says "may still be using"
   never_says "by itself"
   never_says "may still be running"
@@ -639,7 +640,10 @@ not_installed
 new_case "key creation fails without a key"
 deploy CREATE_FAIL=1
 status_is 1
-says "Nothing was deleted"
+says "No Google key was deleted."
+never_says "Nothing was deleted"
+says "gcloud reported an error while creating the key"
+never_says "could not create the key"
 not_called 'keys delete'
 not_installed
 
@@ -670,6 +674,7 @@ server_key_is abc123
 new_case "drop before the key was installed"
 deploy "SSH_FAIL=ln '/etc/stream-cab"
 status_is 1
+says "Installing the new key on the server did not report success"
 says "The new key (ID abc123) was deleted"
 new_key_deleted
 server_key_absent
@@ -680,6 +685,7 @@ ETC_MAY_CHANGE=1 # the temporary key cannot be removed
 deploy "SSH_FAIL=ln '/etc/stream-cab" SSH_DEAD=1
 status_is 1
 says "new Google key (ID abc123) was KEPT"
+says "could not be checked"
 says "keys delete abc123"
 says "keys list"
 new_key_kept
@@ -791,7 +797,8 @@ deleted_after 130
 new_case "INT during key creation, before there is a key"
 interrupt INT BLOCK_GCLOUD=create-none
 status_is 130
-says "Cannot tell whether a new Google key was created, or its ID. Nothing was deleted."
+says "Cannot tell whether a new Google key was created, or its ID. No Google key was deleted."
+never_says "Nothing was deleted"
 says "keys list"
 not_called 'keys delete'
 no_temp_key
@@ -801,7 +808,8 @@ new_case "INT before there is a key, then the server is unreachable"
 ETC_MAY_CHANGE=1 # the temporary file cannot be removed
 interrupt INT BLOCK_GCLOUD=create-none SSH_DEAD=1
 status_is 130
-says "could not be checked and the new key's ID is unknown. Nothing was deleted."
+says "could not be checked and the new key's ID is unknown. No Google key was deleted."
+never_says "Nothing was deleted"
 temp_keys=("${CASE}"/server/etc/stream-cab/.gcp.json.*)
 [[ -f "${temp_keys[0]}" ]] || fail "no temporary file on the server"
 says "rm -f /etc/stream-cab/${temp_keys[0]##*/}'"
@@ -817,6 +825,7 @@ ETC_MAY_CHANGE=1
 interrupt INT "BLOCK_SSH=ln '/etc/stream-cab" BLOCK_WHEN=before SSH_DEAD=1
 status_is 130
 says "new Google key (ID abc123) was KEPT"
+says "could not be checked"
 says "rm -f /etc/stream-cab/.gcp.json."
 new_key_kept
 
@@ -901,7 +910,8 @@ bad_key "failed its checks"
 
 new_case "existing key revoked"
 server_key "" dead99
-bad_key "is no longer listed"
+bad_key "is not listed"
+never_says "no longer listed"
 
 new_case "existing key disabled"
 server_key
@@ -945,7 +955,8 @@ new_case "SSH lost during the existing-key check"
 server_key
 deploy "SSH_FAIL=python3 -I -c"
 status_is 1
-says "Lost the SSH connection while checking the server's Google key."
+says "SSH returned status 255 while checking the server's Google key: the connection failed, or the check was killed on the server."
+never_says "Lost the SSH connection"
 not_installed
 
 new_case "bash -x with an existing key"
@@ -1026,24 +1037,54 @@ kept_after_exit_1() { # name, message, VAR=value
   staging_kept
 }
 for state in active activating deactivating; do
-  kept_after_exit_1 "${state} unit" "an install unit is still running" "UNIT_ACTIVE=${state}"
+  kept_after_exit_1 "${state} unit" "install.sh ended with status 1, but an install unit is running on the server." "UNIT_ACTIVE=${state}"
   says_running
 done
-kept_after_exit_1 pending "an interrupted install will be undone by the next deploy"
+kept_after_exit_1 pending "install.sh ended with status 1, and an interrupted install is on the server."
+never_says "left an install part way"
 says_interrupted
 kept_after_exit_1 "check fails" "checking whether it is still running failed" UNIT_CHECK_FAIL=1
 says_unknown
 
+says_nothing_changed_by_install() {
+  says "$1"
+  never_says "nothing was changed"
+  never_says "Nothing was changed"
+}
+rejected="install.sh rejected its arguments and changed nothing."
+locked="Another install is running on the server. install.sh changed nothing;"
 install_exit 2 "rejected its arguments"
+says_nothing_changed_by_install "${rejected}"
 install_exit 3 "previous release was restored"
 install_exit 4 "rollback could not be completed"
+says "or an earlier interrupted install could not be undone."
 install_exit 75 "Another install is running"
+says_nothing_changed_by_install "${locked}"
+
+# On a first deploy this script has installed a key by then, so something on the server did change.
+first_deploy_exit() { # status, message
+  new_case "install.sh exit $1 on a first deploy"
+  deploy "INSTALL_RC=$1"
+  status_is "$1"
+  says_nothing_changed_by_install "$2"
+  new_key_kept
+  server_key_is abc123
+  staging_removed
+}
+first_deploy_exit 2 "${rejected}"
+first_deploy_exit 75 "${locked}"
 
 for knob in INSTALL_RC=255 "SSH_DROP=/install.sh'" INSTALL_RC=137; do
   new_case "install may still be running: ${knob}"
   server_key
   deploy "${knob}"
-  if [[ "${knob}" == INSTALL_RC=137 ]]; then status_is 137; else status_is 255; fi
+  if [[ "${knob}" == INSTALL_RC=137 ]]; then
+    status_is 137
+  else
+    status_is 255
+    says "install.sh ended with status 255: the SSH connection was lost, or the install was killed on the server."
+    never_says "The SSH connection was lost while"
+  fi
   says "was NOT removed"
   says_unknown
   says "/var/log/stream-cab/install-"
@@ -1084,13 +1125,15 @@ new_case "outside check cannot connect"
 server_key
 deploy HUB_VPS_TLS_MODE=acme CURL_FAIL=1
 status_is 5
-says "installed but NOT reachable from outside"
+says "The server is installed, but the check from this computer failed (check the firewall for port 443, the certificate and this computer's network)."
+never_says "NOT reachable"
 
 new_case "outside check sees another version"
 server_key
 deploy HUB_VPS_TLS_MODE=acme CURL_VERSION=old
 status_is 5
-says "did not report version"
+says "The server is installed and /healthz answered, but it did not report version $("${GIT}" -C "${CASE}/repo" rev-parse --short HEAD)."
+never_says "NOT reachable"
 
 if ((FAILED == 0)); then
   echo "PASS  deploy-vps.sh: ${CASES} cases"

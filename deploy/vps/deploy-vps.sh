@@ -15,8 +15,8 @@ umask 077
 #
 # Exit codes: 0 installed; 1 failed here before install.sh ran (a Google key installed by this run
 # stays on the server); 1 2 3 4 75 passed through from install.sh; 5 installed but the check from
-# this computer failed; 255 SSH lost while install.sh ran. Signals HUP, INT, PIPE and TERM exit
-# 129, 130, 141 and 143.
+# this computer failed; 255 SSH lost, or the install killed on the server, while install.sh ran.
+# Signals HUP, INT, PIPE and TERM exit 129, 130, 141 and 143.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -55,11 +55,11 @@ log_command() {
 print_install_status_commands() {
   case "${STAGE_STATE}" in
     running)
-      echo "An install unit is running: it continues, or rolls back, by itself on the server." >&2
+      echo "An install unit is running on the server; it should finish or roll back by itself." >&2
       echo "${REMOTE_STAGE} was NOT removed because the install may still be using it." >&2
       ;;
     interrupted)
-      echo "No install is running, but an interrupted install will be undone by the next deploy." >&2
+      echo "No install is running, but one was interrupted. The next deploy will try to undo it; if it cannot, it will say how to repair it by hand." >&2
       echo "${REMOTE_STAGE} was NOT removed." >&2
       ;;
     *)
@@ -321,7 +321,8 @@ check_existing_key() {
 case \"\$(stat -c %u:%a \"\$f\")\" in 0:600 | 0:400) ;; *) echo 'not owned by root with mode 0600' >&2; exit 10 ;; esac
 python3 -I -c '${VALIDATE_KEY}' \"\$f\" '${SA_EMAIL}' '${PROJECT_ID}' || { echo 'not valid JSON for this service account and project' >&2; exit 10; }")" ||
     status=$?
-  ((status != 255)) || die "Lost the SSH connection while checking the server's Google key."
+  ((status != 255)) ||
+    die "SSH returned status 255 while checking the server's Google key: the connection failed, or the check was killed on the server."
   ((status == 0)) || key_recovery "The server's Google key failed its checks."
 
   keys="$(gcloud iam service-accounts keys list --iam-account="${SA_EMAIL}" --project="${PROJECT_ID}" \
@@ -329,7 +330,7 @@ python3 -I -c '${VALIDATE_KEY}' \"\$f\" '${SA_EMAIL}' '${PROJECT_ID}' || { echo 
     die "Could not list the keys of ${SA_EMAIL}, so the server's key (ID ${key_id}) is unconfirmed. Fix gcloud access and retry."
   state="$(printf '%s\n' "${keys}" | awk -v id="${key_id}" '$1 == id { print (tolower($2) == "true" ? "disabled" : "active") }')"
   [[ "${state}" == "active" ]] ||
-    key_recovery "The server's Google key (ID ${key_id}) is ${state:-no longer listed} for ${SA_EMAIL}."
+    key_recovery "The server's Google key (ID ${key_id}) is ${state:-not listed} for ${SA_EMAIL}."
   echo "==> The server's Google key (ID ${key_id}) is valid."
 }
 
@@ -349,7 +350,7 @@ if [ -e ${LIVE_KEY} ] || [ -L ${LIVE_KEY} ]; then python3 -I -c '${READ_KEY_ID}'
       echo "ERROR: The server could not be checked, so the new Google key (ID ${NEW_KEY_ID}) was KEPT: it may be installed." >&2
       echo "       Compare it with private_key_id in ${LIVE_KEY}; delete it only if they differ." >&2
     else
-      echo "ERROR: The server could not be checked and the new key's ID is unknown. Nothing was deleted." >&2
+      echo "ERROR: The server could not be checked and the new key's ID is unknown. No Google key was deleted." >&2
     fi
     echo "       A temporary key file may remain: ssh root@${VPS_HOST} 'rm -f ${KEY_TEMP}'" >&2
     key_commands "${NEW_KEY_ID}"
@@ -362,7 +363,7 @@ if [ -e ${LIVE_KEY} ] || [ -L ${LIVE_KEY} ]; then python3 -I -c '${READ_KEY_ID}'
   live="$(printf '%s\n' "${state}" | sed -n -e 's/^live \([0-9a-f]\{1,\}\)$/\1/p' -e 's/^live absent$/absent/p')"
   NEW_KEY_ID="${NEW_KEY_ID:-${staged}}"
   if [[ -z "${NEW_KEY_ID}" ]]; then
-    echo "ERROR: Cannot tell whether a new Google key was created, or its ID. Nothing was deleted." >&2
+    echo "ERROR: Cannot tell whether a new Google key was created, or its ID. No Google key was deleted." >&2
     echo "       Look for a key created just now:" >&2
     key_commands ""
   elif [[ "${live}" == "${NEW_KEY_ID}" ]]; then
@@ -515,11 +516,11 @@ fi')" || state="unknown"
       ;;
     running)
       STAGE_STATE="running"
-      die "install.sh ended with status 1, but an install unit is still running."
+      die "install.sh ended with status 1, but an install unit is running on the server."
       ;;
     interrupted)
       STAGE_STATE="interrupted"
-      die "install.sh ended with status 1 and left an install part way."
+      die "install.sh ended with status 1, and an interrupted install is on the server."
       ;;
     *) die "install.sh ended with status 1, and checking whether it is still running failed." ;;
   esac
@@ -528,11 +529,11 @@ fi')" || state="unknown"
 case "${status}" in
   0) ;;
   1) check_failed_install ;;
-  2) die "install.sh rejected its arguments; nothing was changed. This is a bug in deploy-vps.sh or a version mismatch." 2 ;;
+  2) die "install.sh rejected its arguments and changed nothing. This is a bug in deploy-vps.sh or a version mismatch." 2 ;;
   3) die "The install failed; the previous release was restored and is healthy (on a first install, the service is stopped)." 3 ;;
-  4) die "The install failed AND the rollback could not be completed or verified. The server needs attention now: see its log in /var/log/stream-cab/." 4 ;;
-  75) die "Another install is running on the server. Nothing was changed; try again when it finishes." 75 ;;
-  255) die "The SSH connection was lost while install.sh may still be running." 255 ;;
+  4) die "The install failed AND the rollback could not be completed or verified, or an earlier interrupted install could not be undone. The server needs attention now: see its log in /var/log/stream-cab/." 4 ;;
+  75) die "Another install is running on the server. install.sh changed nothing; try again when it finishes." 75 ;;
+  255) die "install.sh ended with status 255: the SSH connection was lost, or the install was killed on the server." 255 ;;
   *) die "install.sh ended with unexpected status ${status}; it may not have finished." "${status}" ;;
 esac
 echo "==> Installed ${VERSION} on the server."
@@ -551,8 +552,8 @@ echo "==> Checking https://${PUBLIC_HOST}/healthz on the VPS from this computer.
 # -q ignores ~/.curlrc, which could turn certificate verification off.
 if ! health="$(curl -q -fsS --noproxy '*' --max-time 15 --retry 2 \
   --connect-to "${PUBLIC_HOST}:443:${scp_host}:443" "https://${PUBLIC_HOST}/healthz")"; then
-  die "The server is installed but NOT reachable from outside (check the firewall for port 443 and the certificate)." 5
+  die "The server is installed, but the check from this computer failed (check the firewall for port 443, the certificate and this computer's network)." 5
 fi
 [[ "$(printf '%s' "${health}" | tr -d '[:space:]')" == *"\"version\":\"${VERSION}\""* ]] ||
-  die "The server is installed but NOT reachable from outside as expected: /healthz did not report version ${VERSION}." 5
+  die "The server is installed and /healthz answered, but it did not report version ${VERSION}." 5
 echo "==> ${PUBLIC_HOST} on the VPS answers with version ${VERSION}."
