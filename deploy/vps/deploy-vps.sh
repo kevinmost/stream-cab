@@ -1,0 +1,474 @@
+#!/usr/bin/env bash
+# Secrets pass through this script, so tracing and auto-export are switched off first.
+set +xva
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+# Builds one release of cmd/server, uploads it to the VPS and runs install.sh there.
+# Run as `mise run vps:deploy`. Runs on macOS (bash 3.2); SSH commands run on Ubuntu as root.
+# Never touches DNS, Cloudflare or Cloud Run.
+#
+# Environment: HUB_VPS_HOST (required), HUB_VPS_TLS_MODE=internal|file|acme (default internal),
+# HUB_VPS_CERT_FILE + HUB_VPS_KEY_FILE (file mode only, together), and the HUB_*/R2_* values
+# that deploy/deploy-hub.sh uses.
+#
+# Exit codes: 0 installed; 1 failed here before install.sh ran (a Google key installed by this run
+# stays on the server); 1 2 3 4 75 passed through from install.sh; 5 installed but the check from
+# this computer failed; 255 SSH lost while install.sh ran. Signals exit 129, 130 or 143.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+START_DIR="${PWD}"
+
+LIVE_KEY="/etc/stream-cab/gcp.json"
+ENC_SECRET="stream-cab-encryption-key"
+
+LOCAL_TMP=""
+REMOTE_STAGE=""
+STAGE_STATE="removable"
+KEY_PENDING=0
+NEW_KEY_ID=""
+
+die() {
+  echo "ERROR: $1" >&2
+  exit "${2:-1}"
+}
+
+remote() { # command; stdin is passed to it
+  ssh "${SSH_OPTS[@]}" "root@${VPS_HOST}" "$1"
+}
+
+key_commands() { # key ID
+  echo "  Check:  mise x -- gcloud iam service-accounts keys list --iam-account=${SA_EMAIL} --project=${PROJECT_ID}" >&2
+  echo "  Delete: mise x -- gcloud iam service-accounts keys delete ${1:-KEY_ID} --iam-account=${SA_EMAIL} --project=${PROJECT_ID}" >&2
+}
+
+print_install_status_commands() {
+  cat >&2 <<EOF
+The install continues, or rolls back, by itself on the server.
+${REMOTE_STAGE} was NOT removed because the install may still be using it.
+  Log:   ssh root@${VPS_HOST} 'tail -n 50 "\$(ls -t /var/log/stream-cab/install-*.log | head -n 1)"'
+  State: ssh root@${VPS_HOST} 'systemctl list-units "stream-cab-install-*"; systemctl status stream-cab caddy --no-pager; readlink /opt/stream-cab/current'
+Once no stream-cab-install unit is running: ssh root@${VPS_HOST} 'rm -rf ${REMOTE_STAGE}'
+EOF
+}
+
+finish() {
+  local status=$?
+  trap '' HUP INT TERM
+  trap - EXIT
+  set +e
+  if ((KEY_PENDING == 1)); then
+    [[ -n "${NEW_KEY_ID}" ]] || NEW_KEY_ID="$(created_key_id)"
+    echo "WARN: Stopped while installing a new Google key (ID: ${NEW_KEY_ID:-unknown}). It may still exist." >&2
+    key_commands "${NEW_KEY_ID}"
+  fi
+  if [[ -n "${REMOTE_STAGE}" ]]; then
+    if [[ "${STAGE_STATE}" == "running" ]]; then
+      print_install_status_commands
+    elif ! remote "rm -rf -- '${REMOTE_STAGE}'"; then
+      echo "WARN: Could not remove ${REMOTE_STAGE} on the server; it may hold secrets. Remove it by hand:" >&2
+      echo "  ssh root@${VPS_HOST} 'rm -rf ${REMOTE_STAGE}'" >&2
+    fi
+  fi
+  [[ -z "${LOCAL_TMP}" ]] || rm -rf "${LOCAL_TMP}"
+  echo "DNS was not changed. Cloudflare and Cloud Run were not touched."
+  exit "${status}"
+}
+trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ---------------------------------------------------------------------------
+# Inputs. Messages name variables and never repeat their values.
+# ---------------------------------------------------------------------------
+
+require() { # variable name
+  [[ -n "${!1:-}" ]] || die "Set $1 (in fnox.toml or the environment)."
+}
+
+VPS_HOST="${HUB_VPS_HOST:-}"
+require HUB_VPS_HOST
+name_re='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'
+ipv6_re='^[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*$'
+[[ "${VPS_HOST}" =~ ${name_re} || "${VPS_HOST}" =~ ${ipv6_re} ]] ||
+  die "HUB_VPS_HOST must be a hostname, IPv4 address or IPv6 address (no user, port or brackets)."
+
+TLS_MODE="${HUB_VPS_TLS_MODE:-internal}"
+case "${TLS_MODE}" in
+  internal | file | acme) ;;
+  *) die "HUB_VPS_TLS_MODE must be internal, file or acme." ;;
+esac
+
+CERT_FILE="${HUB_VPS_CERT_FILE:-}"
+KEY_FILE="${HUB_VPS_KEY_FILE:-}"
+if [[ -n "${CERT_FILE}${KEY_FILE}" ]]; then
+  [[ -n "${CERT_FILE}" && -n "${KEY_FILE}" ]] || die "Set HUB_VPS_CERT_FILE and HUB_VPS_KEY_FILE together."
+  [[ "${TLS_MODE}" == "file" ]] || die "HUB_VPS_CERT_FILE and HUB_VPS_KEY_FILE only apply to HUB_VPS_TLS_MODE=file."
+  [[ "${CERT_FILE}" == /* ]] || CERT_FILE="${START_DIR}/${CERT_FILE}"
+  [[ "${KEY_FILE}" == /* ]] || KEY_FILE="${START_DIR}/${KEY_FILE}"
+  [[ -f "${CERT_FILE}" && -r "${CERT_FILE}" ]] || die "HUB_VPS_CERT_FILE is not a readable file."
+  [[ -f "${KEY_FILE}" && -r "${KEY_FILE}" ]] || die "HUB_VPS_KEY_FILE is not a readable file."
+fi
+
+for name in HUB_GCP_PROJECT_ID HUB_BASE_URL HUB_CONTACT_EMAIL HUB_GOOGLE_CLIENT_ID \
+  HUB_GOOGLE_CLIENT_SECRET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+  require "${name}"
+done
+
+PROJECT_ID="${HUB_GCP_PROJECT_ID}"
+project_re='^[a-z][a-z0-9-]*$'
+[[ "${PROJECT_ID}" =~ ${project_re} ]] || die "HUB_GCP_PROJECT_ID is not a valid project ID."
+SA_EMAIL="stream-cab-vps@${PROJECT_ID}.iam.gserviceaccount.com"
+
+# The same host rule as install.sh.
+BASE_URL="${HUB_BASE_URL%/}"
+label='[a-z0-9]([a-z0-9-]*[a-z0-9])?'
+url_re="^https://${label}(\.${label})+\$"
+[[ "${BASE_URL}" =~ ${url_re} ]] ||
+  die "HUB_BASE_URL must be https://lowercase.host.name with no port or path."
+PUBLIC_HOST="${BASE_URL#https://}"
+
+# One line of systemd EnvironmentFile. Inside double quotes systemd removes a backslash only
+# before " \ ` and $, and expands nothing.
+env_line() { # name, value
+  local value="$2"
+  [[ ! "${value}" =~ [[:cntrl:]] ]] || die "The value for $1 contains a newline or other control character."
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//\$/\\\$}
+  value=${value//\`/\\\`}
+  printf '%s="%s"\n' "$1" "${value}"
+}
+
+# Everything but the encryption key, so that bad values fail before any work is done.
+ENV_CONTENT="$(
+  env_line STORE_BACKEND firestore
+  env_line GCP_PROJECT_ID "${PROJECT_ID}"
+  env_line GITHUB_REPO "${GITHUB_REPO:-kevinmost/stream-cab}"
+  env_line PUBLIC_BASE_URL "${BASE_URL}"
+  env_line CONTACT_EMAIL "${HUB_CONTACT_EMAIL}"
+  env_line GOOGLE_CLIENT_ID "${HUB_GOOGLE_CLIENT_ID}"
+  env_line GOOGLE_CLIENT_SECRET "${HUB_GOOGLE_CLIENT_SECRET}"
+  env_line R2_ACCOUNT_ID "${R2_ACCOUNT_ID}"
+  env_line R2_BUCKET "${R2_BUCKET:-stream-cab-previews}"
+  env_line R2_ACCESS_KEY_ID "${R2_ACCESS_KEY_ID}"
+  env_line R2_SECRET_ACCESS_KEY "${R2_SECRET_ACCESS_KEY}"
+)"
+
+for tool in git ssh scp gcloud pnpm go curl; do
+  command -v "${tool}" >/dev/null || die "${tool} is not installed (run through 'mise run vps:deploy')."
+done
+
+cd "${REPO_ROOT}"
+# Building the web UI deletes the tracked placeholder, so that one deletion is allowed.
+changes="$(git status --porcelain --untracked-files=all)" || die "git status failed."
+changes="$(printf '%s\n' "${changes}" | grep -vxE '( D|D ) internal/webui/dist/\.gitkeep' || true)"
+if [[ -n "${changes}" ]]; then
+  printf '%s\n' "${changes}" >&2
+  die "The git tree is not clean. Commit or remove these files first."
+fi
+
+VERSION="$(git describe --tags --always --match 'v*' 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo dev)"
+version_re='^[A-Za-z0-9][A-Za-z0-9._+-]*$'
+[[ "${VERSION}" =~ ${version_re} ]] || die "The version from git describe has characters install.sh rejects."
+
+# ---------------------------------------------------------------------------
+# Hermetic gcloud (as in deploy-hub.sh), with file and HTTP logging off so that no secret is logged.
+# ---------------------------------------------------------------------------
+
+export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-${REPO_ROOT}/.gcloud}"
+export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK="true"
+export CLOUDSDK_CORE_DISABLE_FILE_LOGGING="true"
+export CLOUDSDK_CORE_LOG_HTTP="false"
+unset CLOUDSDK_ACTIVE_CONFIG_NAME \
+  CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE \
+  CLOUDSDK_CORE_ACCOUNT \
+  CLOUDSDK_CORE_PROJECT \
+  CLOUDSDK_CORE_QUOTA_PROJECT \
+  CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT \
+  CLOUDSDK_PYTHON \
+  GOOGLE_APPLICATION_CREDENTIALS
+
+echo "==> Reading the encryption key from Secret Manager..."
+enc_key="$(gcloud secrets versions access latest --secret="${ENC_SECRET}" --project="${PROJECT_ID}")" ||
+  die "Cannot read the secret ${ENC_SECRET}. Are you signed in ('mise run gcloud:auth')? It is created by 'mise run deploy', never by this script."
+hex_re='^[0-9A-Fa-f]{64}$'
+[[ "${enc_key}" =~ ${hex_re} ]] || die "The secret ${ENC_SECRET} is not exactly 64 hex characters."
+ENV_CONTENT="${ENV_CONTENT}
+$(env_line ENCRYPTION_KEY_HEX "${enc_key}")"
+
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
+
+LOCAL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/stream-cab-deploy.XXXXXX")"
+
+echo "==> Building the web UI..."
+pnpm --dir web run build
+echo "==> Building cmd/server ${VERSION} for linux/amd64..."
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+  -o "${LOCAL_TMP}/server" ./cmd/server
+
+if command -v sha256sum >/dev/null; then
+  binary_sum="$(sha256sum "${LOCAL_TMP}/server")"
+else
+  binary_sum="$(shasum -a 256 "${LOCAL_TMP}/server")"
+fi
+binary_sum="${binary_sum%% *}"
+
+# ---------------------------------------------------------------------------
+# Server checks (read-only)
+# ---------------------------------------------------------------------------
+
+SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+
+echo "==> Checking the server..."
+remote 'fail() { echo "$1" >&2; exit 10; }
+[ "$(id -u)" = 0 ] || fail "not root"
+[ "$(. /etc/os-release && echo "$ID")" = ubuntu ] || fail "not Ubuntu"
+[ "$(uname -m)" = x86_64 ] || fail "not x86_64"
+[ -d /run/systemd/system ] || fail "systemd is not running"
+for c in bash python3 systemctl systemd-run journalctl flock openssl realpath sha256sum mktemp stat apt-get runuser getent ip awk; do
+  command -v "$c" >/dev/null 2>&1 || fail "missing command: $c"
+done' ||
+  die "Cannot use the server over SSH. It needs key login for root, its host key already in known_hosts (connect once by hand to check it), Ubuntu on x86_64 with systemd, and the commands above."
+
+# ---------------------------------------------------------------------------
+# Google key
+# ---------------------------------------------------------------------------
+
+# Prints private_key_id only if the file is a key for this account and project.
+VALIDATE_KEY='import json, re, sys
+try:
+    key = json.load(open(sys.argv[1]))
+    ok = (key["type"] == "service_account" and key["client_email"] == sys.argv[2]
+          and key["project_id"] == sys.argv[3] and bool(key["private_key"])
+          and re.fullmatch("[0-9a-f]+", key["private_key_id"]) is not None)
+    if not ok:
+        sys.exit(1)
+    print(key["private_key_id"])
+except Exception:
+    sys.exit(1)'
+
+# Prints private_key_id, or "-". Used to identify a key, not to accept it.
+READ_KEY_ID='import json, re, sys
+try:
+    key_id = json.load(open(sys.argv[1]))["private_key_id"]
+    print(key_id if re.fullmatch("[0-9a-f]+", key_id) else "-")
+except Exception:
+    print("-")'
+
+created_key_id() {
+  [[ -f "${LOCAL_TMP}/gcloud.err" ]] || return 0
+  sed -n 's/^created key \[\([0-9a-f]\{1,\}\)\] .*/\1/p' "${LOCAL_TMP}/gcloud.err" | head -n 1
+}
+
+key_recovery() { # reason
+  cat >&2 <<EOF
+ERROR: $1
+       ${LIVE_KEY} was not changed and is never replaced automatically. To recover:
+         1. Look at it: ssh root@${VPS_HOST} 'ls -l ${LIVE_KEY}'
+         2. To replace it: ssh root@${VPS_HOST} 'rm ${LIVE_KEY}', then run 'mise run vps:deploy' again.
+         3. Delete the old Google key if it still exists:
+EOF
+  key_commands ""
+  exit 1
+}
+
+check_existing_key() {
+  local key_id keys state status=0
+  key_id="$(remote "f=${LIVE_KEY}
+[ -f \"\$f\" ] && [ ! -L \"\$f\" ] || { echo 'not a regular file' >&2; exit 10; }
+case \"\$(stat -c %u:%a \"\$f\")\" in 0:600 | 0:400) ;; *) echo 'not owned by root with mode 0600' >&2; exit 10 ;; esac
+python3 -I -c '${VALIDATE_KEY}' \"\$f\" '${SA_EMAIL}' '${PROJECT_ID}' || { echo 'not valid JSON for this service account and project' >&2; exit 10; }")" ||
+    status=$?
+  ((status != 255)) || die "Lost the SSH connection while checking the server's Google key."
+  ((status == 0)) || key_recovery "The server's Google key failed its checks."
+
+  keys="$(gcloud iam service-accounts keys list --iam-account="${SA_EMAIL}" --project="${PROJECT_ID}" \
+    --managed-by=user --format='value(name.basename(),disabled)')" ||
+    die "Could not list the keys of ${SA_EMAIL}, so the server's key (ID ${key_id}) is unconfirmed. Fix gcloud access and retry."
+  state="$(printf '%s\n' "${keys}" | awk -v id="${key_id}" '$1 == id { print (tolower($2) == "true" ? "disabled" : "active") }')"
+  [[ "${state}" == "active" ]] ||
+    key_recovery "The server's Google key (ID ${key_id}) is ${state:-no longer listed} for ${SA_EMAIL}."
+  echo "==> The server's Google key (ID ${key_id}) is valid."
+}
+
+# Called when a new key may exist but was not confirmed as installed. Returns only if it turns out
+# to be installed.
+recover_key_install() { # remote temporary file
+  local state staged="" live=""
+  if state="$(remote "printf 'staged '; python3 -I -c '${READ_KEY_ID}' '$1'
+printf 'live '; python3 -I -c '${READ_KEY_ID}' ${LIVE_KEY}
+rm -f -- '$1'")"; then
+    staged="$(printf '%s\n' "${state}" | sed -n 's/^staged \([0-9a-f]\{1,\}\)$/\1/p')"
+    live="$(printf '%s\n' "${state}" | sed -n 's/^live \([0-9a-f]\{1,\}\)$/\1/p')"
+  else
+    KEY_PENDING=0
+    if [[ -n "${NEW_KEY_ID}" ]]; then
+      echo "ERROR: The server cannot be reached, so the new Google key (ID ${NEW_KEY_ID}) was KEPT: it may be installed." >&2
+      echo "       Compare it with private_key_id in ${LIVE_KEY}; delete it only if they differ." >&2
+    else
+      echo "ERROR: The server cannot be reached and the new key's ID is unknown. Nothing was deleted." >&2
+    fi
+    echo "       A temporary key file may remain: ssh root@${VPS_HOST} 'rm -f $1'" >&2
+    key_commands "${NEW_KEY_ID}"
+    exit 1
+  fi
+
+  NEW_KEY_ID="${NEW_KEY_ID:-${staged}}"
+  KEY_PENDING=0
+  if [[ -z "${NEW_KEY_ID}" ]]; then
+    echo "ERROR: Cannot tell whether a new Google key was created, or its ID. Nothing was deleted." >&2
+    echo "       Look for a key created just now:" >&2
+    key_commands ""
+    exit 1
+  fi
+  if [[ "${live}" == "${NEW_KEY_ID}" ]]; then
+    echo "==> The new Google key (ID ${NEW_KEY_ID}) is installed despite the error; continuing."
+    return 0
+  fi
+  if gcloud iam service-accounts keys delete "${NEW_KEY_ID}" --iam-account="${SA_EMAIL}" \
+    --project="${PROJECT_ID}" --quiet; then
+    die "Installing the new Google key failed. The new key (ID ${NEW_KEY_ID}) was deleted."
+  fi
+  echo "ERROR: Installing the new Google key failed, and so did deleting it (ID ${NEW_KEY_ID})." >&2
+  key_commands "${NEW_KEY_ID}"
+  exit 1
+}
+
+install_new_key() {
+  local temp temp_re pipe
+  temp="$(remote 'umask 077 && install -d -m 0700 /etc/stream-cab && mktemp /etc/stream-cab/.gcp.json.XXXXXXXXXX')" ||
+    die "Could not prepare a file for the Google key on the server. No key was created."
+  temp_re='^/etc/stream-cab/\.gcp\.json\.[A-Za-z0-9]+$'
+  [[ "${temp}" =~ ${temp_re} ]] || die "The server returned an unexpected temporary file name. No key was created."
+
+  echo "==> Creating a Google key for ${SA_EMAIL} and streaming it to the server..."
+  KEY_PENDING=1
+  set +e
+  # Output '-' is stdout. The final cat drains the pipe if ssh exits early, so that gcloud still
+  # reports the ID of the key it created.
+  gcloud iam service-accounts keys create - --iam-account="${SA_EMAIL}" --project="${PROJECT_ID}" \
+    2>"${LOCAL_TMP}/gcloud.err" | {
+    rc=0
+    remote "umask 077 && cat > '${temp}'" || rc=$?
+    cat >/dev/null
+    exit "${rc}"
+  }
+  pipe=("${PIPESTATUS[@]}")
+  set -e
+  NEW_KEY_ID="$(created_key_id)"
+  cat "${LOCAL_TMP}/gcloud.err" >&2
+
+  if ((pipe[0] != 0)) && grep -qE 'disableServiceAccountKeyCreation|Key creation is not allowed' "${LOCAL_TMP}/gcloud.err"; then
+    KEY_PENDING=0
+    remote "rm -f -- '${temp}'" || echo "WARN: Could not remove ${temp} on the server." >&2
+    die "Organization policy iam.disableServiceAccountKeyCreation blocks key creation in ${PROJECT_ID}. No key was created. An Organization Policy Administrator must allow it for this project, then run this again."
+  fi
+  if ((pipe[0] != 0)); then
+    echo "ERROR: gcloud could not create the key. Does ${SA_EMAIL} exist? To create it:" >&2
+    echo "  mise x -- gcloud iam service-accounts create stream-cab-vps --project=${PROJECT_ID}" >&2
+    echo "  mise x -- gcloud projects add-iam-policy-binding ${PROJECT_ID} --member=serviceAccount:${SA_EMAIL} --role=roles/datastore.user --condition=None" >&2
+  fi
+
+  if ((pipe[0] == 0 && pipe[1] == 0)); then
+    local installed
+    # ln is atomic like a rename, but never overwrites a key that appeared meanwhile.
+    if installed="$(remote "id=\"\$(python3 -I -c '${VALIDATE_KEY}' '${temp}' '${SA_EMAIL}' '${PROJECT_ID}')\" &&
+ln '${temp}' ${LIVE_KEY} && rm -f -- '${temp}' && echo \"\$id\"")"; then
+      KEY_PENDING=0
+      echo "==> Installed Google key ID ${installed} at ${LIVE_KEY}."
+      return 0
+    fi
+    echo "ERROR: The server did not accept the new key." >&2
+  fi
+  recover_key_install "${temp}"
+}
+
+key_state="$(remote "if [ -e ${LIVE_KEY} ] || [ -L ${LIVE_KEY} ]; then echo present; else echo absent; fi")" ||
+  die "Could not check for a Google key on the server."
+case "${key_state}" in
+  present) check_existing_key ;;
+  absent) install_new_key ;;
+  *) die "Unexpected answer while checking for a Google key on the server." ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Upload. install.sh deletes the --env and --key files, so it only ever gets these copies.
+# ---------------------------------------------------------------------------
+
+echo "==> Uploading the release..."
+stage="$(remote 'mktemp -d /root/stream-cab-deploy.XXXXXXXXXX')" || die "Could not create a staging directory."
+stage_re='^/root/stream-cab-deploy\.[A-Za-z0-9]+$'
+[[ "${stage}" =~ ${stage_re} ]] || die "The server returned an unexpected staging directory name."
+REMOTE_STAGE="${stage}"
+
+printf '%s\n' "${ENV_CONTENT}" | remote "umask 077 && cat > '${REMOTE_STAGE}/server.env'" ||
+  die "Uploading the env file failed."
+
+scp_host="${VPS_HOST}"
+[[ "${VPS_HOST}" != *:* ]] || scp_host="[${VPS_HOST}]"
+scp -q "${SSH_OPTS[@]}" "${LOCAL_TMP}/server" "${SCRIPT_DIR}/install.sh" \
+  "${SCRIPT_DIR}/stream-cab.service" "${SCRIPT_DIR}/Caddyfile.template" \
+  "root@${scp_host}:${REMOTE_STAGE}/" || die "Uploading the release failed."
+
+tls_args=""
+if [[ -n "${KEY_FILE}" ]]; then
+  # Streamed rather than copied with scp, which would carry over the local file mode.
+  remote "umask 077 && cat > '${REMOTE_STAGE}/tls.crt'" <"${CERT_FILE}" || die "Uploading the certificate failed."
+  remote "umask 077 && cat > '${REMOTE_STAGE}/tls.key'" <"${KEY_FILE}" || die "Uploading the TLS key failed."
+  tls_args="--cert '${REMOTE_STAGE}/tls.crt' --key '${REMOTE_STAGE}/tls.key'"
+fi
+
+remote_sum="$(remote "sha256sum '${REMOTE_STAGE}/server'")" || die "Could not verify the uploaded binary."
+[[ "${remote_sum%% *}" == "${binary_sum}" ]] || die "Checksum mismatch: the uploaded binary differs from the one built."
+
+# ---------------------------------------------------------------------------
+# Install
+# ---------------------------------------------------------------------------
+
+echo "==> Running install.sh on the server..."
+STAGE_STATE="running"
+status=0
+remote "bash '${REMOTE_STAGE}/install.sh' --version '${VERSION}' --host '${PUBLIC_HOST}' --tls '${TLS_MODE}' --binary '${REMOTE_STAGE}/server' --env '${REMOTE_STAGE}/server.env' ${tls_args}" ||
+  status=$?
+case "${status}" in
+  0 | 1 | 2 | 3 | 4 | 75) STAGE_STATE="removable" ;;
+esac
+case "${status}" in
+  0) ;;
+  1) die "install.sh refused or failed before changing the live install. The server still runs what it ran before." 1 ;;
+  2) die "install.sh rejected its arguments; nothing was changed. This is a bug in deploy-vps.sh or a version mismatch." 2 ;;
+  3) die "The install failed; the previous release was restored and is healthy (on a first install, the service is stopped)." 3 ;;
+  4) die "The install failed AND the rollback could not be completed or verified. The server needs attention now: see its log in /var/log/stream-cab/." 4 ;;
+  75) die "Another install is running on the server. Nothing was changed; try again when it finishes." 75 ;;
+  255) die "The SSH connection was lost while install.sh may still be running." 255 ;;
+  *) die "install.sh ended with unexpected status ${status}; it may not have finished." "${status}" ;;
+esac
+echo "==> Installed ${VERSION} on the server."
+
+# ---------------------------------------------------------------------------
+# Check from this computer
+# ---------------------------------------------------------------------------
+
+if [[ "${TLS_MODE}" == "internal" ]]; then
+  echo "TLS mode 'internal' uses Caddy's own CA: browsers will reject the certificate."
+  echo "Skipping the check from this computer."
+  exit 0
+fi
+
+echo "==> Checking https://${PUBLIC_HOST}/healthz on the VPS from this computer..."
+# -q ignores ~/.curlrc, which could turn certificate verification off.
+if ! health="$(curl -q -fsS --noproxy '*' --max-time 15 --retry 2 \
+  --connect-to "${PUBLIC_HOST}:443:${scp_host}:443" "https://${PUBLIC_HOST}/healthz")"; then
+  die "The server is installed but NOT reachable from outside (check the firewall for port 443 and the certificate)." 5
+fi
+[[ "$(printf '%s' "${health}" | tr -d '[:space:]')" == *"\"version\":\"${VERSION}\""* ]] ||
+  die "The server is installed but NOT reachable from outside as expected: /healthz did not report version ${VERSION}." 5
+echo "==> ${PUBLIC_HOST} on the VPS answers with version ${VERSION}."
