@@ -61,7 +61,8 @@ description = "Run vet, web typecheck, shell syntax checks, and TOML checks"
 depends = ["vet", "web:typecheck"]
 run = """
 set -euo pipefail
-bash -n deploy/*.sh
+for f in deploy/*.sh deploy/vps/*.sh; do bash -n "$f"; done
+bash deploy/vps/test-deploy.sh
 python3 -c 'import tomllib; tomllib.load(open("mise.toml","rb")); tomllib.load(open("fnox.toml","rb"))'
 """
 
@@ -200,6 +201,11 @@ run = "fnox exec -- bash deploy/deploy-hub.sh"
 [tasks."hub:deploy"]
 description = "Alias for `mise run deploy`"
 run = "fnox exec -- bash deploy/deploy-hub.sh"
+
+[tasks."vps:deploy"]
+description = "Build one release and install it on the VPS (HUB_VPS_HOST); leaves DNS and Cloud Run alone"
+depends = ["web:install"]
+run = "fnox exec -- bash deploy/vps/deploy-vps.sh"
 
 [tasks."hub:logs"]
 description = "Read recent Cloud Run logs for Stream Cab (including structured JSON logs)"
