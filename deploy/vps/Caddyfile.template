@@ -1,0 +1,10 @@
+# Written by deploy/vps/install.sh. Edits on the server are replaced by the next deploy.
+{
+	skip_install_trust
+}
+
+{{HOST}} {
+	{{TLS}}
+	# No stream_timeout: a cab tunnel (/daemon/v1/tunnel) stays open as long as both ends keep it.
+	reverse_proxy 127.0.0.1:8080
+}
