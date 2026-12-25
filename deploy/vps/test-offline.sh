@@ -55,9 +55,19 @@ expect_usage_error() { # description, install.sh arguments...
 expect_usage_error "no arguments"
 expect_usage_error "bad TLS mode" --render-caddyfile --host cab.example.com --tls none
 expect_usage_error "host with Caddy syntax" --render-caddyfile --host 'a.com { respond }' --tls acme
-expect_usage_error "version with slash" --version a/b --host cab.example.com --tls internal --binary x --env y
+# A refused run deletes its staged secrets, so every staged path points into the scratch directory.
+expect_usage_error "version with slash" --version a/b --host cab.example.com --tls internal \
+  --binary "${WORK}/x" --env "${WORK}/y"
 expect_usage_error "missing option value" --host
-expect_usage_error "CA file outside file mode" --version v1 --host cab.example.com --tls acme --binary x --env y --ca-file z
+expect_usage_error "CA file outside file mode" --version v1 --host cab.example.com --tls acme \
+  --binary "${WORK}/x" --env "${WORK}/y" --ca-file "${WORK}/z"
+expect_usage_error "unknown flag" --render-caddyfile --host cab.example.com --tls acme --bogus x
+expect_usage_error "uppercase host" --render-caddyfile --host Cab.example.com --tls acme
+expect_usage_error "single-label host" --render-caddyfile --host cab --tls acme
+expect_usage_error "--cert without --key" --version v1 --host cab.example.com --tls file \
+  --binary "${WORK}/x" --env "${WORK}/y" --cert "${WORK}/c"
+expect_usage_error "--cert outside file mode" --version v1 --host cab.example.com --tls acme \
+  --binary "${WORK}/x" --env "${WORK}/y" --cert "${WORK}/c" --key "${WORK}/k"
 
 if command -v systemd-analyze >/dev/null; then
   # The release binary does not exist here, so point ExecStart at something that does.

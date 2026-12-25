@@ -5,7 +5,7 @@ set -euo pipefail
 
 # End-to-end tests of install.sh on a DISPOSABLE Ubuntu 26.04 machine. Uses a SQLite backend and
 # made-up settings. Installs Caddy from its apt repository (needs internet access), and removes
-# everything it installed when it ends, pass or fail. Takes roughly 10 minutes.
+# everything it installed when it ends, pass or fail. Takes roughly 25 minutes.
 #
 # Build the server on your own computer (match the machine's architecture):
 #   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags '-X main.version=vps-test' \
@@ -36,6 +36,7 @@ VERSION="$3"
 [[ "$(. /etc/os-release && echo "${ID}-${VERSION_ID}")" == "ubuntu-26.04" ]] || refuse "this is not Ubuntu 26.04."
 [[ ! -e /etc/stream-cab/gcp.json ]] || refuse "/etc/stream-cab/gcp.json exists."
 for path in /etc/stream-cab /opt/stream-cab /etc/systemd/system/stream-cab.service /var/lib/stream-cab \
+  /etc/systemd/system/caddy.service.d \
   /var/lib/private/stream-cab /var/lib/stream-cab-install /var/log/stream-cab /etc/caddy /var/lib/caddy \
   /etc/apt/sources.list.d/caddy-stable.list /usr/share/keyrings/caddy-stable-archive-keyring.gpg \
   /etc/apt/apt.conf.d/52stream-cab-caddy; do
@@ -64,6 +65,7 @@ cleanup() {
   systemctl stop 'stream-cab-install-*.service' 2>/dev/null
   systemctl disable --now stream-cab caddy 2>/dev/null
   rm -f /etc/systemd/system/stream-cab.service
+  rm -rf /etc/systemd/system/caddy.service.d /run/stream-cab-stage-*
   installed_packages >"${WORK}/packages.after"
   local added
   added="$(comm -13 "${WORK}/packages.before" "${WORK}/packages.after")"
@@ -119,9 +121,15 @@ ENCRYPTION_KEY_HEX=${KEY_HEX}
 R2_ACCOUNT_ID=test-account
 R2_ACCESS_KEY_ID=test-access-key
 R2_SECRET_ACCESS_KEY=test-secret-key
+${ENV_EXTRA}
 EOF
   )
 }
+ENV_EXTRA=""
+
+# True if the last deploy printed this text.
+logged() { grep -qF -- "$1" "${WORK}/deploy.log"; }
+no_stage_dirs() { ! compgen -G '/run/stream-cab-stage-*' >/dev/null; }
 
 # Runs install.sh and checks its exit code.
 deploy() { # expected-status description host tls binary backend [extra arguments...]
@@ -131,8 +139,66 @@ deploy() { # expected-status description host tls binary backend [extra argument
   echo "--- ${name}"
   make_env "${WORK}/staged.env" "${backend}"
   bash "${WORK}/scripts/install.sh" --version "${VERSION}" --host "${host}" --tls "${tls}" \
-    --binary "${binary}" --env "${WORK}/staged.env" "$@" || got=$?
+    --binary "${binary}" --env "${WORK}/staged.env" "$@" >"${WORK}/deploy.log" 2>&1 || got=$?
+  cat "${WORK}/deploy.log"
   check "${name}: exit ${want} (got ${got})" test "${got}" -eq "${want}"
+  check "${name}: staged env file removed" absent "${WORK}/staged.env"
+  if ((want != 75)); then
+    check "${name}: no private stage directory left" no_stage_dirs
+  fi
+}
+
+# A server that stays up on 8080 and reports these versions, locally and through Caddy.
+write_stub() { # path, local version, public version
+  cat >"$1" <<EOF
+#!/usr/bin/env python3
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        local = self.headers.get("Host", "").startswith("127.0.0.1")
+        health = {"version": "$2" if local else "$3", "oauth_configured": True, "r2_configured": True}
+        body = json.dumps(health, separators=(",", ":")).encode()
+        self.send_response(200 if self.path == "/healthz" else 404)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+ThreadingHTTPServer(("", 8080), Handler).serve_forever()
+EOF
+}
+
+check_first_install_undone() { # description
+  check "$1: service inactive" test "$(systemctl show -p ActiveState --value stream-cab)" == "inactive"
+  check "$1: no main process" test "$(systemctl show -p MainPID --value stream-cab)" == "0"
+  check "$1: nothing listens on 8080" test -z "$(ss -ltnH 'sport = :8080')"
+  check "$1: not wanted at boot" absent /etc/systemd/system/multi-user.target.wants/stream-cab.service
+  check "$1: no unit left" absent /etc/systemd/system/stream-cab.service
+  check "$1: no current symlink" absent "${OPT_DIR}/current"
+  check "$1: no env file left" absent /etc/stream-cab/server.env
+  check "$1: no pending install" absent /var/lib/stream-cab-install/pending
+}
+
+# Kills the whole install unit while it waits for a server that never becomes healthy.
+interrupt_install() { # description, server binary
+  echo
+  echo "--- $1"
+  make_env "${WORK}/kill.env" bogus
+  setsid bash "${WORK}/scripts/install.sh" --version "${VERSION}" --host "${HOST}" --tls internal \
+    --binary "$2" --env "${WORK}/kill.env" >"${WORK}/kill.log" 2>&1 &
+  DROP_PID=$!
+  for _ in $(seq 120); do
+    grep -q 'Waiting for the server' "${WORK}/kill.log" && break
+    sleep 1
+  done
+  check "$1: reached the health wait" grep -q 'Waiting for the server' "${WORK}/kill.log"
+  systemctl kill --signal=SIGKILL 'stream-cab-install-*.service'
+  wait "${DROP_PID}" || true
+  DROP_PID=""
+  check "$1: 'pending' left behind" test -s /var/lib/stream-cab-install/pending
+  check "$1: staged env file removed" absent "${WORK}/kill.env"
+  check "$1: no private stage directory left" no_stage_dirs
 }
 
 healthy() { # host ca-file
@@ -156,6 +222,7 @@ release_count() { find "${OPT_DIR}/releases" -mindepth 1 -maxdepth 1 | wc -l; }
 # --- Refusals and first install ------------------------------------------------------------
 
 deploy 1 "acme with an unresolvable host" no-such-host.invalid acme "${BINARY}" sqlite
+check "acme refusal says why" logged "does not resolve yet"
 check "acme refusal changed nothing" absent /opt/stream-cab
 check "acme refusal did not install Caddy" not command -v caddy
 
@@ -165,14 +232,24 @@ check "service not enabled" not systemctl is-enabled --quiet stream-cab
 check "no unit left" absent /etc/systemd/system/stream-cab.service
 check "no current symlink" absent "${OPT_DIR}/current"
 check "no env file left" absent /etc/stream-cab/server.env
+check "releases directory exists" test -d "${OPT_DIR}/releases"
 check "failed release removed" test "$(release_count)" -eq 0
+
+# The crash case above stops by itself; this server keeps running until rollback stops it.
+write_stub "${WORK}/stub-server" wrong wrong
+deploy 3 "failed first install (running server, wrong version)" "${HOST}" internal "${WORK}/stub-server" sqlite
+check_first_install_undone "running stub"
+
+interrupt_install "interrupted first install" "${WORK}/stub-server"
+deploy 3 "failed redeploy after an interrupted first install" "${HOST}" internal "${WORK}/stub-server" sqlite
+check "interrupted first install was detected" logged "An earlier install was interrupted"
+check_first_install_undone "interrupted first install"
 
 deploy 0 "successful first install" "${HOST}" internal "${BINARY}" sqlite
 FIRST="$(readlink "${OPT_DIR}/current")"
 check "service active" systemctl is-active --quiet stream-cab
 check "service enabled" systemctl is-enabled --quiet stream-cab
 check "env file is root 0600" test "$(stat -c '%U %a' /etc/stream-cab/server.env)" == "root 600"
-check "staged env file removed" absent "${WORK}/staged.env"
 check "healthy through Caddy" healthy "${HOST}" "${CADDY_ROOT_CA}"
 check "Caddy came from its own repository" grep -q 'dl.cloudsmith.io' <(apt-cache policy caddy)
 check "unattended-upgrades covers Caddy" grep -q 'site=dl.cloudsmith.io' <(apt-config dump)
@@ -247,30 +324,82 @@ SECOND="$(readlink "${OPT_DIR}/current")"
 check "a new release directory is current" test "${SECOND}" != "${FIRST}"
 check "unchanged config did not reload Caddy" not grep -q 'Reloaded' <(journalctl -u caddy --since "${SINCE}" --no-pager)
 
+# Shows that the check above can see a reload at all.
+sleep 1
+SINCE="$(date '+%Y-%m-%d %H:%M:%S')"
+deploy 0 "install with a changed config" "${OTHER_HOST}" internal "${BINARY}" sqlite
+check "changed config reloaded Caddy" grep -q 'Reloaded' <(journalctl -u caddy --since "${SINCE}" --no-pager)
+deploy 0 "back to the first host" "${HOST}" internal "${BINARY}" sqlite
+
 BEFORE="$(snapshot)"
 deploy 3 "rollback after a bad env value" "${HOST}" internal "${BINARY}" bogus
 check_restored "bad env value"
 
 # Healthy on 8080 but wrong through Caddy, so the failure happens after the Caddyfile was swapped.
-cat >"${WORK}/stub-server" <<EOF
-#!/usr/bin/env python3
-import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        local = self.headers.get("Host", "").startswith("127.0.0.1")
-        health = {"version": "${VERSION}" if local else "wrong", "oauth_configured": True, "r2_configured": True}
-        body = json.dumps(health, separators=(",", ":")).encode()
-        self.send_response(200 if self.path == "/healthz" else 404)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-ThreadingHTTPServer(("", 8080), Handler).serve_forever()
-EOF
+write_stub "${WORK}/stub-server" "${VERSION}" wrong
 deploy 3 "rollback after the Caddy check fails" "${OTHER_HOST}" internal "${WORK}/stub-server" sqlite
 check_restored "Caddy check failure"
+
+# A marker in the staged unit shows that the old unit is restored and loaded again.
+sed -i 's/^\[Service\]$/[Service]\nEnvironment=STREAM_CAB_ROLLBACK_MARKER=1/' "${WORK}/scripts/stream-cab.service"
+check "marker added to the staged unit" grep -q STREAM_CAB_ROLLBACK_MARKER "${WORK}/scripts/stream-cab.service"
+deploy 3 "rollback of a changed unit" "${HOST}" internal "${BINARY}" bogus
+check_restored "changed unit"
+check "systemd no longer has the marker" not grep -q STREAM_CAB_ROLLBACK_MARKER \
+  <(systemctl show -p Environment stream-cab)
+cp "${SCRIPT_DIR}/stream-cab.service" "${WORK}/scripts/"
+
+# --- Caddy cannot reload -------------------------------------------------------------------
+
+BEFORE="$(snapshot)"
+PREVIOUS="$(readlink "${OPT_DIR}/current")"
+install -d /etc/systemd/system/caddy.service.d
+printf '[Service]\nExecReload=\nExecReload=/bin/false\n' >/etc/systemd/system/caddy.service.d/fail-reload.conf
+systemctl daemon-reload
+ENV_EXTRA="STREAM_CAB_TEST_EXTRA=1"
+deploy 4 "Caddy reload fails, also during rollback" "${OTHER_HOST}" internal "${BINARY}" sqlite
+ENV_EXTRA=""
+check "reload failure is reported" logged "Caddy could not be reloaded with the restored config"
+check_restored "failed Caddy reload"
+check "previous release is the running one" test \
+  "$(readlink "/proc/$(systemctl show -p MainPID --value stream-cab)/exe")" == "${PREVIOUS}/server"
+check "no pending install left" absent /var/lib/stream-cab-install/pending
+rm /etc/systemd/system/caddy.service.d/fail-reload.conf
+rmdir /etc/systemd/system/caddy.service.d
+systemctl daemon-reload
+deploy 0 "install once Caddy works again" "${HOST}" internal "${BINARY}" sqlite
+check "healthy once Caddy works again" healthy "${HOST}" "${CADDY_ROOT_CA}"
+
+# --- Interrupted and unreadable recovery state ---------------------------------------------
+
+BEFORE="$(snapshot)"
+interrupt_install "interrupted update" "${BINARY}"
+check "interrupted update left the new files live" test "$(snapshot)" != "${BEFORE}"
+deploy 3 "failed redeploy after an interrupted update" "${HOST}" internal "${BINARY}" bogus
+check "interrupted update was detected" logged "An earlier install was interrupted"
+check_restored "interrupted update"
+check "no pending install left" absent /var/lib/stream-cab-install/pending
+
+for bad in "" /var/lib/stream-cab-install/backup-missing; do
+  echo "${bad}" >/var/lib/stream-cab-install/pending
+  deploy 4 "unusable 'pending' (${bad:-empty})" "${HOST}" internal "${BINARY}" sqlite
+  check "unusable 'pending' is explained" logged "does not name a complete backup"
+  check_restored "unusable 'pending'"
+  rm /var/lib/stream-cab-install/pending
+done
+
+# --- Staged paths that point at live files --------------------------------------------------
+
+echo
+echo "--- symlinked --env"
+ln -s /etc/stream-cab/server.env "${WORK}/link.env"
+status=0
+bash "${WORK}/scripts/install.sh" --version "${VERSION}" --host "${HOST}" --tls internal \
+  --binary "${BINARY}" --env "${WORK}/link.env" >"${WORK}/deploy.log" 2>&1 || status=$?
+check "symlinked --env: exit 2 (got ${status})" test "${status}" -eq 2
+check "symlinked --env is explained" logged "not symlinks"
+check_restored "symlinked --env"
+rm "${WORK}/link.env"
 
 # --- Dropped session and the install lock --------------------------------------------------
 
@@ -286,6 +415,8 @@ for _ in $(seq 60); do
 done
 check "first install reached the health wait" grep -q 'Waiting for the server' "${WORK}/drop.log"
 deploy 75 "concurrent install is refused" "${HOST}" internal "${BINARY}" sqlite
+check "concurrent install is explained" logged "Another install is running."
+DROP_LOG="$(sed -n 's/.*; log: //p' "${WORK}/drop.log")"
 kill -HUP -- "-${DROP_PID}"
 wait "${DROP_PID}" || true
 DROP_PID=""
@@ -296,6 +427,9 @@ for _ in $(seq 150); do
   sleep 2
 done
 check "detached install finished" not install_running
+check "detached install rolled back" grep -q 'Restored and verified' "${DROP_LOG}"
+check "dropped session: staged env file removed" absent "${WORK}/drop.env"
+check "dropped session: no private stage directory left" no_stage_dirs
 check_restored "dropped session"
 
 # --- Pruning -------------------------------------------------------------------------------
@@ -314,26 +448,73 @@ install -d /etc/caddy/certs
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj '/CN=Test CA' \
   -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign' \
   -keyout "${WORK}/ca.key" -out "${WORK}/ca.pem" 2>/dev/null
+CERT_DIR="/etc/caddy/certs"
 make_cert() { # host, openssl validity arguments...
   local host="$1"
   shift
   openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=${host}" \
-    -keyout /etc/caddy/certs/stream-cab.key -out "${WORK}/leaf.csr" 2>/dev/null
+    -keyout "${CERT_DIR}/stream-cab.key" -out "${WORK}/leaf.csr" 2>/dev/null
+  chmod 600 "${CERT_DIR}/stream-cab.key"
   printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\n' "${host}" >"${WORK}/leaf.ext"
   openssl x509 -req -in "${WORK}/leaf.csr" -CA "${WORK}/ca.pem" -CAkey "${WORK}/ca.key" -CAcreateserial \
-    -extfile "${WORK}/leaf.ext" -out /etc/caddy/certs/stream-cab.crt "$@" 2>/dev/null
+    -extfile "${WORK}/leaf.ext" -out "${CERT_DIR}/stream-cab.crt" "$@" 2>/dev/null
 }
 
 BEFORE="$(snapshot)"
 make_cert "${OTHER_HOST}" -days 1
 deploy 1 "certificate for another host" "${HOST}" file "${BINARY}" sqlite --ca-file "${WORK}/ca.pem"
+check "wrong host is explained" logged "is expired, not for ${HOST}, or not trusted"
 check_restored "wrong host"
 make_cert "${HOST}" -not_before 20200101000000Z -not_after 20200102000000Z
 deploy 1 "expired certificate" "${HOST}" file "${BINARY}" sqlite --ca-file "${WORK}/ca.pem"
+check "expiry is explained" logged "is expired, not for ${HOST}, or not trusted"
 check_restored "expired certificate"
 make_cert "${HOST}" -days 1
 deploy 1 "private issuer without --ca-file" "${HOST}" file "${BINARY}" sqlite
+check "unknown issuer is explained" logged "private issuer: pass --ca-file"
 check_restored "unknown issuer"
 deploy 0 "TLS from files" "${HOST}" file "${BINARY}" sqlite --ca-file "${WORK}/ca.pem"
 check "healthy with the file certificate" healthy "${HOST}" "${WORK}/ca.pem"
 check "key is readable only by caddy" test "$(stat -c '%U %a' /etc/caddy/certs/stream-cab.key)" == "caddy 400"
+
+# --- Staged certificates -------------------------------------------------------------------
+
+fingerprint() { openssl x509 -noout -fingerprint -sha256 "$@"; }
+served() {
+  openssl s_client -connect 127.0.0.1:443 -servername "${HOST}" </dev/null 2>/dev/null | fingerprint
+}
+live_pair() { sha256sum /etc/caddy/certs/stream-cab.crt /etc/caddy/certs/stream-cab.key; }
+CERT_DIR="${WORK}/certs"
+install -d -m 0700 "${CERT_DIR}"
+STAGED=(--ca-file "${WORK}/ca.pem" --cert "${CERT_DIR}/stream-cab.crt" --key "${CERT_DIR}/stream-cab.key")
+
+make_cert "${HOST}" -days 2
+RENEWED="$(fingerprint -in "${CERT_DIR}/stream-cab.crt")"
+check "the renewed certificate differs from the served one" test "$(served)" != "${RENEWED}"
+deploy 0 "renewed certificate" "${HOST}" file "${BINARY}" sqlite "${STAGED[@]}"
+check "renewed certificate is served" test "$(served)" == "${RENEWED}"
+check "installed key is readable only by caddy" test "$(stat -c '%U %a' /etc/caddy/certs/stream-cab.key)" == "caddy 400"
+check "staged key removed after success" absent "${CERT_DIR}/stream-cab.key"
+
+BEFORE="$(snapshot)"
+PAIR="$(live_pair)"
+make_cert "${HOST}" -days 2
+write_stub "${WORK}/stub-server" "${VERSION}" wrong
+deploy 3 "failed install with another certificate" "${HOST}" file "${WORK}/stub-server" sqlite "${STAGED[@]}"
+check_restored_file() {
+  check "$1: same release, env file, unit and Caddyfile" test "$(snapshot)" == "${BEFORE}"
+  check "$1: old certificate and key" test "$(live_pair)" == "${PAIR}"
+  check "$1: old certificate is served" test "$(served)" == "${RENEWED}"
+  check "$1: healthy through Caddy" healthy "${HOST}" "${WORK}/ca.pem"
+}
+check_restored_file "failed certificate swap"
+check "staged key removed after failure" absent "${CERT_DIR}/stream-cab.key"
+
+make_cert "${HOST}" -days 2
+exec 8>/run/stream-cab-install.lock
+flock 8
+deploy 75 "locked install with a staged certificate" "${HOST}" file "${BINARY}" sqlite "${STAGED[@]}"
+exec 8>&-
+check "staged key removed after exit 75" absent "${CERT_DIR}/stream-cab.key"
+check "no private stage directory left after exit 75" no_stage_dirs
+check_restored_file "exit 75"
