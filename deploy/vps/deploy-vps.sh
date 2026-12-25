@@ -27,7 +27,7 @@ ENC_SECRET="stream-cab-encryption-key"
 
 LOCAL_TMP=""
 REMOTE_STAGE=""
-STAGE_STATE="removable" # or "running", "interrupted": both keep the staging directory
+STAGE_STATE="removable" # or "unknown", "running", "interrupted": all keep the staging directory
 KEY_PENDING=0           # 1 while a new Google key may exist that is neither installed nor dealt with
 KEY_TEMP=""             # the key's temporary file on the server, or a pattern until its name is known
 NEW_KEY_ID=""
@@ -53,12 +53,20 @@ log_command() {
 
 # shellcheck disable=SC2317,SC2329 # only called from the EXIT trap
 print_install_status_commands() {
-  if [[ "${STAGE_STATE}" == "interrupted" ]]; then
-    echo "No install is running, but an interrupted install will be undone by the next deploy." >&2
-  else
-    echo "The install continues, or rolls back, by itself on the server." >&2
-  fi
-  echo "${REMOTE_STAGE} was NOT removed because the install may still be using it." >&2
+  case "${STAGE_STATE}" in
+    running)
+      echo "An install unit is running: it continues, or rolls back, by itself on the server." >&2
+      echo "${REMOTE_STAGE} was NOT removed because the install may still be using it." >&2
+      ;;
+    interrupted)
+      echo "No install is running, but an interrupted install will be undone by the next deploy." >&2
+      echo "${REMOTE_STAGE} was NOT removed." >&2
+      ;;
+    *)
+      echo "The install may still be running or may have finished; its state is not known." >&2
+      echo "${REMOTE_STAGE} was NOT removed because the install may still be using it." >&2
+      ;;
+  esac
   log_command >&2
   cat >&2 <<EOF
   State: ssh root@${VPS_HOST} 'systemctl list-units "stream-cab-install-*"; systemctl status stream-cab caddy --no-pager; readlink /opt/stream-cab/current'
@@ -338,10 +346,10 @@ rm -f -- ${KEY_TEMP} || exit 1
 printf 'live '
 if [ -e ${LIVE_KEY} ] || [ -L ${LIVE_KEY} ]; then python3 -I -c '${READ_KEY_ID}' ${LIVE_KEY}; else echo absent; fi")"; then
     if [[ -n "${NEW_KEY_ID}" ]]; then
-      echo "ERROR: The server cannot be reached, so the new Google key (ID ${NEW_KEY_ID}) was KEPT: it may be installed." >&2
+      echo "ERROR: The server could not be checked, so the new Google key (ID ${NEW_KEY_ID}) was KEPT: it may be installed." >&2
       echo "       Compare it with private_key_id in ${LIVE_KEY}; delete it only if they differ." >&2
     else
-      echo "ERROR: The server cannot be reached and the new key's ID is unknown. Nothing was deleted." >&2
+      echo "ERROR: The server could not be checked and the new key's ID is unknown. Nothing was deleted." >&2
     fi
     echo "       A temporary key file may remain: ssh root@${VPS_HOST} 'rm -f ${KEY_TEMP}'" >&2
     key_commands "${NEW_KEY_ID}"
@@ -371,6 +379,7 @@ if [ -e ${LIVE_KEY} ] || [ -L ${LIVE_KEY} ]; then python3 -I -c '${READ_KEY_ID}'
     echo "ERROR: Installing the new Google key failed. The new key (ID ${NEW_KEY_ID}) was deleted." >&2
   else
     echo "ERROR: Installing the new Google key failed, and so did deleting it (ID ${NEW_KEY_ID})." >&2
+    echo "       The key may already be gone: the Check command below shows it." >&2
     key_commands "${NEW_KEY_ID}"
   fi
   KEY_PENDING=0
@@ -413,7 +422,7 @@ install_new_key() {
     die "Organization policy iam.disableServiceAccountKeyCreation blocks key creation in ${PROJECT_ID}. No key was created. An Organization Policy Administrator must allow it for this project, then run this again."
   fi
   if ((pipe[0] != 0)); then
-    echo "ERROR: gcloud could not create the key. Does ${SA_EMAIL} exist? To create it:" >&2
+    echo "ERROR: gcloud reported an error while creating the key. Does ${SA_EMAIL} exist? To create it:" >&2
     echo "  mise x -- gcloud iam service-accounts create stream-cab-vps --project=${PROJECT_ID}" >&2
     echo "  mise x -- gcloud projects add-iam-policy-binding ${PROJECT_ID} --member=serviceAccount:${SA_EMAIL} --role=roles/datastore.user --condition=None" >&2
   fi
@@ -428,7 +437,7 @@ ln '${temp}' ${LIVE_KEY} && rm -f -- '${temp}' && echo \"\$id\"")"; then
       echo "==> Installed Google key ID ${installed} at ${LIVE_KEY}."
       return 0
     fi
-    echo "ERROR: The server did not accept the new key." >&2
+    echo "ERROR: Installing the new key on the server did not report success." >&2
   fi
   settle_new_key || exit 1
   echo "==> The new Google key (ID ${NEW_KEY_ID}) is installed despite the error; continuing."
@@ -477,7 +486,7 @@ remote_sum="$(remote "sha256sum '${REMOTE_STAGE}/server'")" || die "Could not ve
 # ---------------------------------------------------------------------------
 
 echo "==> Running install.sh on the server..."
-STAGE_STATE="running"
+STAGE_STATE="unknown"
 status=0
 remote "bash '${REMOTE_STAGE}/install.sh' --version '${VERSION}' --host '${PUBLIC_HOST}' --tls '${TLS_MODE}' --binary '${REMOTE_STAGE}/server' --env '${REMOTE_STAGE}/server.env' ${tls_args}" ||
   status=$?
@@ -498,11 +507,16 @@ fi')" || state="unknown"
   case "${state}" in
     idle)
       STAGE_STATE="removable"
-      echo "ERROR: The install failed. No install is running or left interrupted. See why in its log:" >&2
+      echo "ERROR: install.sh reported a failure. No install is running now or left interrupted, but the result is not confirmed." >&2
+      echo "       Check its log and which release is live:" >&2
       log_command >&2
+      echo "  Live:  ssh root@${VPS_HOST} 'readlink /opt/stream-cab/current'" >&2
       exit 1
       ;;
-    running) die "install.sh ended with status 1, but an install unit is still running." ;;
+    running)
+      STAGE_STATE="running"
+      die "install.sh ended with status 1, but an install unit is still running."
+      ;;
     interrupted)
       STAGE_STATE="interrupted"
       die "install.sh ended with status 1 and left an install part way."

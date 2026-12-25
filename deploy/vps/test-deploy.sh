@@ -137,7 +137,10 @@ case "\$*" in
       exit 1
     fi
     [ -z "\${CREATE_FAIL:-}" ] || { echo "ERROR: deadline exceeded" >&2; exit 1; }
-    [ "\${BLOCK_GCLOUD:-}" != create-none ] || $block gcloud || exit 1
+    if [ "\${BLOCK_GCLOUD:-}" = create-none ]; then
+      [ -z "\${SSH_DEAD:-}" ] || : >"\$CASE/dead"
+      $block gcloud || exit 1
+    fi
     sleep "\${CREATE_DELAY:-0}"
     # Another deploy installs a key while this one is being created.
     if [ -n "\${LIVE_KEY_RACE:-}" ]; then
@@ -179,8 +182,9 @@ esac
 EOF
 
 # Knobs: SSH_UNREACHABLE; SSH_FAIL (matching command does not run, exit 255); SSH_DROP (runs, then
-# exit 255); SSH_DEAD (after a failed, dropped or signalled command, nothing else gets through);
-# BLOCK_SSH (a matching command blocks, after running unless BLOCK_WHEN=before).
+# exit 255); SSH_DEAD (after a failed or dropped command, a signal to a blocked one, or a signal
+# during gcloud's create-none, nothing else gets through); BLOCK_SSH (a matching command blocks,
+# after running unless BLOCK_WHEN=before). Remote commands start with umask 022, as root's do.
 stub "${STUBS}" ssh <<EOF
 trap 'exit 255' HUP INT TERM
 ${record}
@@ -234,7 +238,7 @@ case "\$command" in
     command="\${command//\/root\//\$S/root/}"
     command="\${command//\/run\/systemd/\$S/run/systemd}"
     command="\${command//\/var\/lib\//\$S/var/lib/}"
-    output="\$(PATH="${REMOTE_STUBS}:\$PATH" /bin/bash -c "\$command")" || status=\$?
+    output="\$(umask 022; PATH="${REMOTE_STUBS}:\$PATH" /bin/bash -c "\$command")" || status=\$?
     ;;
 esac
 pause after
@@ -263,6 +267,15 @@ cp "\${files[@]}" "\$dest"
 [ -z "\${CORRUPT:-}" ] || echo corrupted >>"\$dest/server"
 EOF
 
+# LATE_LN: an 'ln' left over from a lost session completes just before the temporary key is removed.
+stub "${REMOTE_STUBS}" rm <<'EOF'
+if [ -n "${LATE_LN:-}" ]; then
+  case "${3:-}" in
+    */.gcp.json.*) [ -f "$3" ] && ln "$3" "${3%/*}/gcp.json" && : >"$CASE/late-ln.ran" ;;
+  esac
+fi
+exec /bin/rm "$@"
+EOF
 stub "${REMOTE_STUBS}" id <<'EOF'
 echo "${REMOTE_UID:-0}"
 EOF
@@ -422,6 +435,31 @@ new_key_kept() {
   grep -q '^abc123 ' "${CASE}/keys" || fail "new key is gone"
 }
 not_installed() { [[ ! -e "${CASE}/install.args" ]] || fail "install.sh ran"; }
+mode_is() { # path under the fake server, octal mode
+  local mode
+  mode="$("${PYTHON}" -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o7777))' "${CASE}/server$1")" || mode="missing"
+  [[ "${mode}" == "$2" ]] || fail "$1 has mode ${mode}, expected $2"
+}
+# What is said about an install whose staging directory was kept, by what is known about it.
+says_running() {
+  says "An install unit is running: it continues, or rolls back, by itself"
+  says "may still be using it"
+  never_says "state is not known"
+  never_says "No install is running"
+}
+says_interrupted() {
+  says "No install is running, but an interrupted install will be undone by the next deploy."
+  never_says "may still be using"
+  never_says "by itself"
+  never_says "may still be running"
+  never_says "state is not known"
+}
+says_unknown() {
+  says "may still be running or may have finished; its state is not known."
+  never_says "by itself"
+  never_says "An install unit is running"
+  never_says "No install is running"
+}
 
 # ---------------------------------------------------------------------------
 # Inputs
@@ -552,6 +590,8 @@ status_is 0
 says "Installed Google key ID abc123"
 says "browsers will reject the certificate"
 server_key_is abc123
+mode_is /etc/stream-cab/gcp.json 600
+mode_is /etc/stream-cab 700
 no_temp_key
 new_key_kept
 staging_removed
@@ -645,11 +685,27 @@ says "keys list"
 new_key_kept
 not_installed
 
+new_case "a leftover ln completes just before the temporary key is removed"
+deploy "SSH_FAIL=ln '/etc/stream-cab" LATE_LN=1
+status_is 0
+[[ -e "${CASE}/late-ln.ran" ]] || fail "the leftover ln did not run"
+says "is installed despite the error"
+new_key_kept
+server_key_is abc123
+no_temp_key
+
+says_delete_failed() {
+  says "so did deleting it (ID abc123)"
+  says "The key may already be gone: the Check command below shows it."
+  says "Check:  mise x -- gcloud iam service-accounts keys list"
+  says "keys delete abc123"
+  never_says "was deleted"
+}
+
 new_case "deleting the new key fails"
 deploy "SSH_FAIL=ln '/etc/stream-cab" DELETE_FAIL=1
 status_is 1
-says "so did deleting it (ID abc123)"
-says "keys delete abc123"
+says_delete_failed
 
 # The live key must survive byte for byte; replacing 'ln' with 'mv -f' must fail this.
 live_key_survives() {
@@ -741,6 +797,17 @@ not_called 'keys delete'
 no_temp_key
 not_installed
 
+new_case "INT before there is a key, then the server is unreachable"
+ETC_MAY_CHANGE=1 # the temporary file cannot be removed
+interrupt INT BLOCK_GCLOUD=create-none SSH_DEAD=1
+status_is 130
+says "could not be checked and the new key's ID is unknown. Nothing was deleted."
+temp_keys=("${CASE}"/server/etc/stream-cab/.gcp.json.*)
+[[ -f "${temp_keys[0]}" ]] || fail "no temporary file on the server"
+says "rm -f /etc/stream-cab/${temp_keys[0]##*/}'"
+not_called 'keys delete'
+not_installed
+
 new_case "INT during ln, before it ran"
 interrupt INT "BLOCK_SSH=ln '/etc/stream-cab" BLOCK_WHEN=before
 deleted_after 130
@@ -760,8 +827,7 @@ deleted_after 130
 new_case "INT during a key deletion that then fails"
 interrupt INT "SSH_FAIL=ln '/etc/stream-cab" BLOCK_GCLOUD=delete DELETE_FAIL=1
 status_is 130
-says "so did deleting it (ID abc123)"
-says "keys delete abc123"
+says_delete_failed
 no_temp_key
 
 for when in before after; do
@@ -778,6 +844,7 @@ server_key
 interrupt INT "BLOCK_SSH=/install.sh' --version"
 status_is 130
 says "was NOT removed"
+says_unknown
 says "/var/log/stream-cab/install-"
 says "systemctl list-units"
 staging_kept
@@ -932,9 +999,15 @@ install_exit() { # status, message
   says "$2"
   staging_removed
 }
-install_exit 1 "The install failed. No install is running or left interrupted."
+install_exit 1 "install.sh reported a failure. No install is running now or left interrupted, but the result is not confirmed."
+says "tail -n 50"
 says "/var/log/stream-cab/install-"
+says "'readlink /opt/stream-cab/current'"
+never_says "The install failed"
 never_says "nothing was changed"
+never_says "Nothing was changed"
+never_says "was NOT removed"
+never_says "may still be running"
 grep -qxF 'list-units --all --no-legend --plain --state=active,activating,deactivating,reloading stream-cab-install-*' \
   "${CASE}/systemctl.log" || fail "wrong unit check"
 
@@ -954,9 +1027,12 @@ kept_after_exit_1() { # name, message, VAR=value
 }
 for state in active activating deactivating; do
   kept_after_exit_1 "${state} unit" "an install unit is still running" "UNIT_ACTIVE=${state}"
+  says_running
 done
 kept_after_exit_1 pending "an interrupted install will be undone by the next deploy"
+says_interrupted
 kept_after_exit_1 "check fails" "checking whether it is still running failed" UNIT_CHECK_FAIL=1
+says_unknown
 
 install_exit 2 "rejected its arguments"
 install_exit 3 "previous release was restored"
@@ -969,6 +1045,7 @@ for knob in INSTALL_RC=255 "SSH_DROP=/install.sh'" INSTALL_RC=137; do
   deploy "${knob}"
   if [[ "${knob}" == INSTALL_RC=137 ]]; then status_is 137; else status_is 255; fi
   says "was NOT removed"
+  says_unknown
   says "/var/log/stream-cab/install-"
   says "systemctl list-units"
   staging_kept
