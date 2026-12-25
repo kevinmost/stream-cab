@@ -69,6 +69,43 @@ expect_usage_error "--cert without --key" --version v1 --host cab.example.com --
 expect_usage_error "--cert outside file mode" --version v1 --host cab.example.com --tls acme \
   --binary "${WORK}/x" --env "${WORK}/y" --cert "${WORK}/c" --key "${WORK}/k"
 
+# A bad command line must still delete the staged secrets, wherever they appear in it.
+bad_args() { # description, expected (deleted or kept), install.sh arguments...
+  local name="$1" want="$2" status=0 ok=1 file
+  shift 2
+  (umask 077 && echo secret >"${WORK}/staged.env" && echo secret >"${WORK}/staged.key")
+  bash "${INSTALL}" "$@" >/dev/null 2>&1 || status=$?
+  ((status == 2)) || ok=0
+  for file in "${WORK}/staged.env" "${WORK}/staged.key"; do
+    if [[ "${want}" == "deleted" ]]; then
+      [[ ! -e "${file}" ]] || ok=0
+    else
+      [[ -f "${file}" ]] || ok=0
+    fi
+  done
+  if ((ok == 1)); then pass "staged secrets ${want}: ${name}"; else fail "staged secrets ${want}: ${name} (exit ${status})"; fi
+}
+STAGED=(--env "${WORK}/staged.env" --key "${WORK}/staged.key")
+# install.sh needs GNU realpath to tell live paths apart; without it, it deletes nothing.
+if realpath -m -- / >/dev/null 2>&1; then
+  bad_args "unknown flag after them" deleted "${STAGED[@]}" --bogus x
+  bad_args "unknown flag before them" deleted --bogus "${STAGED[@]}"
+  bad_args "missing option value" deleted "${STAGED[@]}" --host
+  bad_args "--render-caddyfile" kept --render-caddyfile "${STAGED[@]}" --bogus x
+
+  echo secret >"${WORK}/target"
+  ln -s "${WORK}/target" "${WORK}/link.env"
+  status=0
+  bash "${INSTALL}" --env "${WORK}/link.env" --bogus x >/dev/null 2>&1 || status=$?
+  if ((status == 2)) && [[ -L "${WORK}/link.env" && -f "${WORK}/target" ]]; then
+    pass "bad command line keeps a symlinked --env and its target"
+  else
+    fail "bad command line keeps a symlinked --env and its target (exit ${status})"
+  fi
+else
+  skip "staged secret deletion on a bad command line (needs GNU realpath)"
+fi
+
 if command -v systemd-analyze >/dev/null; then
   # The release binary does not exist here, so point ExecStart at something that does.
   sed 's|^ExecStart=.*|ExecStart=/bin/true|' "${SCRIPT_DIR}/stream-cab.service" >"${WORK}/stream-cab.service"
