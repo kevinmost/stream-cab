@@ -33,6 +33,7 @@ stub() { # directory name, body on stdin
   { echo '#!/bin/bash'; echo 'set -u'; cat; } >"$1/$2"
   chmod +x "$1/$2"
 }
+# shellcheck disable=SC2016 # expanded when a stub runs
 record='printf "%s" "$(basename "$0")" >>"$CASE/argv.log"; printf " %s" "$@" >>"$CASE/argv.log"; echo >>"$CASE/argv.log"'
 
 stub "${STUBS}" git <<EOF
@@ -51,6 +52,7 @@ EOF
 
 stub "${STUBS}" go <<EOF
 ${record}
+[ -z "\${GO_FAIL:-}" ] || exit 1
 echo "go-env CGO_ENABLED=\${CGO_ENABLED:-} GOOS=\${GOOS:-} GOARCH=\${GOARCH:-}" >>"\$CASE/argv.log"
 while [ \$# -gt 0 ]; do
   if [ "\$1" = -o ]; then echo binary >"\$2"; fi
@@ -63,6 +65,62 @@ ${record}
 [ -z "\${CURL_FAIL:-}" ] || { echo "curl: (7) Failed to connect" >&2; exit 7; }
 printf '{"ok":true,"version":"%s"}\n' "\${CURL_VERSION:-\$("${GIT}" -C "\$CASE/repo" rev-parse --short HEAD)}"
 EOF
+
+# A stub stops here, once per case, until the driver below has signalled it or closed the output.
+# Like ssh, the 'ssh' flavour exits 255 on a signal; gcloud dies from it. The alarm ends a hung test.
+cat >"${WORK}/block.py" <<'EOF'
+import os, signal, sys, time
+
+for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(number, (lambda *_: os._exit(255)) if sys.argv[1] == "ssh" else signal.SIG_DFL)
+signal.alarm(20)
+case = os.environ["CASE"]
+if not os.path.exists(case + "/ready"):
+    open(case + "/ready", "w").close()
+    while not os.path.exists(case + "/go"):
+        time.sleep(0.02)
+EOF
+
+# driver.py SIGNAL|- CLOSE(0|1) COMMAND...: runs the command in its own session, waits until a stub
+# blocks, then closes the command's output and/or signals the whole session, as a terminal would.
+cat >"${WORK}/driver.py" <<'EOF'
+import os, signal, subprocess, sys, time
+
+name, close, command = sys.argv[1], sys.argv[2] == "1", sys.argv[3:]
+case = os.environ["CASE"]
+
+def reset():
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGPIPE):
+        signal.signal(number, signal.SIG_DFL)
+
+process = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=reset,
+                           stdout=subprocess.PIPE if close else None, stderr=subprocess.STDOUT if close else None)
+
+def give_up(message):
+    os.killpg(process.pid, signal.SIGKILL)
+    print("driver: " + message)
+    sys.exit(99)
+
+deadline = time.time() + 20
+while not os.path.exists(case + "/ready"):
+    if process.poll() is not None:
+        print("driver: the script ended before reaching the blocking point")
+        sys.exit(99)
+    if time.time() > deadline:
+        give_up("never reached the blocking point")
+    time.sleep(0.02)
+if close:
+    process.stdout.close()
+if name != "-":
+    os.killpg(process.pid, getattr(signal, "SIG" + name))
+open(case + "/go", "w").close()
+try:
+    status = process.wait(20)
+except subprocess.TimeoutExpired:
+    give_up("the script did not end")
+sys.exit(status if status >= 0 else 128 - status)
+EOF
+block="\"${PYTHON}\" \"${WORK}/block.py\""
 
 stub "${STUBS}" gcloud <<EOF
 ${record}
@@ -79,16 +137,36 @@ case "\$*" in
       exit 1
     fi
     [ -z "\${CREATE_FAIL:-}" ] || { echo "ERROR: deadline exceeded" >&2; exit 1; }
+    [ "\${BLOCK_GCLOUD:-}" != create-none ] || $block gcloud || exit 1
     sleep "\${CREATE_DELAY:-0}"
+    # Another deploy installs a key while this one is being created.
+    if [ -n "\${LIVE_KEY_RACE:-}" ]; then
+      mkdir -p "\$CASE/server/etc/stream-cab"
+      printf '%s\n' "\$LIVE_KEY_RACE" >"\$CASE/server/etc/stream-cab/gcp.json"
+      cp "\$CASE/server/etc/stream-cab/gcp.json" "\$CASE/live.expected"
+    fi
     printf 'abc123 \n' >>"\$CASE/keys"
     printf '{"type":"service_account","project_id":"test-project","private_key_id":"abc123","private_key":"PRIVATEKEYMATERIAL","client_email":"%s"}\n' \\
       "\${NEW_KEY_EMAIL:-stream-cab-vps@test-project.iam.gserviceaccount.com}" || exit 1
+    case "\${BLOCK_GCLOUD:-}" in
+      create-early | create-late)
+        # So that the server's temporary file holds the key when the signal arrives.
+        for _ in {1..500}; do
+          grep -q client_email "\$CASE"/server/etc/stream-cab/.gcp.json.* 2>/dev/null && break
+          sleep 0.02
+        done
+        ;;
+    esac
+    [ "\${BLOCK_GCLOUD:-}" != create-early ] || $block gcloud || exit 1
     echo "created key [abc123] of type [json] as [-] for [stream-cab-vps@test-project.iam.gserviceaccount.com]" >&2
+    [ "\${BLOCK_GCLOUD:-}" != create-late ] || $block gcloud || exit 1
     ;;
-  "iam service-accounts keys list --iam-account=stream-cab-vps@test-project.iam.gserviceaccount.com --project=test-project --managed-by=user "*)
+  "iam service-accounts keys list --iam-account=stream-cab-vps@test-project.iam.gserviceaccount.com --project=test-project --managed-by=user --format=value(name.basename(),disabled)")
+    [ -z "\${KEYS_LIST_FAIL:-}" ] || { echo "ERROR: PERMISSION_DENIED" >&2; exit 1; }
     cat "\$CASE/keys"
     ;;
   "iam service-accounts keys delete "*" --iam-account=stream-cab-vps@test-project.iam.gserviceaccount.com --project=test-project --quiet")
+    [ "\${BLOCK_GCLOUD:-}" != delete ] || $block gcloud || exit 1
     [ -z "\${DELETE_FAIL:-}" ] || exit 1
     grep -v "^\$5 " "\$CASE/keys" >"\$CASE/keys.new"
     mv "\$CASE/keys.new" "\$CASE/keys"
@@ -101,8 +179,10 @@ esac
 EOF
 
 # Knobs: SSH_UNREACHABLE; SSH_FAIL (matching command does not run, exit 255); SSH_DROP (runs, then
-# exit 255); SSH_DEAD (after a failed or dropped command, nothing else gets through).
+# exit 255); SSH_DEAD (after a failed, dropped or signalled command, nothing else gets through);
+# BLOCK_SSH (a matching command blocks, after running unless BLOCK_WHEN=before).
 stub "${STUBS}" ssh <<EOF
+trap 'exit 255' HUP INT TERM
 ${record}
 opts=""
 while [ "\$1" = -o ]; do opts="\$opts \$2"; shift 2; done
@@ -117,18 +197,32 @@ drop() { [ -z "\${SSH_DEAD:-}" ] || : >"\$CASE/dead"; exit 255; }
 if [ -n "\${SSH_FAIL:-}" ]; then case "\$command" in *"\$SSH_FAIL"*) drop ;; esac; fi
 S="\$CASE/server"
 status=0
+output=""
+pause() { # before or after
+  [ -n "\${BLOCK_SSH:-}" ] && [ "\${BLOCK_WHEN:-after}" = "\$1" ] || return 0
+  case "\$original" in *"\$BLOCK_SSH"*) ;; *) return 0 ;; esac
+  trap drop HUP INT TERM
+  $block ssh || drop
+}
+pause before
 case "\$command" in
   "bash '/root/"*"/install.sh'"*)
     eval "set -- \${command#bash }"
     script="\$1"; shift
     [ -f "\$S\$script" ] || echo "BAD install.sh was not uploaded" >>"\$CASE/bad.log"
     printf '%s\n' "\$@" >"\$CASE/install.args"
+    staged="\$S\${script%/*}"
+    [ "\$(cat "\$staged/server")" = binary ] || echo "BAD the uploaded binary differs" >>"\$CASE/bad.log"
+    for file in install.sh stream-cab.service Caddyfile.template; do
+      cmp -s "\$staged/\$file" "\$CASE/repo/deploy/vps/\$file" || echo "BAD uploaded \$file differs" >>"\$CASE/bad.log"
+    done
     for secret in "\$FAKE_ENC_KEY" "\$R2_SECRET_ACCESS_KEY" PRIVATEKEYMATERIAL TLSKEYMATERIAL; do
       if grep -rqF -- "\$secret" "\$CASE/tmp" "\$CASE/repo"; then echo "BAD secret on local disk" >>"\$CASE/bad.log"; fi
     done
     while [ \$# -gt 1 ]; do
       case "\$1" in
         --env) cp "\$S\$2" "\$CASE/server.env.seen"; "${PYTHON}" -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "\$S\$2" >"\$CASE/env.mode"; rm "\$S\$2" ;;
+        --cert) cp "\$S\$2" "\$CASE/tls.crt.seen" ;;
         --key) cp "\$S\$2" "\$CASE/tls.key.seen"; "${PYTHON}" -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "\$S\$2" >"\$CASE/key.mode"; rm "\$S\$2" ;;
       esac
       shift 2
@@ -139,10 +233,12 @@ case "\$command" in
     command="\${command//\/etc\//\$S/etc/}"
     command="\${command//\/root\//\$S/root/}"
     command="\${command//\/run\/systemd/\$S/run/systemd}"
+    command="\${command//\/var\/lib\//\$S/var/lib/}"
     output="\$(PATH="${REMOTE_STUBS}:\$PATH" /bin/bash -c "\$command")" || status=\$?
-    [ -z "\$output" ] || printf '%s\n' "\${output//\$S/}"
     ;;
 esac
+pause after
+[ -z "\$output" ] || printf '%s\n' "\${output//\$S/}"
 if [ -n "\${SSH_DROP:-}" ]; then case "\$original" in *"\$SSH_DROP"*) drop ;; esac; fi
 exit "\$status"
 EOF
@@ -150,6 +246,10 @@ EOF
 stub "${STUBS}" scp <<EOF
 ${record}
 [ -z "\${SCP_FAIL:-}" ] || exit 1
+[ -z "\${BLOCK_SCP:-}" ] || $block ssh || exit 255
+for o in BatchMode=yes StrictHostKeyChecking=yes ConnectTimeout= ServerAliveInterval=; do
+  case " \$* " in *" -o \$o"*) ;; *) echo "BAD scp without \$o" >>"\$CASE/bad.log" ;; esac
+done
 files=()
 while [ \$# -gt 1 ]; do
   case "\$1" in
@@ -175,9 +275,15 @@ EOF
 stub "${REMOTE_STUBS}" sha256sum <<EOF
 "${PYTHON}" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest(), "", sys.argv[1])' "\$1"
 EOF
-for tool in systemctl systemd-run journalctl flock openssl realpath apt-get runuser getent ip; do
+for tool in systemd-run journalctl flock openssl realpath apt-get runuser getent ip; do
   stub "${REMOTE_STUBS}" "${tool}" </dev/null
 done
+stub "${REMOTE_STUBS}" systemctl <<'EOF'
+[ "${1:-}" = list-units ] || exit 0
+echo "$*" >>"$CASE/systemctl.log"
+[ -z "${UNIT_CHECK_FAIL:-}" ] || exit 1
+[ -z "${UNIT_ACTIVE:-}" ] || echo "stream-cab-install-1.service loaded $UNIT_ACTIVE running install"
+EOF
 
 # ---------------------------------------------------------------------------
 # Throwaway repository
@@ -216,6 +322,15 @@ new_case() { # name
   : >"${CASE}/bad.log"
   # A key that belongs to someone else and must survive every case.
   echo 'ffff0000 ' >"${CASE}/keys"
+  DRIVE=()
+  FLAGS=()
+  CLOSED=0
+  ETC_MAY_CHANGE=0
+}
+
+# Files, links, modes and contents under the fake /etc; empty directories do not count.
+etc_state() {
+  (cd "${CASE}/server/etc" && find . ! -type d -exec ls -ln {} \; && find . -type f -exec cksum {} +) | sort
 }
 
 server_key() { # json fields override: email, key id, mode
@@ -228,6 +343,7 @@ server_key() { # json fields override: email, key id, mode
 
 deploy() { # VAR=value overrides
   STATUS=0
+  ETC_BEFORE="$(etc_state)"
   env -i PATH="${STUBS}:/usr/bin:/bin" HOME="${CASE}/home" TMPDIR="${CASE}/tmp" CASE="${CASE}" \
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     GOOGLE_APPLICATION_CREDENTIALS=/nonexistent FAKE_ENC_KEY="${ENC_KEY}" \
@@ -235,8 +351,17 @@ deploy() { # VAR=value overrides
     HUB_CONTACT_EMAIL=ops@test.invalid HUB_GOOGLE_CLIENT_ID=client-id \
     HUB_GOOGLE_CLIENT_SECRET="${CLIENT_SECRET}" R2_ACCOUNT_ID=account \
     R2_ACCESS_KEY_ID="${R2_KEY_ID}" R2_SECRET_ACCESS_KEY="${R2_SECRET}" \
-    "$@" /bin/bash "${CASE}/repo/deploy/vps/deploy-vps.sh" >"${CASE}/out" 2>&1 </dev/null || STATUS=$?
+    "$@" ${DRIVE[@]+"${DRIVE[@]}"} /bin/bash ${FLAGS[@]+"${FLAGS[@]}"} "${CASE}/repo/deploy/vps/deploy-vps.sh" \
+    >"${CASE}/out" 2>&1 </dev/null || STATUS=$?
   check_invariants
+}
+
+# Runs deploy, and when a stub blocks, sends the signal (or "-" for none) to the script's session.
+# CLOSED=1 also closes the script's output first.
+interrupt() { # signal, VAR=value overrides
+  DRIVE=("${PYTHON}" "${WORK}/driver.py" "$1" "${CLOSED}")
+  shift
+  deploy "$@"
 }
 
 fail() {
@@ -255,11 +380,25 @@ check_invariants() {
   ! grep -Eq 'gcloud (run|beta run|dns|domains)|secrets (create|versions add)|cloudflare|dns' "${CASE}/argv.log" ||
     fail "forbidden gcloud or DNS call"
   grep -q '^ffff0000 ' "${CASE}/keys" || fail "deleted a key it did not create"
-  grep -qF 'DNS was not changed.' "${CASE}/out" || fail "did not say that DNS was not changed"
+  ((CLOSED == 1)) || grep -qF 'DNS was not changed.' "${CASE}/out" || fail "did not say that DNS was not changed"
+  check_etc
+}
+
+# Unless install.sh ran, only a new key may change /etc, and only by adding the live key file.
+check_etc() {
+  if [[ -e "${CASE}/install.args" ]] || ((ETC_MAY_CHANGE == 1)); then return 0; fi
+  local after before="${ETC_BEFORE}"
+  after="$(etc_state)"
+  if grep -qs '"private_key_id":"abc123"' "${CASE}/server/etc/stream-cab/gcp.json"; then
+    after="$(printf '%s\n' "${after}" | grep -v 'stream-cab/gcp\.json$' || true)"
+    before="$(printf '%s\n' "${before}" | grep -v 'stream-cab/gcp\.json$' || true)"
+  fi
+  [[ "${after}" == "${before}" ]] || fail "the server's /etc changed"
 }
 
 status_is() { [[ "${STATUS}" == "$1" ]] || fail "exit ${STATUS}, expected $1"; }
 says() { grep -qF -- "$1" "${CASE}/out" || fail "output lacks: $1"; }
+never_says() { ! grep -qF -- "$1" "${CASE}/out" || fail "output has: $1"; }
 called() { grep -qF -- "$1" "${CASE}/argv.log" || fail "expected call: $1"; }
 not_called() { ! grep -qF -- "$1" "${CASE}/argv.log" || fail "unexpected call: $1"; }
 no_server_contact() {
@@ -426,6 +565,7 @@ called 'go-env CGO_ENABLED=0 GOOS=linux GOARCH=amd64'
 
 # Undo systemd's double-quote escaping and compare with the originals.
 env_value() {
+  # shellcheck disable=SC2016 # a literal sed expression
   sed -n "s/^$1=\"\(.*\)\"\$/\1/p" "${CASE}/server.env.seen" | sed 's/\\\(["\\$`]\)/\1/g'
 }
 env_is() { [[ "$(env_value "$1")" == "$2" ]] || fail "env $1 is wrong"; }
@@ -442,6 +582,7 @@ env_is R2_ACCESS_KEY_ID "${R2_KEY_ID}"
 env_is R2_SECRET_ACCESS_KEY "${R2_SECRET}"
 env_is ENCRYPTION_KEY_HEX "${ENC_KEY}"
 [[ "$(wc -l <"${CASE}/server.env.seen" | tr -d ' ')" == 12 ]] || fail "env file does not have 12 lines"
+# shellcheck disable=SC2016 # the literal text expected in the env file
 grep -qF 'GOOGLE_CLIENT_SECRET="client secret #1 \"q\" '"'a'"' \\b \\\\ \$HOME \`x\` é€ "' "${CASE}/server.env.seen" ||
   fail "client secret is not escaped as systemd expects"
 
@@ -495,6 +636,7 @@ server_key_absent
 no_temp_key
 
 new_case "drop and server unreachable"
+ETC_MAY_CHANGE=1 # the temporary key cannot be removed
 deploy "SSH_FAIL=ln '/etc/stream-cab" SSH_DEAD=1
 status_is 1
 says "new Google key (ID abc123) was KEPT"
@@ -509,6 +651,153 @@ status_is 1
 says "so did deleting it (ID abc123)"
 says "keys delete abc123"
 
+# The live key must survive byte for byte; replacing 'ln' with 'mv -f' must fail this.
+live_key_survives() {
+  cmp -s "${CASE}/live.expected" "${CASE}/server/etc/stream-cab/gcp.json" || fail "the live key was overwritten"
+  no_temp_key
+  not_installed
+}
+OTHER_KEY='{"type":"service_account","project_id":"test-project","private_key_id":"cafe01","private_key":"x","client_email":"stream-cab-vps@test-project.iam.gserviceaccount.com"}'
+
+new_case "a key appears while one is created"
+ETC_MAY_CHANGE=1
+deploy "LIVE_KEY_RACE=${OTHER_KEY}"
+status_is 1
+says "The new key (ID abc123) was deleted"
+new_key_deleted
+live_key_survives
+
+new_case "an unreadable key appears while one is created"
+ETC_MAY_CHANGE=1
+deploy LIVE_KEY_RACE=junk
+status_is 1
+says "exists but its key ID cannot be read, so the new Google key (ID abc123) was KEPT"
+says "delete it only if they differ"
+says "The temporary key file /etc/stream-cab/.gcp.json."
+new_key_kept
+live_key_survives
+
+new_case "upload fails after a new key was installed"
+deploy SCP_FAIL=1
+status_is 1
+says "Uploading the release failed."
+new_key_kept
+server_key_is abc123
+staging_removed
+
+new_case "remote mktemp for the key fails"
+deploy "SSH_FAIL=mktemp /etc/"
+status_is 1
+says "Could not prepare a file for the Google key on the server. No key was created."
+not_called 'keys create'
+no_temp_key
+
+new_case "bash -x with a new key"
+FLAGS=(-x)
+deploy
+status_is 0
+
+# ---------------------------------------------------------------------------
+# Signals
+# ---------------------------------------------------------------------------
+
+deleted_after() { # status
+  status_is "$1"
+  says "The new key (ID abc123) was deleted"
+  new_key_deleted
+  server_key_absent
+  no_temp_key
+  not_installed
+}
+kept_installed_after() { # status
+  status_is "$1"
+  says "The new Google key (ID abc123) is installed and was kept."
+  new_key_kept
+  server_key_is abc123
+  no_temp_key
+  not_installed
+}
+
+for signal in INT:130 HUP:129 TERM:143; do
+  new_case "${signal%:*} during key creation, before the ID is printed"
+  interrupt "${signal%:*}" BLOCK_GCLOUD=create-early
+  deleted_after "${signal#*:}"
+
+  new_case "${signal%:*} during ln, after it ran"
+  interrupt "${signal%:*}" "BLOCK_SSH=ln '/etc/stream-cab"
+  kept_installed_after "${signal#*:}"
+done
+
+new_case "INT during key creation, after the ID is printed"
+interrupt INT BLOCK_GCLOUD=create-late
+deleted_after 130
+
+new_case "INT during key creation, before there is a key"
+interrupt INT BLOCK_GCLOUD=create-none
+status_is 130
+says "Cannot tell whether a new Google key was created, or its ID. Nothing was deleted."
+says "keys list"
+not_called 'keys delete'
+no_temp_key
+not_installed
+
+new_case "INT during ln, before it ran"
+interrupt INT "BLOCK_SSH=ln '/etc/stream-cab" BLOCK_WHEN=before
+deleted_after 130
+
+new_case "INT during ln, then the server is unreachable"
+ETC_MAY_CHANGE=1
+interrupt INT "BLOCK_SSH=ln '/etc/stream-cab" BLOCK_WHEN=before SSH_DEAD=1
+status_is 130
+says "new Google key (ID abc123) was KEPT"
+says "rm -f /etc/stream-cab/.gcp.json."
+new_key_kept
+
+new_case "INT during key deletion"
+interrupt INT "SSH_FAIL=ln '/etc/stream-cab" BLOCK_GCLOUD=delete
+deleted_after 130
+
+new_case "INT during a key deletion that then fails"
+interrupt INT "SSH_FAIL=ln '/etc/stream-cab" BLOCK_GCLOUD=delete DELETE_FAIL=1
+status_is 130
+says "so did deleting it (ID abc123)"
+says "keys delete abc123"
+no_temp_key
+
+for when in before after; do
+  new_case "INT during the key's mktemp (${when} it ran)"
+  interrupt INT "BLOCK_SSH=mktemp /etc/" "BLOCK_WHEN=${when}"
+  status_is 130
+  not_called 'keys create'
+  no_temp_key
+  server_key_absent
+done
+
+new_case "INT during install.sh"
+server_key
+interrupt INT "BLOCK_SSH=/install.sh' --version"
+status_is 130
+says "was NOT removed"
+says "/var/log/stream-cab/install-"
+says "systemctl list-units"
+staging_kept
+
+new_case "output closed during the upload"
+server_key
+CLOSED=1
+interrupt - BLOCK_SCP=1
+status_is 141
+staging_removed
+not_installed
+
+new_case "HUP with output closed during ln"
+CLOSED=1
+interrupt HUP "BLOCK_SSH=ln '/etc/stream-cab" BLOCK_WHEN=before
+status_is 129
+new_key_deleted
+server_key_absent
+no_temp_key
+
 # ---------------------------------------------------------------------------
 # Existing Google key
 # ---------------------------------------------------------------------------
@@ -521,7 +810,7 @@ says "(ID beef01) is valid"
 not_called 'keys create'
 server_key_is beef01
 
-bad_key() { # name, expected message
+bad_key() { # expected message
   deploy
   status_is 1
   says "$1"
@@ -554,19 +843,78 @@ grep -v '^beef01' "${CASE}/keys" >>"${CASE}/keys.new"
 mv "${CASE}/keys.new" "${CASE}/keys"
 bad_key "is disabled"
 
+new_case "existing key is a symlink"
+server_key
+mv "${CASE}/server/etc/stream-cab/gcp.json" "${CASE}/server/etc/stream-cab/real.json"
+ln -s real.json "${CASE}/server/etc/stream-cab/gcp.json"
+bad_key "failed its checks"
+says "not a regular file"
+
+new_case "existing key is a dangling symlink"
+mkdir -p "${CASE}/server/etc/stream-cab"
+ln -s nowhere "${CASE}/server/etc/stream-cab/gcp.json"
+bad_key "failed its checks"
+says "not a regular file"
+
+new_case "existing key not owned by root"
+server_key
+deploy REMOTE_OWNER=1000
+status_is 1
+says "not owned by root with mode 0600"
+says "To recover"
+not_called 'keys create'
+not_installed
+
+new_case "keys cannot be listed"
+server_key
+deploy KEYS_LIST_FAIL=1
+status_is 1
+says "Could not list the keys of stream-cab-vps@test-project.iam.gserviceaccount.com, so the server's key (ID beef01) is unconfirmed."
+not_called 'keys create'
+not_called 'keys delete'
+not_installed
+
+new_case "SSH lost during the existing-key check"
+server_key
+deploy "SSH_FAIL=python3 -I -c"
+status_is 1
+says "Lost the SSH connection while checking the server's Google key."
+not_installed
+
+new_case "bash -x with an existing key"
+server_key
+FLAGS=(-x)
+deploy
+status_is 0
+
 # ---------------------------------------------------------------------------
 # Upload and install
 # ---------------------------------------------------------------------------
 
-for knob in SCP_FAIL=1 "SSH_FAIL=/server.env'"; do
+upload_fails() { # knob, message, VAR=value overrides
+  local knob="$1" message="$2"
+  shift 2
   new_case "upload fails: ${knob}"
   server_key
-  deploy "${knob}"
+  deploy "${knob}" "$@"
   status_is 1
-  says "failed"
+  says "${message}"
   staging_removed
   not_installed
-done
+}
+upload_fails SCP_FAIL=1 "Uploading the release failed."
+upload_fails "SSH_FAIL=/server.env'" "Uploading the env file failed."
+upload_fails "SSH_FAIL=mktemp -d /root/" "Could not create a staging directory."
+upload_fails "SSH_FAIL=sha256sum '/root/" "Could not verify the uploaded binary."
+: >"${WORK}/upload.pem"
+tls=(HUB_VPS_TLS_MODE=file "HUB_VPS_CERT_FILE=${WORK}/upload.pem" "HUB_VPS_KEY_FILE=${WORK}/upload.pem")
+upload_fails "SSH_FAIL=/tls.crt'" "Uploading the certificate failed." "${tls[@]}"
+upload_fails "SSH_FAIL=/tls.key'" "Uploading the TLS key failed." "${tls[@]}"
+
+new_case "go build fails"
+deploy GO_FAIL=1
+status_is 1
+no_server_contact
 
 new_case "checksum mismatch"
 server_key
@@ -584,7 +932,32 @@ install_exit() { # status, message
   says "$2"
   staging_removed
 }
-install_exit 1 "refused or failed before changing"
+install_exit 1 "The install failed. No install is running or left interrupted."
+says "/var/log/stream-cab/install-"
+never_says "nothing was changed"
+grep -qxF 'list-units --all --no-legend --plain --state=active,activating,deactivating,reloading stream-cab-install-*' \
+  "${CASE}/systemctl.log" || fail "wrong unit check"
+
+kept_after_exit_1() { # name, message, VAR=value
+  new_case "install.sh exit 1: $1"
+  server_key
+  if [[ "$1" == pending ]]; then
+    mkdir -p "${CASE}/server/var/lib/stream-cab-install"
+    : >"${CASE}/server/var/lib/stream-cab-install/pending"
+  fi
+  deploy INSTALL_RC=1 ${3+"$3"}
+  status_is 1
+  says "$2"
+  says "was NOT removed"
+  says "systemctl list-units"
+  staging_kept
+}
+for state in active activating deactivating; do
+  kept_after_exit_1 "${state} unit" "an install unit is still running" "UNIT_ACTIVE=${state}"
+done
+kept_after_exit_1 pending "an interrupted install will be undone by the next deploy"
+kept_after_exit_1 "check fails" "checking whether it is still running failed" UNIT_CHECK_FAIL=1
+
 install_exit 2 "rejected its arguments"
 install_exit 3 "previous release was restored"
 install_exit 4 "rollback could not be completed"
@@ -594,7 +967,7 @@ for knob in INSTALL_RC=255 "SSH_DROP=/install.sh'" INSTALL_RC=137; do
   new_case "install may still be running: ${knob}"
   server_key
   deploy "${knob}"
-  [[ "${knob}" == INSTALL_RC=137 ]] && status_is 137 || status_is 255
+  if [[ "${knob}" == INSTALL_RC=137 ]]; then status_is 137; else status_is 255; fi
   says "was NOT removed"
   says "/var/log/stream-cab/install-"
   says "systemctl list-units"
@@ -620,8 +993,10 @@ called 'curl -q -fsS'
 called '--connect-to cab.test.invalid:443:vps.test.invalid:443 https://cab.test.invalid/healthz'
 not_called ' -k '
 not_called '--insecure'
-cmp -s "${WORK}/tls.crt" "${WORK}/tls.crt.orig" && cmp -s "${WORK}/tls.key" "${WORK}/tls.key.orig" ||
-  fail "local certificate or key changed"
+for file in tls.crt tls.key; do
+  cmp -s "${WORK}/${file}" "${WORK}/${file}.orig" || fail "local ${file} changed"
+done
+cmp -s "${CASE}/tls.crt.seen" "${WORK}/tls.crt" || fail "staged certificate differs"
 [[ "$(cat "${CASE}/key.mode")" == "0o600" ]] || fail "staged TLS key mode is not 0600"
 cmp -s "${CASE}/tls.key.seen" "${WORK}/tls.key" || fail "staged TLS key differs"
 grep -qx -- '--cert' "${CASE}/install.args" || fail "no --cert"

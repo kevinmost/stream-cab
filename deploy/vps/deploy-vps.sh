@@ -15,7 +15,8 @@ umask 077
 #
 # Exit codes: 0 installed; 1 failed here before install.sh ran (a Google key installed by this run
 # stays on the server); 1 2 3 4 75 passed through from install.sh; 5 installed but the check from
-# this computer failed; 255 SSH lost while install.sh ran. Signals exit 129, 130 or 143.
+# this computer failed; 255 SSH lost while install.sh ran. Signals HUP, INT, PIPE and TERM exit
+# 129, 130, 141 and 143.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -26,8 +27,9 @@ ENC_SECRET="stream-cab-encryption-key"
 
 LOCAL_TMP=""
 REMOTE_STAGE=""
-STAGE_STATE="removable"
-KEY_PENDING=0
+STAGE_STATE="removable" # or "running", "interrupted": both keep the staging directory
+KEY_PENDING=0           # 1 while a new Google key may exist that is neither installed nor dealt with
+KEY_TEMP=""             # the key's temporary file on the server, or a pattern until its name is known
 NEW_KEY_ID=""
 
 die() {
@@ -36,6 +38,7 @@ die() {
 }
 
 remote() { # command; stdin is passed to it
+  # shellcheck disable=SC2029 # the command is built on this computer on purpose
   ssh "${SSH_OPTS[@]}" "root@${VPS_HOST}" "$1"
 }
 
@@ -44,28 +47,49 @@ key_commands() { # key ID
   echo "  Delete: mise x -- gcloud iam service-accounts keys delete ${1:-KEY_ID} --iam-account=${SA_EMAIL} --project=${PROJECT_ID}" >&2
 }
 
+log_command() {
+  echo "  Log:   ssh root@${VPS_HOST} 'tail -n 50 \"\$(ls -t /var/log/stream-cab/install-*.log | head -n 1)\"'"
+}
+
+# shellcheck disable=SC2317,SC2329 # only called from the EXIT trap
 print_install_status_commands() {
+  if [[ "${STAGE_STATE}" == "interrupted" ]]; then
+    echo "No install is running, but an interrupted install will be undone by the next deploy." >&2
+  else
+    echo "The install continues, or rolls back, by itself on the server." >&2
+  fi
+  echo "${REMOTE_STAGE} was NOT removed because the install may still be using it." >&2
+  log_command >&2
   cat >&2 <<EOF
-The install continues, or rolls back, by itself on the server.
-${REMOTE_STAGE} was NOT removed because the install may still be using it.
-  Log:   ssh root@${VPS_HOST} 'tail -n 50 "\$(ls -t /var/log/stream-cab/install-*.log | head -n 1)"'
   State: ssh root@${VPS_HOST} 'systemctl list-units "stream-cab-install-*"; systemctl status stream-cab caddy --no-pager; readlink /opt/stream-cab/current'
 Once no stream-cab-install unit is running: ssh root@${VPS_HOST} 'rm -rf ${REMOTE_STAGE}'
 EOF
 }
 
+# For a temporary file that cannot hold a key that anyone needs.
+remove_key_temp() {
+  remote "rm -f -- ${KEY_TEMP}" ||
+    echo "WARN: Could not remove the temporary key file: ssh root@${VPS_HOST} 'rm -f ${KEY_TEMP}'" >&2
+  KEY_TEMP=""
+}
+
+# shellcheck disable=SC2317,SC2329 # run by the EXIT trap
 finish() {
   local status=$?
-  trap '' HUP INT TERM
+  # With PIPE ignored, a write to a closed stdout or stderr fails instead of ending the cleanup.
+  trap '' HUP INT TERM PIPE
   trap - EXIT
   set +e
   if ((KEY_PENDING == 1)); then
-    [[ -n "${NEW_KEY_ID}" ]] || NEW_KEY_ID="$(created_key_id)"
-    echo "WARN: Stopped while installing a new Google key (ID: ${NEW_KEY_ID:-unknown}). It may still exist." >&2
-    key_commands "${NEW_KEY_ID}"
+    echo "WARN: Stopped while installing a new Google key." >&2
+    if settle_new_key; then
+      echo "==> The new Google key (ID ${NEW_KEY_ID}) is installed and was kept." >&2
+    fi
+  elif [[ -n "${KEY_TEMP}" ]]; then
+    remove_key_temp
   fi
   if [[ -n "${REMOTE_STAGE}" ]]; then
-    if [[ "${STAGE_STATE}" == "running" ]]; then
+    if [[ "${STAGE_STATE}" != "removable" ]]; then
       print_install_status_commands
     elif ! remote "rm -rf -- '${REMOTE_STAGE}'"; then
       echo "WARN: Could not remove ${REMOTE_STAGE} on the server; it may hold secrets. Remove it by hand:" >&2
@@ -79,6 +103,7 @@ finish() {
 trap finish EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
+trap 'exit 141' PIPE
 trap 'exit 143' TERM
 
 # ---------------------------------------------------------------------------
@@ -228,6 +253,7 @@ SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15
   -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 
 echo "==> Checking the server..."
+# shellcheck disable=SC2016 # expanded on the server
 remote 'fail() { echo "$1" >&2; exit 10; }
 [ "$(id -u)" = 0 ] || fail "not root"
 [ "$(. /etc/os-release && echo "$ID")" = ubuntu ] || fail "not Ubuntu"
@@ -299,55 +325,70 @@ python3 -I -c '${VALIDATE_KEY}' \"\$f\" '${SA_EMAIL}' '${PROJECT_ID}' || { echo 
   echo "==> The server's Google key (ID ${key_id}) is valid."
 }
 
-# Called when a new key may exist but was not confirmed as installed. Returns only if it turns out
-# to be installed.
-recover_key_install() { # remote temporary file
-  local state staged="" live=""
-  if state="$(remote "printf 'staged '; python3 -I -c '${READ_KEY_ID}' '$1'
-printf 'live '; python3 -I -c '${READ_KEY_ID}' ${LIVE_KEY}
-rm -f -- '$1'")"; then
-    staged="$(printf '%s\n' "${state}" | sed -n 's/^staged \([0-9a-f]\{1,\}\)$/\1/p')"
-    live="$(printf '%s\n' "${state}" | sed -n 's/^live \([0-9a-f]\{1,\}\)$/\1/p')"
-  else
-    KEY_PENDING=0
+# For a new key that was not confirmed as installed, after a failure or a signal. Returns 0 if it is
+# installed after all. Otherwise deletes it, or says why it was kept, and returns 1. The key stays
+# pending until that is done, so that a signal in here runs this again from finish.
+settle_new_key() {
+  local state staged live
+  NEW_KEY_ID="${NEW_KEY_ID:-$(created_key_id)}"
+  # The temporary file is removed BEFORE the live key is read: an 'ln' still running on the server
+  # after a lost session then either shows in the live key or fails.
+  if ! state="$(remote "printf 'staged '; python3 -I -c '${READ_KEY_ID}' ${KEY_TEMP}
+rm -f -- ${KEY_TEMP} || exit 1
+printf 'live '
+if [ -e ${LIVE_KEY} ] || [ -L ${LIVE_KEY} ]; then python3 -I -c '${READ_KEY_ID}' ${LIVE_KEY}; else echo absent; fi")"; then
     if [[ -n "${NEW_KEY_ID}" ]]; then
       echo "ERROR: The server cannot be reached, so the new Google key (ID ${NEW_KEY_ID}) was KEPT: it may be installed." >&2
       echo "       Compare it with private_key_id in ${LIVE_KEY}; delete it only if they differ." >&2
     else
       echo "ERROR: The server cannot be reached and the new key's ID is unknown. Nothing was deleted." >&2
     fi
-    echo "       A temporary key file may remain: ssh root@${VPS_HOST} 'rm -f $1'" >&2
+    echo "       A temporary key file may remain: ssh root@${VPS_HOST} 'rm -f ${KEY_TEMP}'" >&2
     key_commands "${NEW_KEY_ID}"
-    exit 1
+    KEY_PENDING=0
+    KEY_TEMP=""
+    return 1
   fi
 
+  staged="$(printf '%s\n' "${state}" | sed -n 's/^staged \([0-9a-f]\{1,\}\)$/\1/p')"
+  live="$(printf '%s\n' "${state}" | sed -n -e 's/^live \([0-9a-f]\{1,\}\)$/\1/p' -e 's/^live absent$/absent/p')"
   NEW_KEY_ID="${NEW_KEY_ID:-${staged}}"
-  KEY_PENDING=0
   if [[ -z "${NEW_KEY_ID}" ]]; then
     echo "ERROR: Cannot tell whether a new Google key was created, or its ID. Nothing was deleted." >&2
     echo "       Look for a key created just now:" >&2
     key_commands ""
-    exit 1
-  fi
-  if [[ "${live}" == "${NEW_KEY_ID}" ]]; then
-    echo "==> The new Google key (ID ${NEW_KEY_ID}) is installed despite the error; continuing."
+  elif [[ "${live}" == "${NEW_KEY_ID}" ]]; then
+    KEY_PENDING=0
+    KEY_TEMP=""
     return 0
-  fi
-  if gcloud iam service-accounts keys delete "${NEW_KEY_ID}" --iam-account="${SA_EMAIL}" \
+  elif [[ -z "${live}" ]]; then
+    echo "ERROR: ${LIVE_KEY} exists but its key ID cannot be read, so the new Google key (ID ${NEW_KEY_ID}) was KEPT." >&2
+    echo "       Compare it with private_key_id in ${LIVE_KEY}; delete it only if they differ." >&2
+    echo "       The temporary key file ${KEY_TEMP} was removed." >&2
+    key_commands "${NEW_KEY_ID}"
+  elif gcloud iam service-accounts keys delete "${NEW_KEY_ID}" --iam-account="${SA_EMAIL}" \
     --project="${PROJECT_ID}" --quiet; then
-    die "Installing the new Google key failed. The new key (ID ${NEW_KEY_ID}) was deleted."
+    echo "ERROR: Installing the new Google key failed. The new key (ID ${NEW_KEY_ID}) was deleted." >&2
+  else
+    echo "ERROR: Installing the new Google key failed, and so did deleting it (ID ${NEW_KEY_ID})." >&2
+    key_commands "${NEW_KEY_ID}"
   fi
-  echo "ERROR: Installing the new Google key failed, and so did deleting it (ID ${NEW_KEY_ID})." >&2
-  key_commands "${NEW_KEY_ID}"
-  exit 1
+  KEY_PENDING=0
+  KEY_TEMP=""
+  return 1
 }
 
 install_new_key() {
-  local temp temp_re pipe
-  temp="$(remote 'umask 077 && install -d -m 0700 /etc/stream-cab && mktemp /etc/stream-cab/.gcp.json.XXXXXXXXXX')" ||
+  local temp temp_re token pipe
+  # The name carries a token chosen here, so that the file can be removed even if a signal arrives
+  # before the server has answered with the whole name.
+  token="$$-${RANDOM}${RANDOM}"
+  KEY_TEMP="/etc/stream-cab/.gcp.json.${token}.*"
+  temp="$(remote "umask 077 && install -d -m 0700 /etc/stream-cab && mktemp /etc/stream-cab/.gcp.json.${token}.XXXXXXXXXX")" ||
     die "Could not prepare a file for the Google key on the server. No key was created."
-  temp_re='^/etc/stream-cab/\.gcp\.json\.[A-Za-z0-9]+$'
+  temp_re="^/etc/stream-cab/\\.gcp\\.json\\.${token}\\.[A-Za-z0-9]+\$"
   [[ "${temp}" =~ ${temp_re} ]] || die "The server returned an unexpected temporary file name. No key was created."
+  KEY_TEMP="${temp}"
 
   echo "==> Creating a Google key for ${SA_EMAIL} and streaming it to the server..."
   KEY_PENDING=1
@@ -368,7 +409,7 @@ install_new_key() {
 
   if ((pipe[0] != 0)) && grep -qE 'disableServiceAccountKeyCreation|Key creation is not allowed' "${LOCAL_TMP}/gcloud.err"; then
     KEY_PENDING=0
-    remote "rm -f -- '${temp}'" || echo "WARN: Could not remove ${temp} on the server." >&2
+    remove_key_temp
     die "Organization policy iam.disableServiceAccountKeyCreation blocks key creation in ${PROJECT_ID}. No key was created. An Organization Policy Administrator must allow it for this project, then run this again."
   fi
   if ((pipe[0] != 0)); then
@@ -383,12 +424,14 @@ install_new_key() {
     if installed="$(remote "id=\"\$(python3 -I -c '${VALIDATE_KEY}' '${temp}' '${SA_EMAIL}' '${PROJECT_ID}')\" &&
 ln '${temp}' ${LIVE_KEY} && rm -f -- '${temp}' && echo \"\$id\"")"; then
       KEY_PENDING=0
+      KEY_TEMP=""
       echo "==> Installed Google key ID ${installed} at ${LIVE_KEY}."
       return 0
     fi
     echo "ERROR: The server did not accept the new key." >&2
   fi
-  recover_key_install "${temp}"
+  settle_new_key || exit 1
+  echo "==> The new Google key (ID ${NEW_KEY_ID}) is installed despite the error; continuing."
 }
 
 key_state="$(remote "if [ -e ${LIVE_KEY} ] || [ -L ${LIVE_KEY} ]; then echo present; else echo absent; fi")" ||
@@ -439,11 +482,38 @@ status=0
 remote "bash '${REMOTE_STAGE}/install.sh' --version '${VERSION}' --host '${PUBLIC_HOST}' --tls '${TLS_MODE}' --binary '${REMOTE_STAGE}/server' --env '${REMOTE_STAGE}/server.env' ${tls_args}" ||
   status=$?
 case "${status}" in
-  0 | 1 | 2 | 3 | 4 | 75) STAGE_STATE="removable" ;;
+  0 | 2 | 3 | 4 | 75) STAGE_STATE="removable" ;;
 esac
+
+# Exit 1 is also what a signalled launcher or a lost systemd-run gives while the install goes on, or
+# after its worker was killed part way, so ask the server.
+check_failed_install() {
+  local state
+  # shellcheck disable=SC2016 # expanded on the server
+  state="$(remote 'units="$(systemctl list-units --all --no-legend --plain --state=active,activating,deactivating,reloading "stream-cab-install-*")" || exit 1
+if [ -n "$units" ]; then echo running
+elif [ -e /var/lib/stream-cab-install/pending ] || [ -L /var/lib/stream-cab-install/pending ]; then echo interrupted
+else echo idle
+fi')" || state="unknown"
+  case "${state}" in
+    idle)
+      STAGE_STATE="removable"
+      echo "ERROR: The install failed. No install is running or left interrupted. See why in its log:" >&2
+      log_command >&2
+      exit 1
+      ;;
+    running) die "install.sh ended with status 1, but an install unit is still running." ;;
+    interrupted)
+      STAGE_STATE="interrupted"
+      die "install.sh ended with status 1 and left an install part way."
+      ;;
+    *) die "install.sh ended with status 1, and checking whether it is still running failed." ;;
+  esac
+}
+
 case "${status}" in
   0) ;;
-  1) die "install.sh refused or failed before changing the live install. The server still runs what it ran before." 1 ;;
+  1) check_failed_install ;;
   2) die "install.sh rejected its arguments; nothing was changed. This is a bug in deploy-vps.sh or a version mismatch." 2 ;;
   3) die "The install failed; the previous release was restored and is healthy (on a first install, the service is stopped)." 3 ;;
   4) die "The install failed AND the rollback could not be completed or verified. The server needs attention now: see its log in /var/log/stream-cab/." 4 ;;
