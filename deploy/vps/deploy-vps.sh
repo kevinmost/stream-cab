@@ -396,12 +396,12 @@ install_new_key() {
   # Output '-' is stdout. The final cat drains the pipe if ssh exits early, so that gcloud still
   # reports the ID of the key it created.
   gcloud iam service-accounts keys create - --iam-account="${SA_EMAIL}" --project="${PROJECT_ID}" \
-    2>"${LOCAL_TMP}/gcloud.err" | {
+    2>"${LOCAL_TMP}/gcloud.err" | (
     rc=0
     remote "umask 077 && cat > '${temp}'" || rc=$?
     cat >/dev/null
     exit "${rc}"
-  }
+  )
   pipe=("${PIPESTATUS[@]}")
   set -e
   NEW_KEY_ID="$(created_key_id)"
