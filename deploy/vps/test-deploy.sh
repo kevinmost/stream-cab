@@ -130,6 +130,16 @@ sys.exit(status if status >= 0 else 128 - status)
 EOF
 block="\"${PYTHON}\" \"${WORK}/block.py\""
 
+# check_stdin.sh NAME: records that NAME ran, or reports that it could not read its stdin.
+cat >"${WORK}/check_stdin.sh" <<'EOF'
+if cat >/dev/null 2>&1; then
+  echo "$1" >>"$CASE/stdin.log"
+else
+  echo "BAD unreadable stdin: $1" >>"$CASE/bad.log"
+fi
+EOF
+check_stdin="/bin/bash \"${WORK}/check_stdin.sh\""
+
 stub "${STUBS}" gcloud <<EOF
 ${record}
 [ -z "\${GOOGLE_APPLICATION_CREDENTIALS:-}" ] || echo "BAD gcloud got GOOGLE_APPLICATION_CREDENTIALS" >>"\$CASE/bad.log"
@@ -177,6 +187,7 @@ case "\$*" in
     cat "\$CASE/keys"
     ;;
   "iam service-accounts keys delete "*" --iam-account=stream-cab-vps@test-project.iam.gserviceaccount.com --project=test-project --quiet")
+    [ -z "\${CHECK_STDIN:-}" ] || $check_stdin 'key deletion'
     [ "\${BLOCK_GCLOUD:-}" != delete ] || $block gcloud || exit 1
     [ -z "\${DELETE_FAIL:-}" ] || exit 1
     grep -v "^\$5 " "\$CASE/keys" >"\$CASE/keys.new"
@@ -193,7 +204,8 @@ EOF
 # exit 255); SSH_DEAD (after a failed or dropped command, a signal to a blocked one, or a signal
 # during gcloud's create-none, nothing else gets through); BLOCK_SSH (a matching command blocks,
 # after running unless BLOCK_WHEN=before); LIVE_EXTRA (another line in the reply to the check of a
-# new key). Remote commands start with umask 022, as root's do.
+# new key); CHECK_STDIN (the cleanup's server commands, and 'keys delete' in gcloud, record whether
+# their stdin can be read). Remote commands start with umask 022, as root's do.
 stub "${STUBS}" ssh <<EOF
 trap 'exit 255' HUP INT TERM
 ${record}
@@ -205,6 +217,12 @@ done
 case "\$1" in root@*) ;; *) echo "BAD ssh not as root" >>"\$CASE/bad.log" ;; esac
 command="\$2"
 original="\$2"
+if [ -n "\${CHECK_STDIN:-}" ]; then
+  case "\$command" in
+    *"printf 'staged '"*) $check_stdin 'staged check' ;;
+    "rm -rf -- '/root/"*) $check_stdin 'staging removal' ;;
+  esac
+fi
 [ -z "\${SSH_UNREACHABLE:-}" ] && [ ! -e "\$CASE/dead" ] || exit 255
 drop() { [ -z "\${SSH_DEAD:-}" ] || : >"\$CASE/dead"; exit 255; }
 if [ -n "\${SSH_FAIL:-}" ]; then case "\$command" in *"\$SSH_FAIL"*) drop ;; esac; fi
@@ -352,6 +370,9 @@ new_case() { # name
   CLOSED=0
   ETC_MAY_CHANGE=0
   NO_LOG=0
+  LOG_KEPT=0
+  TLS_ENV=(HUB_VPS_TLS_MODE=internal)
+  WRAP=() # a command that changes something and then runs the script
 }
 
 # Files, links, modes and contents under the fake /etc; empty directories do not count.
@@ -377,7 +398,8 @@ deploy() { # VAR=value overrides
     HUB_CONTACT_EMAIL=ops@test.invalid HUB_GOOGLE_CLIENT_ID=client-id \
     HUB_GOOGLE_CLIENT_SECRET="${CLIENT_SECRET}" R2_ACCOUNT_ID=account \
     R2_ACCESS_KEY_ID="${R2_KEY_ID}" R2_SECRET_ACCESS_KEY="${R2_SECRET}" \
-    "$@" ${DRIVE[@]+"${DRIVE[@]}"} /bin/bash ${FLAGS[@]+"${FLAGS[@]}"} "${CASE}/repo/deploy/vps/deploy-vps.sh" \
+    ${TLS_ENV[@]+"${TLS_ENV[@]}"} \
+    "$@" ${DRIVE[@]+"${DRIVE[@]}"} ${WRAP[@]+"${WRAP[@]}"} /bin/bash ${FLAGS[@]+"${FLAGS[@]}"} "${CASE}/repo/deploy/vps/deploy-vps.sh" \
     >"${CASE}/out" 2>&1 </dev/null || STATUS=$?
   check_invariants
 }
@@ -411,15 +433,16 @@ check_invariants() {
 }
 
 # Nothing is left in TMPDIR, except the cleanup messages after a signal (NO_LOG=1: there is no such
-# file). The other checks above also search that file for secrets.
+# file) or after another failure that could not show them (LOG_KEPT=1). The other checks above also
+# search that file for secrets.
 check_temp_files() {
   local stopped=0 logs log mode others
   case "${STATUS}" in 129 | 130 | 141 | 143) stopped=1 ;; esac
   others="$(ls -A "${CASE}/tmp")"
-  if ((stopped == 1 && NO_LOG == 0)); then
+  if (((stopped == 1 && NO_LOG == 0) || LOG_KEPT == 1)); then
     logs=("${CASE}"/tmp/stream-cab-cleanup.*)
     log="${logs[0]}"
-    [[ ${#logs[@]} == 1 && -f "${log}" ]] || fail "no single message file after a signal"
+    [[ ${#logs[@]} == 1 && -f "${log}" ]] || fail "no single message file"
     mode="$("${PYTHON}" -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o7777))' "${log}")" || mode="missing"
     [[ "${mode}" == 600 ]] || fail "message file has mode ${mode}, expected 600"
     if ((CLOSED == 0)); then
@@ -532,6 +555,19 @@ for url in http://cab.test.invalid https://cab.test.invalid:8443 https://cab.tes
   bad_input "HUB_BASE_URL must be" "HUB_BASE_URL=${url}"
 done
 bad_input "HUB_VPS_TLS_MODE must be" HUB_VPS_TLS_MODE=none
+
+for mode in unset empty; do
+  new_case "HUB_VPS_TLS_MODE ${mode}"
+  TLS_ENV=()
+  [[ "${mode}" == unset ]] || TLS_ENV=(HUB_VPS_TLS_MODE=)
+  deploy
+  status_is 1
+  says "Set HUB_VPS_TLS_MODE to internal (testing only: browsers reject it), file or acme. It applies to every deploy, so save the one in use."
+  no_server_contact
+  not_called 'gcloud '
+  not_called 'pnpm '
+  not_called 'go build'
+done
 bad_input "not a valid project ID" "HUB_GCP_PROJECT_ID=a'b"
 : >"${WORK}/c.pem"
 bad_input "together" HUB_VPS_TLS_MODE=file "HUB_VPS_CERT_FILE=${WORK}/c.pem"
@@ -690,6 +726,7 @@ new_case "new key fails validation"
 deploy NEW_KEY_EMAIL=other@test-project.iam.gserviceaccount.com
 status_is 1
 says "The new key (ID abc123) was deleted"
+says "Cleaning up..."                  # said at once, before the cleanup's server commands
 says "Cleaning up after exit status 1." # copied from the message file, which is then removed
 new_key_deleted
 server_key_absent
@@ -915,6 +952,20 @@ interrupt - BLOCK_SCP=1
 status_is 141
 staging_removed
 not_installed
+log_says "DNS was not changed."
+
+# With SIGPIPE ignored, the first write to the closed output fails instead of signalling.
+new_case "output closed during the upload, SIGPIPE ignored from the start"
+server_key
+CLOSED=1
+LOG_KEPT=1
+WRAP=(/bin/bash -c 'trap "" PIPE; exec "$@"' ignore-pipe)
+interrupt - BLOCK_SCP=1
+status_is 1
+staging_removed
+not_installed
+log_says "Cleaning up after exit status 1."
+log_says "DNS was not changed."
 
 new_case "HUP with output closed during ln"
 CLOSED=1
@@ -925,8 +976,9 @@ server_key_absent
 no_temp_key
 log_says "The new key (ID abc123) was deleted"
 
-# A second Ctrl-C ends 'mise run', which closes the output while the script is still cleaning up.
-# Here the key is installed, but the script has not heard so.
+# The output can close while the script is still cleaning up, for example when it writes to a pipe
+# whose reader has ended or its terminal is closed. Here the key is installed, but the script has not
+# heard so.
 new_case "INT with output closed during ln, after it ran"
 CLOSED=1
 interrupt INT "BLOCK_SSH=ln '/etc/stream-cab"
@@ -946,6 +998,35 @@ status_is 130
 new_key_kept
 server_key_is abc123
 no_temp_key
+
+# Without the key's ID from gcloud, two 'staged' lines do not name one key, so none is deleted.
+new_case "INT before the ID is printed, two staged key IDs in the reply"
+interrupt INT BLOCK_GCLOUD=create-early "LIVE_EXTRA=staged beef01"
+status_is 130
+says "Cannot tell whether a new Google key was created, or its ID. No Google key was deleted."
+new_key_kept
+server_key_absent
+no_temp_key
+not_installed
+
+# A closed terminal leaves the script a stdin it cannot read. A write-only stdin stands in for that.
+unreadable_stdin=(/bin/bash -c 'exec "$@" 0>/dev/null' unreadable-stdin)
+stdin_checked() { grep -qsxF -- "$1" "${CASE}/stdin.log" || fail "no readable stdin seen for: $1"; }
+
+new_case "unreadable stdin, upload fails"
+server_key
+WRAP=("${unreadable_stdin[@]}")
+deploy SCP_FAIL=1 CHECK_STDIN=1
+status_is 1
+stdin_checked "staging removal"
+staging_removed
+
+new_case "unreadable stdin, INT during ln, before it ran"
+WRAP=("${unreadable_stdin[@]}")
+interrupt INT "BLOCK_SSH=ln '/etc/stream-cab" BLOCK_WHEN=before CHECK_STDIN=1
+deleted_after 130
+stdin_checked "staged check"
+stdin_checked "key deletion"
 
 # ---------------------------------------------------------------------------
 # Existing Google key
