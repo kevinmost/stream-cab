@@ -352,7 +352,7 @@ key_recovery() { # reason
 ERROR: $1
        ${LIVE_KEY} was not changed and is never replaced automatically. To recover:
          1. Look at it: ssh root@${VPS_HOST} 'ls -l ${LIVE_KEY}'
-            Note its key ID: ssh root@${VPS_HOST} 'grep private_key_id ${LIVE_KEY}'
+            Note its key ID: ssh root@${VPS_HOST} 'grep -oE "private_key_id[^0-9a-f]+[0-9a-f]+" ${LIVE_KEY}'
             If no ID is shown, compare the key list (Check below) before and after the deploy.
          2. To replace it, when ready to deploy, move it aside (Google cannot give you this key again):
               ssh root@${VPS_HOST} 'mv -n ${LIVE_KEY} ${LIVE_KEY}.old'

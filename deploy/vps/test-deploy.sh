@@ -1070,9 +1070,13 @@ says "ssh root@vps.test.invalid 'mv -n /etc/stream-cab/gcp.json /etc/stream-cab/
 says "ssh root@vps.test.invalid 'mv -n /etc/stream-cab/gcp.json.old /etc/stream-cab/gcp.json'"
 says "ssh root@vps.test.invalid 'rm /etc/stream-cab/gcp.json.old'"
 never_says "rm /etc/stream-cab/gcp.json'"
-says "ssh root@vps.test.invalid 'grep private_key_id /etc/stream-cab/gcp.json'"
+key_id_pattern='private_key_id[^0-9a-f]+[0-9a-f]+'
+says "ssh root@vps.test.invalid 'grep -oE \"${key_id_pattern}\" /etc/stream-cab/gcp.json'"
+never_says "'grep private_key_id"
 says "never the ID the new deploy printed."
-says "TEMPORARY-PRINT-OUTPUT"
+# The key file here is a single line, so printing whole lines would show the private key.
+[[ "$(grep -oE "${key_id_pattern}" "${CASE}/server/etc/stream-cab/gcp.json")" == 'private_key_id":"dead99' ]] ||
+  fail "the key ID pattern does not print just the ID"
 
 new_case "existing key disabled"
 server_key
