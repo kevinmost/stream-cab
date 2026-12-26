@@ -1070,6 +1070,9 @@ says "ssh root@vps.test.invalid 'mv -n /etc/stream-cab/gcp.json /etc/stream-cab/
 says "ssh root@vps.test.invalid 'mv -n /etc/stream-cab/gcp.json.old /etc/stream-cab/gcp.json'"
 says "ssh root@vps.test.invalid 'rm /etc/stream-cab/gcp.json.old'"
 never_says "rm /etc/stream-cab/gcp.json'"
+says "ssh root@vps.test.invalid 'grep private_key_id /etc/stream-cab/gcp.json'"
+says "never the ID the new deploy printed."
+says "TEMPORARY-PRINT-OUTPUT"
 
 new_case "existing key disabled"
 server_key
