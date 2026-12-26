@@ -237,7 +237,7 @@ mise run dev               # run cmd/server locally with SQLite + fnox secrets
 
 `mise run vps:deploy` builds the committed code, installs it on your own Ubuntu server behind [Caddy](../deploy/vps/Caddyfile.template), and leaves DNS and Cloud Run alone.
 
-> **Shared live data:** the VPS and Cloud Run use the same Firestore database and R2 bucket. Deploy the same commit to both (compare `version` in each `/healthz`). Anything you do on the test copy changes real data.
+> **Shared live data:** the VPS and Cloud Run use the same Firestore database and R2 bucket. Deploy the same commit to both and compare each home page's version: `curl -sS https://example.com/ | grep -oE '"version": ?"[^"]*"'` (on Cloud Run, Google answers `/healthz` with its own 404 page). Before the DNS switch, see [Test Before Switching DNS](#test-before-switching-dns). Anything you do on the test copy changes real data.
 
 ### VPS Requirements
 
@@ -348,15 +348,18 @@ To **rotate** the key, or to **recover** when a deploy reports that it is invali
 1. List the keys and note the old key's ID:
    ```bash
    mise x -- gcloud iam service-accounts keys list --iam-account=stream-cab-vps@PROJECT_ID.iam.gserviceaccount.com --project=PROJECT_ID
-   ssh root@203.0.113.10 'grep private_key_id /etc/stream-cab/gcp.json'
+   ssh root@203.0.113.10 'grep -oE "private_key_id[^0-9a-f]+[0-9a-f]+" /etc/stream-cab/gcp.json'
    ```
+   If no ID is shown, compare the key list before and after the deploy, and do not delete any Google key unless you are sure nothing uses it.
 2. Make sure you are ready to deploy (clean tree, signed in), then move the server's copy aside. Google does not let you download a key again, so keep this copy until the new key works:
    ```bash
-   ssh root@203.0.113.10 'mv /etc/stream-cab/gcp.json /etc/stream-cab/gcp.json.old'
+   ssh root@203.0.113.10 'mv -n /etc/stream-cab/gcp.json /etc/stream-cab/gcp.json.old'
+   ssh root@203.0.113.10 'ls -l /etc/stream-cab/gcp.json'
    ```
+   The second command must report `No such file or directory`. If the file is still there, `gcp.json.old` already existed and nothing was moved: do not deploy, and do not overwrite that copy.
 3. Run `mise run vps:deploy` with your usual variables, including `HUB_VPS_TLS_MODE`. It creates a new key and restarts the app.
 4. Confirm that the deploy succeeded and printed the new key ID. Its health check reads Firestore.
-5. Only then remove the old copy from the server, and delete the old Google key if it still exists:
+5. Only then remove the old copy from the server. If the old Google key still exists, delete it: use only the old ID noted in step 1, never the ID the new deploy printed.
    ```bash
    ssh root@203.0.113.10 'rm /etc/stream-cab/gcp.json.old'
    mise x -- gcloud iam service-accounts keys delete OLD_KEY_ID --iam-account=stream-cab-vps@PROJECT_ID.iam.gserviceaccount.com --project=PROJECT_ID
@@ -368,7 +371,7 @@ If the deploy fails and `/etc/stream-cab/gcp.json` does not exist, move the old 
 ssh root@203.0.113.10 'mv -n /etc/stream-cab/gcp.json.old /etc/stream-cab/gcp.json'
 ```
 
-If the file does exist, keep it, fix the failure and deploy again. Do not repeat step 2 while `gcp.json.old` exists, or you will overwrite the old key.
+If the file does exist, keep it, fix the failure and deploy again. Do not repeat step 2: while `gcp.json.old` exists, `mv -n` moves nothing.
 
 Do steps 2 and 3 together. systemd [loads the credential when the service starts](https://systemd.io/CREDENTIALS/), so moving the file does not affect the running app, but a restart or reboot before the new key is installed should leave it unable to start (not tested).
 
@@ -387,6 +390,12 @@ scp root@203.0.113.10:/var/lib/caddy/.local/share/caddy/pki/authorities/local/ro
 curl --cacert /tmp/stream-cab-vps-root.crt --connect-to example.com:443:203.0.113.10:443 https://example.com/healthz
 ```
 
+To read the version the VPS runs, request its home page the same way (in `internal` mode, also add the `--cacert` option):
+
+```bash
+curl -sS --connect-to example.com:443:203.0.113.10:443 https://example.com/ | grep -oE '"version": ?"[^"]*"'
+```
+
 To use a browser, add `203.0.113.10 example.com` to your computer's hosts file. With `internal` TLS you must also trust that root CA: the app sends HSTS, so you cannot click past the warning. **When you finish, remove the hosts entry and the trusted CA.** Cabs still connect to Cloud Run during this test, so do not expect features that need a cab tunnel to work on the VPS.
 
 ### Switching DNS to the VPS
@@ -396,13 +405,13 @@ To use a browser, add `203.0.113.10 example.com` to your computer's hosts file. 
 - [ ] Disable auto-deploy with `gh workflow disable deploy-hub.yml` (or in the GitHub Actions tab), check that no run is in progress, and stop running `mise run deploy` / `mise run hub:deploy`.
 - [ ] Deploy the same commit as Cloud Run to the VPS in [`file` mode](#tls-modes) and test it as above. With `internal` TLS, visitors would get certificate errors after the switch.
 - [ ] Write down the old DNS records (type, name, value, TTL, proxy status).
-- [ ] Replace **all** `A` and `AAAA` records (or the `CNAME` on a subdomain) with the VPS addresses. Add `AAAA` only if the VPS serves IPv6. On Cloudflare, set them to **DNS only**, at least until `acme` works: a proxied name resolves to Cloudflare's addresses, and the install then refuses `acme`.
-- [ ] Verify with `curl https://example.com/healthz` and in a browser, after removing any hosts entry.
-- [ ] Switch to `acme`. The deploy refuses certificate files in this mode, so remove any saved `HUB_VPS_CERT_FILE` and `HUB_VPS_KEY_FILE`. If the mode is saved, change it, commit, then deploy (put any unsaved variables, such as the host, in front):
+- [ ] Replace **all** `A` and `AAAA` records (or the `CNAME` on a subdomain) with the VPS addresses. Add `AAAA` only if the VPS serves IPv6. On Cloudflare, set them to **DNS only** and keep them so for as long as you use `acme`: every `acme` deploy checks the addresses, and refuses a proxied name because it resolves to Cloudflare's.
+- [ ] Verify with `curl https://example.com/healthz` and in a browser, after removing any hosts entry. JSON with `version` shows that the VPS answered; a Google 404 page means the name still reaches Cloud Run.
+- [ ] Switch to `acme`. The deploy refuses certificate files in this mode, so remove any saved `HUB_VPS_CERT_FILE` and `HUB_VPS_KEY_FILE`. If the mode is saved, change it, commit, then deploy (put any unsaved variables, such as the host, in front). Leave out the `fnox remove` line for any variable that is not saved:
   ```bash
   mise x -- fnox set HUB_VPS_TLS_MODE acme
-  mise x -- fnox remove HUB_VPS_CERT_FILE   # only if saved
-  mise x -- fnox remove HUB_VPS_KEY_FILE    # only if saved
+  mise x -- fnox remove HUB_VPS_CERT_FILE
+  mise x -- fnox remove HUB_VPS_KEY_FILE
   git commit -m "Use acme on the VPS" fnox.toml
   mise run vps:deploy
   ```
@@ -410,10 +419,10 @@ To use a browser, add `203.0.113.10 example.com` to your computer's hosts file. 
   ```bash
   HUB_VPS_HOST=203.0.113.10 HUB_VPS_TLS_MODE=acme mise run vps:deploy
   ```
-- [ ] Before relying on renewal, confirm that the site serves a certificate Caddy obtained, not your file. Check the issuer, serial number and issue date (`notBefore`):
+- [ ] Before relying on renewal, confirm that the site serves a certificate Caddy obtained, not your file. Check the issuer, serial number and issue date (`notBefore`). The second command reads your file, whose serial must differ:
   ```bash
   openssl s_client -connect 203.0.113.10:443 -servername example.com </dev/null 2>/dev/null | openssl x509 -noout -issuer -serial -startdate
-  openssl x509 -in /path/to/fullchain.pem -noout -serial   # your file: the serial must differ
+  openssl x509 -in /path/to/fullchain.pem -noout -serial
   ```
 - [ ] Keep the Cloud Run service so that you can roll DNS back by restoring the old records.
 
