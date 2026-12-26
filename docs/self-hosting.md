@@ -304,8 +304,11 @@ If the new release fails its checks, `install.sh` restores the previous release,
 | `75` | Another install is running. |
 | `255` | SSH connection lost, or the install was killed. It may still be running. |
 | `129`, `130`, `141`, `143` | Stopped by a signal (hangup, Ctrl-C, closed pipe, termination). |
+| Any other status | Passed through from `install.sh`. The script reports that it `ended with unexpected status` and may not have finished. **Check the server's state.** |
 
 To stop a deploy, press Ctrl-C **once** and wait for cleanup to finish. The script prints the path of a private message file (`stream-cab-cleanup.*` in your temporary directory) and keeps it after a signal; read it for anything left to do. After other failures, cleanup messages are shown together at the end, and the file is kept only if they cannot be shown. In tests through `mise` and `fnox` (macOS, simulated server), cleanup during a new Google key installation also finished after a second Ctrl-C or a closed terminal.
+
+The script leaves its upload directory, `/root/stream-cab-deploy.*`, on the server if it cannot confirm that the install is over (still running, interrupted or unknown) or cannot remove the directory during cleanup, for example because the server is unreachable. It may hold secrets, including the env file and TLS key. Remove it only once `ssh root@203.0.113.10 'systemctl list-units "stream-cab-install-*"'` lists no running unit, using the exact path and removal command that the script printed.
 
 An install cut off by a reboot or power loss is **not repaired at boot**; only the next deploy repairs it. If its backup is incomplete, that deploy stops and prints manual steps.
 
