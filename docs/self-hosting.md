@@ -323,6 +323,37 @@ mise x -- fnox exec -- env HUB_VPS_HOST=203.0.113.10 HUB_VPS_TLS_MODE=acme bash 
 
 Replace `acme` with the mode in use. For a mode other than `file`, if that commit saved certificate paths, add `-u HUB_VPS_CERT_FILE -u HUB_VPS_KEY_FILE` directly after `env`. In `file` mode, add the same options to keep the server's certificate, or give both variables after `env` with your current paths.
 
+#### Google Returns 403 over IPv6
+
+From one VPS provider's IPv6 address, `firestore.googleapis.com` and `secretmanager.googleapis.com` answered every request with an HTML "403 (Forbidden)" page, while IPv4 worked. The install failed with `directory lookup returned HTTP 500, expected 404 (500 means Firestore failed)` and exit code `3`, and the app log (`journalctl -u stream-cab`) showed `PermissionDenied ... 403 (Forbidden) ... text/html`.
+
+To confirm, run both commands on the server:
+
+```bash
+curl -4 -g -sS -i "https://firestore.googleapis.com/v1/projects/x/databases/(default)/documents/x/y"
+curl -6 -g -sS -i "https://firestore.googleapis.com/v1/projects/x/databases/(default)/documents/x/y"
+```
+
+The requests are unauthenticated, so JSON containing `PERMISSION_DENIED` is the normal answer. An HTML 403 page from the `-6` command only is this problem.
+
+The fix limits the app to IPv4; Caddy still serves visitors over IPv6. On the server, create the directory:
+
+```bash
+mkdir -p /etc/systemd/system/stream-cab.service.d
+```
+
+Create `/etc/systemd/system/stream-cab.service.d/ipv4-only.conf` with exactly:
+
+```ini
+[Service]
+RestrictAddressFamilies=
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+```
+
+Run `systemctl daemon-reload`, then deploy again; the deploy restarts the app. To apply the file to an app that is already running without deploying, you also need `systemctl restart stream-cab`.
+
+Later deploys keep the file, but you must create it again on a new server. To undo the fix, remove the file, then run `systemctl daemon-reload` and `systemctl restart stream-cab`.
+
 ### VPS Logs & Status
 
 Run these on the server:
@@ -341,7 +372,7 @@ The [first-super-admin code](#bootstrapping-your-first-super-admin) is logged on
 
 ### VPS Google Key
 
-A deploy that finds no key on the server creates one for `stream-cab-vps` and stores it only there, at `/etc/stream-cab/gcp.json` (root, mode 0600). Later deploys check it and never replace it automatically. If organization policy `iam.disableServiceAccountKeyCreation` blocks key creation, an Organization Policy Administrator must allow it for the project.
+A deploy that finds no key on the server creates one for `stream-cab-vps` and stores it only there, at `/etc/stream-cab/gcp.json` (root, mode 0600). Later deploys check it and never replace it automatically. If organization policy `iam.disableServiceAccountKeyCreation` or `iam.managed.disableServiceAccountKeyCreation` blocks key creation, an Organization Policy Administrator must allow it. An exception for this project alone is enough, and it can be removed once the key exists, because the policy blocks only creation. **The key does not expire by itself**, and it gives database access to anyone who gets root on the VPS.
 
 To **rotate** the key, or to **recover** when a deploy reports that it is invalid, disabled or not listed:
 
@@ -425,6 +456,10 @@ To use a browser, add `203.0.113.10 example.com` to your computer's hosts file. 
   openssl x509 -in /path/to/fullchain.pem -noout -serial
   ```
 - [ ] Keep the Cloud Run service so that you can roll DNS back by restoring the old records.
+- [ ] Keep Cloud Run running until the VPS log shows the cabs' `/daemon/v1/heartbeat` requests. A running cab may stay connected to Cloud Run until its connection drops or the Stream Cab program on the cab is restarted. To count heartbeat lines in the last 1000 lines of the app log, run on the server:
+  ```bash
+  journalctl -u stream-cab -n 1000 --no-pager | grep -c /daemon/v1/heartbeat
+  ```
 
 Cab tunnels are held in one server's memory, and cabs reconnect after a restart. A cab already connected to Cloud Run can stay there until its connection drops (Cloud Run limits a request to 60 minutes). Restarting the daemon on each cab should move it sooner (untested). It is also untested how long Cloud Run's Google-managed certificate stays valid for a DNS rollback.
 
