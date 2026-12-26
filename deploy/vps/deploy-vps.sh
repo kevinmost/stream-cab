@@ -9,7 +9,7 @@ umask 077
 # Run as `mise run vps:deploy`. Runs on macOS (bash 3.2); SSH commands run on Ubuntu as root.
 # Never touches DNS, Cloudflare or Cloud Run.
 #
-# Environment: HUB_VPS_HOST (required), HUB_VPS_TLS_MODE=internal|file|acme (default internal),
+# Environment: HUB_VPS_HOST (required), HUB_VPS_TLS_MODE=internal|file|acme (required, no default),
 # HUB_VPS_CERT_FILE + HUB_VPS_KEY_FILE (file mode only, together), and the HUB_*/R2_* values
 # that deploy/deploy-hub.sh uses.
 #
@@ -84,7 +84,8 @@ remove_key_temp() {
   KEY_TEMP=""
 }
 
-# The output can close during cleanup: a second Ctrl-C ends 'mise run' while this script goes on.
+# The output can close during cleanup, for example when the script writes to a pipe whose reader
+# has ended or its terminal is closed.
 # Bash 3.2 keeps the text of a failed builtin write and adds it to later command substitutions, so
 # this shell then writes only to a file, and only children write to the terminal (fd 3).
 # shellcheck disable=SC2317,SC2329 # only called from the EXIT trap
@@ -99,9 +100,14 @@ start_cleanup_log() { # exit status
     # This first write also moves any unwritten text into the file.
     echo "==> Cleaning up after exit status $1."
   fi
-  ((STOPPED == 0)) || (
-    echo "Stopped. Cleaning up: please wait, and do not press Ctrl-C again."
-    [[ -z "${CLEANUP_LOG}" ]] || echo "Cleanup messages go to ${CLEANUP_LOG} and are shown here at the end."
+  # An unreachable server can keep the terminal silent for a while.
+  (
+    if ((STOPPED == 0)); then
+      echo "Cleaning up..."
+    else
+      echo "Stopped. Cleaning up: please wait, and do not press Ctrl-C again."
+      [[ -z "${CLEANUP_LOG}" ]] || echo "Cleanup messages go to ${CLEANUP_LOG} and are shown here at the end."
+    fi
   ) >&3 2>/dev/null
 }
 
@@ -121,6 +127,8 @@ finish() {
   # With PIPE ignored, a write to a closed stdout or stderr fails instead of ending the cleanup.
   trap '' HUP INT TERM PIPE
   trap - EXIT
+  # A closed terminal leaves stdin revoked, and Python programs such as gcloud abort on that.
+  exec </dev/null
   set +e
   ((status == 0)) || start_cleanup_log "${status}"
   if ((KEY_PENDING == 1)); then
@@ -165,9 +173,10 @@ ipv6_re='^[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*$'
 [[ "${VPS_HOST}" =~ ${name_re} || "${VPS_HOST}" =~ ${ipv6_re} ]] ||
   die "HUB_VPS_HOST must be a hostname, IPv4 address or IPv6 address (no user, port or brackets)."
 
-TLS_MODE="${HUB_VPS_TLS_MODE:-internal}"
+TLS_MODE="${HUB_VPS_TLS_MODE:-}"
 case "${TLS_MODE}" in
   internal | file | acme) ;;
+  "") die "Set HUB_VPS_TLS_MODE to internal (testing only: browsers reject it), file or acme. It applies to every deploy, so save the one in use." ;;
   *) die "HUB_VPS_TLS_MODE must be internal, file or acme." ;;
 esac
 
