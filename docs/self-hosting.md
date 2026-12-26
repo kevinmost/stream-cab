@@ -267,7 +267,7 @@ mise x -- gcloud projects add-iam-policy-binding PROJECT_ID --member=serviceAcco
 | `HUB_VPS_CERT_FILE` | No | — | `file` mode only: path to the full-chain certificate. Set together with the key. |
 | `HUB_VPS_KEY_FILE` | No | — | `file` mode only: path to its private key (no passphrase). |
 
-The TLS mode applies to every deploy, so save the one in use. You can set these variables in the environment or with `fnox set`. `fnox set` changes the tracked file `fnox.toml`: commit it before deploying. Pushing it to `main` triggers a Cloud Run deploy while that workflow is enabled.
+The TLS mode applies to every deploy, so save the one in use. Set each variable by **one** method: in the environment, or saved with `fnox set`. For every `HUB_VPS_*` variable, a value saved in `fnox.toml` wins over one given on the command line or exported in your shell. Change a saved value with `fnox set` and commit it. The inline examples below assume these variables are not saved. `fnox set` changes the tracked file `fnox.toml`: commit it before deploying. Pushing it to `main` triggers a Cloud Run deploy while that workflow is enabled.
 
 Commit your changes first: the deploy refuses a git tree with modified or untracked files. A first test deploy:
 
@@ -293,6 +293,8 @@ The deploy reads the encryption key from Secret Manager, builds the release, che
 
 If the new release fails its checks, `install.sh` restores the previous release, settings, Caddy config and certificate. On a first install it stops and disables the service instead. The Google key is not rolled back: a key installed by this run stays on the server.
 
+The printed messages decide what happened. A failed local step, such as the web build, can exit with its own status, which can equal one in this table or be any other number. The meanings that come from `install.sh` apply only if `Running install.sh on the server...` was printed.
+
 | Exit code from `deploy-vps.sh` | Meaning |
 | --- | --- |
 | `0` | Installed. |
@@ -304,7 +306,7 @@ If the new release fails its checks, `install.sh` restores the previous release,
 | `75` | Another install is running. |
 | `255` | SSH connection lost, or the install was killed. It may still be running. |
 | `129`, `130`, `141`, `143` | Stopped by a signal (hangup, Ctrl-C, closed pipe, termination). |
-| Any other status | Passed through from `install.sh`. The script reports that it `ended with unexpected status` and may not have finished. **Check the server's state.** |
+| Any other status | After `Running install.sh on the server...`: passed through from `install.sh`; the script reports that it `ended with unexpected status` and may not have finished, so **check the server's state.** Without that line: a local step failed; read its output. |
 
 To stop a deploy, press Ctrl-C **once** and wait for cleanup to finish. The script prints the path of a private message file (`stream-cab-cleanup.*` in your temporary directory) and keeps it after a signal; read it for anything left to do. After other failures, cleanup messages are shown together at the end, and the file is kept only if they cannot be shown. In tests through `mise` and `fnox` (macOS, simulated server), cleanup during a new Google key installation also finished after a second Ctrl-C or a closed terminal.
 
@@ -312,7 +314,14 @@ The script leaves its upload directory, `/root/stream-cab-deploy.*`, on the serv
 
 An install cut off by a reboot or power loss is **not repaired at boot**; only the next deploy repairs it. If its backup is incomplete, that deploy stops and prints manual steps.
 
-There is no rollback command. To return to an older version, check out its commit and deploy it, setting `HUB_VPS_TLS_MODE` to the mode in use. The commit must include `vps:deploy`, and its own `fnox.toml` values are used.
+There is no rollback command. To return to an older version, check out its commit and deploy it. The commit must include `vps:deploy`. Its own `fnox.toml` is used, which may hold a different host, mode or certificate paths, or credentials you have since replaced. These commands override the host and mode:
+
+```bash
+mise run web:install
+mise x -- fnox exec -- env HUB_VPS_HOST=203.0.113.10 HUB_VPS_TLS_MODE=acme bash deploy/vps/deploy-vps.sh
+```
+
+Replace `acme` with the mode in use. For a mode other than `file`, if that commit saved certificate paths, add `-u HUB_VPS_CERT_FILE -u HUB_VPS_KEY_FILE` directly after `env`. In `file` mode, add the same options to keep the server's certificate, or give both variables after `env` with your current paths.
 
 ### VPS Logs & Status
 
@@ -341,18 +350,27 @@ To **rotate** the key, or to **recover** when a deploy reports that it is invali
    mise x -- gcloud iam service-accounts keys list --iam-account=stream-cab-vps@PROJECT_ID.iam.gserviceaccount.com --project=PROJECT_ID
    ssh root@203.0.113.10 'grep private_key_id /etc/stream-cab/gcp.json'
    ```
-2. Make sure you are ready to deploy (clean tree, signed in), then remove the server's copy:
+2. Make sure you are ready to deploy (clean tree, signed in), then move the server's copy aside. Google does not let you download a key again, so keep this copy until the new key works:
    ```bash
-   ssh root@203.0.113.10 'rm /etc/stream-cab/gcp.json'
+   ssh root@203.0.113.10 'mv /etc/stream-cab/gcp.json /etc/stream-cab/gcp.json.old'
    ```
 3. Run `mise run vps:deploy` with your usual variables, including `HUB_VPS_TLS_MODE`. It creates a new key and restarts the app.
 4. Confirm that the deploy succeeded and printed the new key ID. Its health check reads Firestore.
-5. Only then delete the old Google key, if it still exists:
+5. Only then remove the old copy from the server, and delete the old Google key if it still exists:
    ```bash
+   ssh root@203.0.113.10 'rm /etc/stream-cab/gcp.json.old'
    mise x -- gcloud iam service-accounts keys delete OLD_KEY_ID --iam-account=stream-cab-vps@PROJECT_ID.iam.gserviceaccount.com --project=PROJECT_ID
    ```
 
-Do steps 2 and 3 together. systemd [loads the credential when the service starts](https://systemd.io/CREDENTIALS/), so removing the file does not affect the running app, but a restart or reboot before the new key is installed should leave it unable to start (not tested).
+If the deploy fails and `/etc/stream-cab/gcp.json` does not exist, move the old key back, provided it is still valid:
+
+```bash
+ssh root@203.0.113.10 'mv -n /etc/stream-cab/gcp.json.old /etc/stream-cab/gcp.json'
+```
+
+If the file does exist, keep it, fix the failure and deploy again. Do not repeat step 2 while `gcp.json.old` exists, or you will overwrite the old key.
+
+Do steps 2 and 3 together. systemd [loads the credential when the service starts](https://systemd.io/CREDENTIALS/), so moving the file does not affect the running app, but a restart or reboot before the new key is installed should leave it unable to start (not tested).
 
 ### Test Before Switching DNS
 
@@ -378,11 +396,24 @@ To use a browser, add `203.0.113.10 example.com` to your computer's hosts file. 
 - [ ] Disable auto-deploy with `gh workflow disable deploy-hub.yml` (or in the GitHub Actions tab), check that no run is in progress, and stop running `mise run deploy` / `mise run hub:deploy`.
 - [ ] Deploy the same commit as Cloud Run to the VPS in [`file` mode](#tls-modes) and test it as above. With `internal` TLS, visitors would get certificate errors after the switch.
 - [ ] Write down the old DNS records (type, name, value, TTL, proxy status).
-- [ ] Replace **all** `A` and `AAAA` records (or the `CNAME` on a subdomain) with the VPS addresses. Add `AAAA` only if the VPS serves IPv6.
+- [ ] Replace **all** `A` and `AAAA` records (or the `CNAME` on a subdomain) with the VPS addresses. Add `AAAA` only if the VPS serves IPv6. On Cloudflare, set them to **DNS only**, at least until `acme` works: a proxied name resolves to Cloudflare's addresses, and the install then refuses `acme`.
 - [ ] Verify with `curl https://example.com/healthz` and in a browser, after removing any hosts entry.
-- [ ] Switch to `acme`. Remove any saved `HUB_VPS_CERT_FILE` and `HUB_VPS_KEY_FILE` first (the deploy refuses them in this mode), and save `acme` as the mode for later deploys:
+- [ ] Switch to `acme`. The deploy refuses certificate files in this mode, so remove any saved `HUB_VPS_CERT_FILE` and `HUB_VPS_KEY_FILE`. If the mode is saved, change it, commit, then deploy (put any unsaved variables, such as the host, in front):
+  ```bash
+  mise x -- fnox set HUB_VPS_TLS_MODE acme
+  mise x -- fnox remove HUB_VPS_CERT_FILE   # only if saved
+  mise x -- fnox remove HUB_VPS_KEY_FILE    # only if saved
+  git commit -m "Use acme on the VPS" fnox.toml
+  mise run vps:deploy
+  ```
+  If the mode is not saved, commit any removal above, then use this instead:
   ```bash
   HUB_VPS_HOST=203.0.113.10 HUB_VPS_TLS_MODE=acme mise run vps:deploy
+  ```
+- [ ] Before relying on renewal, confirm that the site serves a certificate Caddy obtained, not your file. Check the issuer, serial number and issue date (`notBefore`):
+  ```bash
+  openssl s_client -connect 203.0.113.10:443 -servername example.com </dev/null 2>/dev/null | openssl x509 -noout -issuer -serial -startdate
+  openssl x509 -in /path/to/fullchain.pem -noout -serial   # your file: the serial must differ
   ```
 - [ ] Keep the Cloud Run service so that you can roll DNS back by restoring the old records.
 
