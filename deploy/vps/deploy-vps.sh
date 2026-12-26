@@ -352,8 +352,18 @@ key_recovery() { # reason
 ERROR: $1
        ${LIVE_KEY} was not changed and is never replaced automatically. To recover:
          1. Look at it: ssh root@${VPS_HOST} 'ls -l ${LIVE_KEY}'
-         2. To replace it: ssh root@${VPS_HOST} 'rm ${LIVE_KEY}', then run 'mise run vps:deploy' again.
-         3. Delete the old Google key if it still exists:
+         2. To replace it, when ready to deploy, move it aside (Google cannot give you this key again):
+              ssh root@${VPS_HOST} 'mv -n ${LIVE_KEY} ${LIVE_KEY}.old'
+            Repeat step 1: the file must be gone. If it is not, ${LIVE_KEY}.old already
+            existed and nothing was moved: do not deploy, and do not overwrite that copy.
+         3. At once, run 'mise run vps:deploy' again with the same settings. If it fails and
+            ${LIVE_KEY} does not exist, move the old key back, if it is still valid:
+              ssh root@${VPS_HOST} 'mv -n ${LIVE_KEY}.old ${LIVE_KEY}'
+            If the file does exist, keep it, fix the failure and deploy again.
+         4. Only after the deploy succeeds, remove the old copy:
+              ssh root@${VPS_HOST} 'rm ${LIVE_KEY}.old'
+            Then delete the old Google key, if it still exists (commands below).
+       More: "VPS Google Key" in docs/self-hosting.md
 EOF
   key_commands ""
   exit 1

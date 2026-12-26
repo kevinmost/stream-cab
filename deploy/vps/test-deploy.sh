@@ -1066,6 +1066,10 @@ new_case "existing key revoked"
 server_key "" dead99
 bad_key "is not listed"
 never_says "no longer listed"
+says "ssh root@vps.test.invalid 'mv -n /etc/stream-cab/gcp.json /etc/stream-cab/gcp.json.old'"
+says "ssh root@vps.test.invalid 'mv -n /etc/stream-cab/gcp.json.old /etc/stream-cab/gcp.json'"
+says "ssh root@vps.test.invalid 'rm /etc/stream-cab/gcp.json.old'"
+never_says "rm /etc/stream-cab/gcp.json'"
 
 new_case "existing key disabled"
 server_key
