@@ -31,6 +31,9 @@ STAGE_STATE="removable" # or "unknown", "running", "interrupted": all keep the s
 KEY_PENDING=0           # 1 while a new Google key may exist that is neither installed nor dealt with
 KEY_TEMP=""             # the key's temporary file on the server, or a pattern until its name is known
 NEW_KEY_ID=""
+KEY_ID_RE='^[0-9a-f]+$' # used with =~, which matches the whole string, not line by line
+STOPPED=0               # 1 once a signal is ending the script
+CLEANUP_LOG=""          # messages of a failed cleanup; never holds a secret
 
 die() {
   echo "ERROR: $1" >&2
@@ -81,6 +84,37 @@ remove_key_temp() {
   KEY_TEMP=""
 }
 
+# The output can close during cleanup: a second Ctrl-C ends 'mise run' while this script goes on.
+# Bash 3.2 keeps the text of a failed builtin write and adds it to later command substitutions, so
+# this shell then writes only to a file, and only children write to the terminal (fd 3).
+# shellcheck disable=SC2317,SC2329 # only called from the EXIT trap
+start_cleanup_log() { # exit status
+  local prefix="${TMPDIR:-/tmp}/stream-cab-cleanup." made suffix
+  exec 3>&2
+  if made="$(mktemp "${prefix}XXXXXX")"; then
+    # Unwritten text may already surround the name.
+    suffix="${made##*"${prefix}"}"
+    CLEANUP_LOG="${prefix}${suffix%%[!A-Za-z0-9]*}"
+    exec >>"${CLEANUP_LOG}" 2>&1
+    # This first write also moves any unwritten text into the file.
+    echo "==> Cleaning up after exit status $1."
+  fi
+  ((STOPPED == 0)) || (
+    echo "Stopped. Cleaning up: please wait, and do not press Ctrl-C again."
+    [[ -z "${CLEANUP_LOG}" ]] || echo "Cleanup messages go to ${CLEANUP_LOG} and are shown here at the end."
+  ) >&3 2>/dev/null
+}
+
+# After a signal the file is kept, because the terminal may be gone although the copy succeeded.
+# shellcheck disable=SC2317,SC2329 # only called from the EXIT trap
+show_cleanup_log() {
+  if cat "${CLEANUP_LOG}" >&3 2>/dev/null && ((STOPPED == 0)); then
+    rm -f -- "${CLEANUP_LOG}"
+  else
+    (echo "Cleanup messages were kept in ${CLEANUP_LOG}") >&3 2>/dev/null
+  fi
+}
+
 # shellcheck disable=SC2317,SC2329 # run by the EXIT trap
 finish() {
   local status=$?
@@ -88,6 +122,7 @@ finish() {
   trap '' HUP INT TERM PIPE
   trap - EXIT
   set +e
+  ((status == 0)) || start_cleanup_log "${status}"
   if ((KEY_PENDING == 1)); then
     echo "WARN: Stopped while installing a new Google key." >&2
     if settle_new_key; then
@@ -106,13 +141,14 @@ finish() {
   fi
   [[ -z "${LOCAL_TMP}" ]] || rm -rf "${LOCAL_TMP}"
   echo "DNS was not changed. Cloudflare and Cloud Run were not touched."
+  [[ -z "${CLEANUP_LOG}" ]] || show_cleanup_log
   exit "${status}"
 }
 trap finish EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 141' PIPE
-trap 'exit 143' TERM
+trap 'STOPPED=1; exit 129' HUP
+trap 'STOPPED=1; exit 130' INT
+trap 'STOPPED=1; exit 141' PIPE
+trap 'STOPPED=1; exit 143' TERM
 
 # ---------------------------------------------------------------------------
 # Inputs. Messages name variables and never repeat their values.
@@ -340,6 +376,7 @@ python3 -I -c '${VALIDATE_KEY}' \"\$f\" '${SA_EMAIL}' '${PROJECT_ID}' || { echo 
 settle_new_key() {
   local state staged live
   NEW_KEY_ID="${NEW_KEY_ID:-$(created_key_id)}"
+  [[ "${NEW_KEY_ID}" =~ ${KEY_ID_RE} ]] || NEW_KEY_ID=""
   # The temporary file is removed BEFORE the live key is read: an 'ln' still running on the server
   # after a lost session then either shows in the live key or fails.
   if ! state="$(remote "printf 'staged '; python3 -I -c '${READ_KEY_ID}' ${KEY_TEMP}
@@ -361,7 +398,9 @@ if [ -e ${LIVE_KEY} ] || [ -L ${LIVE_KEY} ]; then python3 -I -c '${READ_KEY_ID}'
 
   staged="$(printf '%s\n' "${state}" | sed -n 's/^staged \([0-9a-f]\{1,\}\)$/\1/p')"
   live="$(printf '%s\n' "${state}" | sed -n -e 's/^live \([0-9a-f]\{1,\}\)$/\1/p' -e 's/^live absent$/absent/p')"
+  [[ "${staged}" =~ ${KEY_ID_RE} ]] || staged=""
   NEW_KEY_ID="${NEW_KEY_ID:-${staged}}"
+  # The key is deleted only when the live value is clearly 'absent' or another key's ID.
   if [[ -z "${NEW_KEY_ID}" ]]; then
     echo "ERROR: Cannot tell whether a new Google key was created, or its ID. No Google key was deleted." >&2
     echo "       Look for a key created just now:" >&2
@@ -370,7 +409,7 @@ if [ -e ${LIVE_KEY} ] || [ -L ${LIVE_KEY} ]; then python3 -I -c '${READ_KEY_ID}'
     KEY_PENDING=0
     KEY_TEMP=""
     return 0
-  elif [[ -z "${live}" ]]; then
+  elif [[ "${live}" != "absent" && ! "${live}" =~ ${KEY_ID_RE} ]]; then
     echo "ERROR: ${LIVE_KEY} exists but its key ID cannot be read, so the new Google key (ID ${NEW_KEY_ID}) was KEPT." >&2
     echo "       Compare it with private_key_id in ${LIVE_KEY}; delete it only if they differ." >&2
     echo "       The temporary key file ${KEY_TEMP} was removed." >&2
