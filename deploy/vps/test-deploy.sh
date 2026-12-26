@@ -43,6 +43,14 @@ stub "${STUBS}" python3 <<EOF
 exec "${PYTHON}" "\$@"
 EOF
 
+# NO_CLEANUP_LOG: the script cannot create its file for cleanup messages.
+stub "${STUBS}" mktemp <<'EOF'
+if [ -n "${NO_CLEANUP_LOG:-}" ]; then
+  case "$*" in *stream-cab-cleanup*) exit 1 ;; esac
+fi
+exec /usr/bin/mktemp "$@"
+EOF
+
 stub "${STUBS}" pnpm <<EOF
 ${record}
 [ -z "\${PNPM_FAIL:-}" ] || exit 1
@@ -184,7 +192,8 @@ EOF
 # Knobs: SSH_UNREACHABLE; SSH_FAIL (matching command does not run, exit 255); SSH_DROP (runs, then
 # exit 255); SSH_DEAD (after a failed or dropped command, a signal to a blocked one, or a signal
 # during gcloud's create-none, nothing else gets through); BLOCK_SSH (a matching command blocks,
-# after running unless BLOCK_WHEN=before). Remote commands start with umask 022, as root's do.
+# after running unless BLOCK_WHEN=before); LIVE_EXTRA (another line in the reply to the check of a
+# new key). Remote commands start with umask 022, as root's do.
 stub "${STUBS}" ssh <<EOF
 trap 'exit 255' HUP INT TERM
 ${record}
@@ -242,6 +251,9 @@ case "\$command" in
     ;;
 esac
 pause after
+if [ -n "\${LIVE_EXTRA:-}" ]; then
+  case "\$original" in *"printf 'staged '"*) output="\$output"\$'\\n'"\$LIVE_EXTRA" ;; esac
+fi
 [ -z "\$output" ] || printf '%s\n' "\${output//\$S/}"
 if [ -n "\${SSH_DROP:-}" ]; then case "\$original" in *"\$SSH_DROP"*) drop ;; esac; fi
 exit "\$status"
@@ -339,6 +351,7 @@ new_case() { # name
   FLAGS=()
   CLOSED=0
   ETC_MAY_CHANGE=0
+  NO_LOG=0
 }
 
 # Files, links, modes and contents under the fake /etc; empty directories do not count.
@@ -389,12 +402,37 @@ check_invariants() {
   ! grep -qF "${SECRETS[@]}" "${CASE}/argv.log" || fail "secret in process arguments"
   ! grep -qF "${SECRETS[@]}" "${CASE}/out" || fail "secret in output"
   ! grep -rqF "${SECRETS[@]}" "${CASE}/tmp" "${CASE}/repo" "${CASE}/home" || fail "secret left in a local file"
-  [[ -z "$(ls -A "${CASE}/tmp")" ]] || fail "local temporary files left behind"
+  check_temp_files
   ! grep -Eq 'gcloud (run|beta run|dns|domains)|secrets (create|versions add)|cloudflare|dns' "${CASE}/argv.log" ||
     fail "forbidden gcloud or DNS call"
   grep -q '^ffff0000 ' "${CASE}/keys" || fail "deleted a key it did not create"
   ((CLOSED == 1)) || grep -qF 'DNS was not changed.' "${CASE}/out" || fail "did not say that DNS was not changed"
   check_etc
+}
+
+# Nothing is left in TMPDIR, except the cleanup messages after a signal (NO_LOG=1: there is no such
+# file). The other checks above also search that file for secrets.
+check_temp_files() {
+  local stopped=0 logs log mode others
+  case "${STATUS}" in 129 | 130 | 141 | 143) stopped=1 ;; esac
+  others="$(ls -A "${CASE}/tmp")"
+  if ((stopped == 1 && NO_LOG == 0)); then
+    logs=("${CASE}"/tmp/stream-cab-cleanup.*)
+    log="${logs[0]}"
+    [[ ${#logs[@]} == 1 && -f "${log}" ]] || fail "no single message file after a signal"
+    mode="$("${PYTHON}" -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o7777))' "${log}")" || mode="missing"
+    [[ "${mode}" == 600 ]] || fail "message file has mode ${mode}, expected 600"
+    if ((CLOSED == 0)); then
+      says "please wait, and do not press Ctrl-C again."
+      says "Cleanup messages go to ${log} and are shown here at the end."
+      says "Cleanup messages were kept in ${log}"
+    fi
+    others="$(printf '%s\n' "${others}" | grep -v '^stream-cab-cleanup\.' || true)"
+  elif ((CLOSED == 0)); then
+    never_says "do not press Ctrl-C again"
+    never_says "Cleanup messages were kept"
+  fi
+  [[ -z "${others}" ]] || fail "local temporary files left behind"
 }
 
 # Unless install.sh ran, only a new key may change /etc, and only by adding the live key file.
@@ -412,6 +450,7 @@ check_etc() {
 status_is() { [[ "${STATUS}" == "$1" ]] || fail "exit ${STATUS}, expected $1"; }
 says() { grep -qF -- "$1" "${CASE}/out" || fail "output lacks: $1"; }
 never_says() { ! grep -qF -- "$1" "${CASE}/out" || fail "output has: $1"; }
+log_says() { grep -qsF -- "$1" "${CASE}"/tmp/stream-cab-cleanup.* || fail "message file lacks: $1"; }
 called() { grep -qF -- "$1" "${CASE}/argv.log" || fail "expected call: $1"; }
 not_called() { ! grep -qF -- "$1" "${CASE}/argv.log" || fail "unexpected call: $1"; }
 no_server_contact() {
@@ -651,6 +690,7 @@ new_case "new key fails validation"
 deploy NEW_KEY_EMAIL=other@test-project.iam.gserviceaccount.com
 status_is 1
 says "The new key (ID abc123) was deleted"
+says "Cleaning up after exit status 1." # copied from the message file, which is then removed
 new_key_deleted
 server_key_absent
 no_temp_key
@@ -679,6 +719,16 @@ says "The new key (ID abc123) was deleted"
 new_key_deleted
 server_key_absent
 no_temp_key
+
+# The key is installed, but the server's reply gives two values for the live key.
+new_case "a malformed live key ID keeps the new key"
+deploy "SSH_DROP=ln '/etc/stream-cab" "LIVE_EXTRA=live beef01"
+status_is 1
+says "exists but its key ID cannot be read, so the new Google key (ID abc123) was KEPT"
+new_key_kept
+server_key_is abc123
+no_temp_key
+not_installed
 
 new_case "drop and server unreachable"
 ETC_MAY_CHANGE=1 # the temporary key cannot be removed
@@ -872,6 +922,29 @@ interrupt HUP "BLOCK_SSH=ln '/etc/stream-cab" BLOCK_WHEN=before
 status_is 129
 new_key_deleted
 server_key_absent
+no_temp_key
+log_says "The new key (ID abc123) was deleted"
+
+# A second Ctrl-C ends 'mise run', which closes the output while the script is still cleaning up.
+# Here the key is installed, but the script has not heard so.
+new_case "INT with output closed during ln, after it ran"
+CLOSED=1
+interrupt INT "BLOCK_SSH=ln '/etc/stream-cab"
+status_is 130
+new_key_kept
+server_key_is abc123
+no_temp_key
+log_says "WARN: Stopped while installing a new Google key."
+log_says "The new Google key (ID abc123) is installed and was kept."
+log_says "DNS was not changed."
+
+new_case "INT with output closed during ln, after it ran, without a message file"
+CLOSED=1
+NO_LOG=1
+interrupt INT "BLOCK_SSH=ln '/etc/stream-cab" NO_CLEANUP_LOG=1
+status_is 130
+new_key_kept
+server_key_is abc123
 no_temp_key
 
 # ---------------------------------------------------------------------------
