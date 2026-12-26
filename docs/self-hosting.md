@@ -37,10 +37,10 @@ Project configuration and encrypted secrets live in [`fnox.toml`](../fnox.toml) 
    fnox set HUB_GCP_PROJECT_ID     # your GCP project ID
    # Optional custom domain (omit to run on the Cloud Run *.run.app URL):
    fnox set HUB_BASE_URL           # e.g. https://example.com
-   # Optional public contact email shown on /privacy and /terms:
+   # Optional public contact email shown on /privacy and /terms (required for VPS deploys):
    # fnox set HUB_CONTACT_EMAIL     # e.g. admin@example.com
    ```
-   *(No super-admin env var is needed—on first startup with zero super-admins, the server logs a one-time `SC-XXXX-XXXX` bootstrap invite code. See [Bootstrapping Your First Super-Admin](#bootstrapping-your-first-super-admin).)*
+   *(No super-admin env var is needed—on first startup with zero super-admins, the server logs a one-time `SA-XXXX-XXXX` bootstrap invite code. See [Bootstrapping Your First Super-Admin](#bootstrapping-your-first-super-admin).)*
 
 3. Check that your `fnox` configuration parses cleanly:
    ```bash
@@ -150,18 +150,18 @@ On every deploy, `deploy/deploy-hub.sh`:
 
 ### Bootstrapping Your First Super-Admin
 
-Super-admins are stored directly in the database (Firestore `platform_config/singleton` or SQLite `super_admins`). When the server starts with zero super-admins configured, it logs a one-time `SC-XXXX-XXXX` bootstrap invite code:
+Super-admins are stored directly in the database (Firestore `platform_config/singleton` or SQLite `super_admins`). When the server starts with zero super-admins configured, it logs a one-time `SA-XXXX-XXXX` bootstrap invite code:
 
 1. After your first deploy, run:
    ```bash
    mise run hub:bootstrap-code
    ```
    (When running locally, check stdout from `mise run dev`.)
-2. Copy the printed `SC-XXXX-XXXX` bootstrap invite code.
-3. Visit `https://example.com/admin` (or your `*.run.app/admin` URL) and sign in with Google (`openid` only).
-4. Redeem the code in the **Redeem Admin Invite** tab.
+2. Copy the printed `SA-XXXX-XXXX` bootstrap invite code.
+3. Visit `https://example.com/super-admin` (or your `*.run.app/super-admin` URL) and sign in with Google (`openid` only).
+4. Enter the code under **Claim Super-Admin Access**.
 
-Once redeemed, the bootstrap code (and any other unredeemed system bootstrap code from concurrent cold starts) is immediately invalidated. From the **Super-Admin** panel on `/admin`, you can mint one-time `super_admin` invite codes to add co-super-admins (redeemed via the exact same **Redeem Admin Invite** tab), remove other super-admins (at least one must remain), and issue `arcade_create` invite codes.
+Once redeemed, the bootstrap code (and any other unredeemed system bootstrap code from concurrent cold starts) is immediately invalidated. On `/super-admin`, the **Super-Admins** section mints one-time `SA-` invite codes to add co-super-admins (redeemed under **Claim Super-Admin Access** on the same page) and removes super-admins (at least one must remain). The **Arcades** section issues one-time `AR-` arcade creation invite codes.
 
 ### Automatic Deploys via GitHub Actions
 
@@ -206,7 +206,7 @@ To remove the 100-user cap, hide the warning screen, and support YouTube Brand A
 | `GCP_PROJECT_ID` | Firestore only | — | GCP project hosting Firestore. |
 | `FIRESTORE_DATABASE_ID` | No | `(default)` | Optional Firestore database ID. |
 | `PUBLIC_BASE_URL` | Production | `http://localhost:<PORT>` | Public origin used for OAuth callbacks and links (e.g., `https://example.com`). |
-| `CONTACT_EMAIL` | No | — | Optional public support/privacy email shown on `/privacy` and `/terms` (forwarded from `HUB_CONTACT_EMAIL` during deploy). |
+| `CONTACT_EMAIL` | No | — | Optional public support/privacy email shown on `/privacy` and `/terms` (forwarded from `HUB_CONTACT_EMAIL` during deploy). VPS deploys require `HUB_CONTACT_EMAIL`. |
 | `GOOGLE_CLIENT_ID` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client ID (Secret Manager in prod). |
 | `GOOGLE_CLIENT_SECRET` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client Secret (Secret Manager in prod). |
 | `ENCRYPTION_KEY_HEX` | Production | auto-generated file in `DATA_DIR` | 32-byte (64 hex chars) AES-256-GCM key for encrypting YouTube refresh tokens (`stream-cab-encryption-key` in Secret Manager). |
@@ -230,3 +230,159 @@ mise run hub:logs          # read the last 100 Cloud Run log lines
 mise run secrets:check     # verify fnox secrets resolve cleanly
 mise run dev               # run cmd/server locally with SQLite + fnox secrets
 ```
+
+---
+
+## 9. Optional: Run on a VPS
+
+`mise run vps:deploy` builds the committed code, installs it on your own Ubuntu server behind [Caddy](../deploy/vps/Caddyfile.template), and leaves DNS and Cloud Run alone.
+
+> **Shared live data:** the VPS and Cloud Run use the same Firestore database and R2 bucket. Deploy the same commit to both (compare `version` in each `/healthz`). Anything you do on the test copy changes real data.
+
+### VPS Requirements
+
+- Ubuntu on x86_64 with systemd. The end-to-end install test targets Ubuntu 26.04; other releases are untested.
+- SSH key login for `root` that works without a prompt. Connect once by hand with `ssh root@203.0.113.10` and verify the host key fingerprint (for example, against your provider's console) so it is in `known_hosts`.
+- A firewall allowing inbound TCP **22, 80 and 443 only**. The app listens on every interface on port 8080, so the firewall **must block 8080**. No script configures or checks this.
+- A public DNS name in `HUB_BASE_URL` (`https://example.com`, lowercase, no port or path).
+- The Google Cloud setup from sections 5 and 6 (OAuth client, Firestore, Secret Manager) and `mise run gcloud:auth`.
+- R2 (section 4). It is **required** here, as is `HUB_CONTACT_EMAIL`.
+- The `stream-cab-encryption-key` secret, created by `mise run deploy`. Run that at least once first.
+
+### VPS Service Account (One Time)
+
+The server gets its own service account with access to Firestore only. Replace `PROJECT_ID`:
+
+```bash
+mise x -- gcloud iam service-accounts create stream-cab-vps --project=PROJECT_ID
+mise x -- gcloud projects add-iam-policy-binding PROJECT_ID --member=serviceAccount:stream-cab-vps@PROJECT_ID.iam.gserviceaccount.com --role=roles/datastore.user --condition=None
+```
+
+### Deploy to the VPS
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `HUB_VPS_HOST` | Yes | — | Server hostname, IPv4 or IPv6 address (no user, port or brackets). |
+| `HUB_VPS_TLS_MODE` | Yes | — | `internal`, `file` or `acme` (see [TLS Modes](#tls-modes)). |
+| `HUB_VPS_CERT_FILE` | No | — | `file` mode only: path to the full-chain certificate. Set together with the key. |
+| `HUB_VPS_KEY_FILE` | No | — | `file` mode only: path to its private key (no passphrase). |
+
+The TLS mode applies to every deploy, so save the one in use. You can set these variables in the environment or with `fnox set`. `fnox set` changes the tracked file `fnox.toml`: commit it before deploying. Pushing it to `main` triggers a Cloud Run deploy while that workflow is enabled.
+
+Commit your changes first: the deploy refuses a git tree with modified or untracked files. A first test deploy:
+
+```bash
+HUB_VPS_HOST=203.0.113.10 HUB_VPS_TLS_MODE=internal mise run vps:deploy
+```
+
+The deploy reads the encryption key from Secret Manager, builds the release, checks the server, creates or checks its Google key, uploads, and runs [`install.sh`](../deploy/vps/install.sh). The install adds Caddy's apt repository and turns on unattended upgrades. It then checks the version, OAuth and R2 settings, a Firestore lookup, and HTTPS through Caddy. In `file` and `acme` modes, your computer checks `/healthz` too.
+
+### TLS Modes
+
+- **`internal`** (testing only): Caddy signs with its own CA. Browsers reject it, and the check from your computer is skipped.
+- **`file`**: a publicly trusted certificate you supply, for example from a Let's Encrypt DNS challenge before DNS points at the VPS. Use absolute paths outside the repository:
+  ```bash
+  HUB_VPS_HOST=203.0.113.10 HUB_VPS_TLS_MODE=file \
+  HUB_VPS_CERT_FILE=/path/to/fullchain.pem HUB_VPS_KEY_FILE=/path/to/privkey.pem \
+  mise run vps:deploy
+  ```
+  Your local files are copied, not consumed. The certificate **does not renew itself**: deploy again with new files to replace it. Without the two file variables, a `file` deploy keeps the certificate on the server, and fails if it has expired or does not match the host.
+- **`acme`**: Caddy obtains and renews the certificate. Use it only after DNS points at the VPS and nothing else. The install refuses it unless every address the name resolves to is configured on one of the server's network interfaces, so it does not work where the public address is NATed.
+
+### When a VPS Deploy Fails
+
+If the new release fails its checks, `install.sh` restores the previous release, settings, Caddy config and certificate. On a first install it stops and disables the service instead. The Google key is not rolled back: a key installed by this run stays on the server.
+
+| Exit code from `deploy-vps.sh` | Meaning |
+| --- | --- |
+| `0` | Installed. |
+| `1` | A setting is missing or invalid, a step failed before `install.sh` ran, or `install.sh` failed before changing the live release. Also used when the install's state needs checking, so read the message. |
+| `2` | `install.sh` rejected its arguments and changed nothing (this run may already have installed a Google key). |
+| `3` | Install failed; previous release restored and healthy (first install: service stopped). |
+| `4` | Rollback failed or is unverified, or an interrupted install could not be undone. **Check the server now.** |
+| `5` | Installed, but the check from your computer failed. Nothing is rolled back. |
+| `75` | Another install is running. |
+| `255` | SSH connection lost, or the install was killed. It may still be running. |
+| `129`, `130`, `141`, `143` | Stopped by a signal (hangup, Ctrl-C, closed pipe, termination). |
+
+To stop a deploy, press Ctrl-C **once** and wait for cleanup to finish. The script prints the path of a private message file (`stream-cab-cleanup.*` in your temporary directory) and keeps it after a signal; read it for anything left to do. After other failures, cleanup messages are shown together at the end, and the file is kept only if they cannot be shown. In tests through `mise` and `fnox` (macOS, simulated server), cleanup during a new Google key installation also finished after a second Ctrl-C or a closed terminal.
+
+An install cut off by a reboot or power loss is **not repaired at boot**; only the next deploy repairs it. If its backup is incomplete, that deploy stops and prints manual steps.
+
+There is no rollback command. To return to an older version, check out its commit and deploy it, setting `HUB_VPS_TLS_MODE` to the mode in use. The commit must include `vps:deploy`, and its own `fnox.toml` values are used.
+
+### VPS Logs & Status
+
+Run these on the server:
+
+```bash
+systemctl status stream-cab caddy --no-pager
+curl http://127.0.0.1:8080/healthz
+readlink /opt/stream-cab/current                  # live release
+journalctl -u stream-cab -n 100 --no-pager        # app log
+journalctl -u caddy -n 100 --no-pager             # Caddy and certificate log
+tail -n 50 "$(ls -t /var/log/stream-cab/install-*.log | head -n 1)"   # latest install
+systemctl list-units "stream-cab-install-*"       # is an install running?
+```
+
+The [first-super-admin code](#bootstrapping-your-first-super-admin) is logged only while the database has no super-admin, so a database already in use with Cloud Run normally prints none. To look for it, run `journalctl -u stream-cab | grep bootstrap_invite_code`.
+
+### VPS Google Key
+
+A deploy that finds no key on the server creates one for `stream-cab-vps` and stores it only there, at `/etc/stream-cab/gcp.json` (root, mode 0600). Later deploys check it and never replace it automatically. If organization policy `iam.disableServiceAccountKeyCreation` blocks key creation, an Organization Policy Administrator must allow it for the project.
+
+To **rotate** the key, or to **recover** when a deploy reports that it is invalid, disabled or not listed:
+
+1. List the keys and note the old key's ID:
+   ```bash
+   mise x -- gcloud iam service-accounts keys list --iam-account=stream-cab-vps@PROJECT_ID.iam.gserviceaccount.com --project=PROJECT_ID
+   ssh root@203.0.113.10 'grep private_key_id /etc/stream-cab/gcp.json'
+   ```
+2. Make sure you are ready to deploy (clean tree, signed in), then remove the server's copy:
+   ```bash
+   ssh root@203.0.113.10 'rm /etc/stream-cab/gcp.json'
+   ```
+3. Run `mise run vps:deploy` with your usual variables, including `HUB_VPS_TLS_MODE`. It creates a new key and restarts the app.
+4. Confirm that the deploy succeeded and printed the new key ID. Its health check reads Firestore.
+5. Only then delete the old Google key, if it still exists:
+   ```bash
+   mise x -- gcloud iam service-accounts keys delete OLD_KEY_ID --iam-account=stream-cab-vps@PROJECT_ID.iam.gserviceaccount.com --project=PROJECT_ID
+   ```
+
+Do steps 2 and 3 together. systemd [loads the credential when the service starts](https://systemd.io/CREDENTIALS/), so removing the file does not affect the running app, but a restart or reboot before the new key is installed should leave it unable to start (not tested).
+
+### Test Before Switching DNS
+
+In `file` mode, send one request to the VPS without changing DNS:
+
+```bash
+curl --connect-to example.com:443:203.0.113.10:443 https://example.com/healthz
+```
+
+In `internal` mode, first copy Caddy's root CA from the server (keep it outside the repository):
+
+```bash
+scp root@203.0.113.10:/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt /tmp/stream-cab-vps-root.crt
+curl --cacert /tmp/stream-cab-vps-root.crt --connect-to example.com:443:203.0.113.10:443 https://example.com/healthz
+```
+
+To use a browser, add `203.0.113.10 example.com` to your computer's hosts file. With `internal` TLS you must also trust that root CA: the app sends HSTS, so you cannot click past the warning. **When you finish, remove the hosts entry and the trusted CA.** Cabs still connect to Cloud Run during this test, so do not expect features that need a cab tunnel to work on the VPS.
+
+### Switching DNS to the VPS
+
+> **Blocker: stop all Cloud Run deploys first.** A Cloud Run deploy can write Google's DNS records back: with `HUB_CLOUDFLARE_API_TOKEN` set, when the domain mapping is not reported ready, it can add them next to yours. Pushes to `main` can run that deploy automatically.
+
+- [ ] Disable auto-deploy with `gh workflow disable deploy-hub.yml` (or in the GitHub Actions tab), check that no run is in progress, and stop running `mise run deploy` / `mise run hub:deploy`.
+- [ ] Deploy the same commit as Cloud Run to the VPS in [`file` mode](#tls-modes) and test it as above. With `internal` TLS, visitors would get certificate errors after the switch.
+- [ ] Write down the old DNS records (type, name, value, TTL, proxy status).
+- [ ] Replace **all** `A` and `AAAA` records (or the `CNAME` on a subdomain) with the VPS addresses. Add `AAAA` only if the VPS serves IPv6.
+- [ ] Verify with `curl https://example.com/healthz` and in a browser, after removing any hosts entry.
+- [ ] Switch to `acme`. Remove any saved `HUB_VPS_CERT_FILE` and `HUB_VPS_KEY_FILE` first (the deploy refuses them in this mode), and save `acme` as the mode for later deploys:
+  ```bash
+  HUB_VPS_HOST=203.0.113.10 HUB_VPS_TLS_MODE=acme mise run vps:deploy
+  ```
+- [ ] Keep the Cloud Run service so that you can roll DNS back by restoring the old records.
+
+Cab tunnels are held in one server's memory, and cabs reconnect after a restart. A cab already connected to Cloud Run can stay there until its connection drops (Cloud Run limits a request to 60 minutes). Restarting the daemon on each cab should move it sooner (untested). It is also untested how long Cloud Run's Google-managed certificate stays valid for a DNS rollback.
+
+While the workflow is enabled, a push to `main` still redeploys Cloud Run if it touches the paths listed under [Automatic Deploys](#automatic-deploys-via-github-actions). This includes `mise.toml` and `fnox.toml`, but **not** files in `deploy/vps/`, because `deploy/*.sh` does not match subdirectories.
