@@ -227,6 +227,16 @@ export function PlayerView({
   const mountedRef = useRef(true);
   const timelineReqSeqRef = useRef(0);
   const selectedCabIDRef = useRef<string>("");
+  const lastTimelineCabStateRef = useRef<{
+    cabId: string;
+    online: boolean;
+    recordingActive: boolean;
+  } | null>(null);
+  const prevCabStateRef = useRef<{
+    cabId: string;
+    online: boolean;
+    recordingActive: boolean;
+  } | null>(null);
   const clipsSectionRef = useRef<HTMLElement | null>(null);
   const uploadsSectionRef = useRef<HTMLElement | null>(null);
 
@@ -291,8 +301,15 @@ export function PlayerView({
           setAnnotations(data.annotations || []);
           setSongs(data.songs || []);
         }
-        if (data.cab && onCabsUpdated) {
-          onCabsUpdated((prev) => prev.map((c) => (c.id === data.cab.id ? data.cab : c)));
+        if (data.cab) {
+          lastTimelineCabStateRef.current = {
+            cabId: data.cab.id,
+            online: data.cab.online,
+            recordingActive: data.cab.recording_active,
+          };
+          if (onCabsUpdated) {
+            onCabsUpdated((prev) => prev.map((c) => (c.id === data.cab.id ? data.cab : c)));
+          }
         }
       } catch (err) {
         if (!mountedRef.current || reqID !== timelineReqSeqRef.current) return;
@@ -326,6 +343,43 @@ export function PlayerView({
     }, TIMELINE_POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [approvedForSelected, loadTimeline, selectedCab?.id]);
+
+  // Refresh timeline immediately if an external status update flips the selected cab online or recording active.
+  useEffect(() => {
+    if (!selectedCab?.id || !approvedForSelected) {
+      prevCabStateRef.current = null;
+      return;
+    }
+    const prev = prevCabStateRef.current;
+    const next = {
+      cabId: selectedCab.id,
+      online: selectedCab.online,
+      recordingActive: selectedCab.recording_active,
+    };
+    prevCabStateRef.current = next;
+
+    if (!prev || prev.cabId !== next.cabId) return;
+    const cameOnline = !prev.online && next.online;
+    const resumedRecording = !prev.recordingActive && next.recordingActive;
+    if (!cameOnline && !resumedRecording) return;
+
+    const lastFromTimeline = lastTimelineCabStateRef.current;
+    if (
+      lastFromTimeline &&
+      lastFromTimeline.cabId === next.cabId &&
+      lastFromTimeline.online === next.online &&
+      lastFromTimeline.recordingActive === next.recordingActive
+    ) {
+      return;
+    }
+    void loadTimeline(next.cabId, { silent: true });
+  }, [
+    approvedForSelected,
+    loadTimeline,
+    selectedCab?.id,
+    selectedCab?.online,
+    selectedCab?.recording_active,
+  ]);
 
   const handleCabChange = (cabID: string) => {
     setJoinError("");

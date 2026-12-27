@@ -307,3 +307,38 @@ func TestPruneCachesAndClipPathSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestGuessActiveRecordingUsesLiveFileStat(t *testing.T) {
+	dir := t.TempDir()
+	oldFile := filepath.Join(dir, "2026-12-27_00-00-00.mkv")
+	activeFile := filepath.Join(dir, "2026-12-27_00-05-00.mkv")
+	emptyFile := filepath.Join(dir, "2026-12-27_00-06-00.mkv")
+
+	// Write non-MKV header bytes so ffprobe fails to read a finalized duration (simulating an active recording).
+	if err := os.WriteFile(oldFile, []byte("partial-old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(activeFile, []byte("partial-active"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(emptyFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	_ = os.Chtimes(oldFile, now.Add(-60*time.Second), now.Add(-60*time.Second))
+	_ = os.Chtimes(activeFile, now.Add(-5*time.Second), now.Add(-5*time.Second))
+	_ = os.Chtimes(emptyFile, now, now)
+
+	mgr := NewDVRManager(dir, 6*time.Hour, "", "", "", "", "ffmpeg", "ffprobe", nil)
+	got := mgr.GuessActiveRecording(context.Background())
+	if got != activeFile {
+		t.Fatalf("GuessActiveRecording = %q, want %q", got, activeFile)
+	}
+
+	// Stale file older than 2 minutes should not be guessed as active.
+	_ = os.Chtimes(oldFile, now.Add(-5*time.Minute), now.Add(-5*time.Minute))
+	_ = os.Chtimes(activeFile, now.Add(-5*time.Minute), now.Add(-5*time.Minute))
+	if got := mgr.GuessActiveRecording(context.Background()); got != "" {
+		t.Fatalf("expected empty for stale files, got %q", got)
+	}
+}

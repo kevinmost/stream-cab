@@ -1500,3 +1500,337 @@ func TestRestartDispatchDuringVersionUpdate(t *testing.T) {
 		}
 	})
 }
+
+func TestHLSTailBackoff(t *testing.T) {
+	var b hlsTailBackoff
+	t0 := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+
+	if b.ready("", t0) {
+		t.Fatal("empty activePath must not be ready")
+	}
+	if !b.ready("/obs/a.mkv", t0) {
+		t.Fatal("initial activePath must be ready immediately")
+	}
+
+	want := []time.Duration{
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		30 * time.Second,
+		30 * time.Second,
+	}
+	now := t0
+	for i, wantDelay := range want {
+		got := b.recordError(now)
+		if got != wantDelay {
+			t.Fatalf("step %d: delay = %v, want %v", i, got, wantDelay)
+		}
+		if b.ready("/obs/a.mkv", now.Add(wantDelay-time.Millisecond)) {
+			t.Fatalf("step %d: must not be ready before backoff elapses", i)
+		}
+		if !b.ready("/obs/a.mkv", now.Add(wantDelay)) {
+			t.Fatalf("step %d: must be ready once backoff elapses", i)
+		}
+		now = now.Add(wantDelay)
+	}
+
+	// Path change resets backoff immediately.
+	b.recordError(now)
+	if !b.ready("/obs/b.mkv", now) {
+		t.Fatal("changing activePath must reset backoff immediately")
+	}
+	if d := b.recordError(now); d != 2*time.Second {
+		t.Fatalf("delay after path change = %v, want 2s", d)
+	}
+
+	// Clean success resets backoff.
+	b.recordSuccess()
+	if !b.ready("/obs/b.mkv", now) {
+		t.Fatal("recordSuccess must make tailer immediately ready")
+	}
+	if d := b.recordError(now); d != 2*time.Second {
+		t.Fatalf("delay after success = %v, want 2s", d)
+	}
+}
+
+func TestPostDVRTimelineIncludesPlaylistMetadata(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		payloads []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode timeline: %v", err)
+		}
+		mu.Lock()
+		payloads = append(payloads, body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	d := New(Config{
+		ServerURL:  srv.URL,
+		CabToken:   "tok",
+		HTTPClient: srv.Client(),
+	}, newFakeOBS(obs.Status{}), nil, nil)
+
+	if err := d.postDVRTimeline(context.Background(), nil, nil, 42, 7, 3); err != nil {
+		t.Fatalf("postDVRTimeline with metadata: %v", err)
+	}
+	if err := d.postDVRTimeline(context.Background(), nil, nil, 0, 0, 0); err != nil {
+		t.Fatalf("postDVRTimeline with zeros: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(payloads) != 2 {
+		t.Fatalf("payloads = %d, want 2", len(payloads))
+	}
+	if got := payloads[0]["hls_media_sequence"]; got != float64(42) {
+		t.Fatalf("hls_media_sequence = %v, want 42", got)
+	}
+	if got := payloads[0]["hls_discontinuity_sequence"]; got != float64(7) {
+		t.Fatalf("hls_discontinuity_sequence = %v, want 7", got)
+	}
+	if got := payloads[0]["hls_playlist_epoch"]; got != float64(3) {
+		t.Fatalf("hls_playlist_epoch = %v, want 3", got)
+	}
+	for _, key := range []string{"hls_media_sequence", "hls_discontinuity_sequence", "hls_playlist_epoch"} {
+		if _, exists := payloads[1][key]; exists {
+			t.Fatalf("expected %s omitted when zero, got %v", key, payloads[1][key])
+		}
+	}
+}
+
+func TestSyncDVRDecoupledFromBackfillAndThumbs(t *testing.T) {
+	// Fake ffmpeg that records invocations and always exits 1.
+	dir := t.TempDir()
+	markerPath := filepath.Join(dir, "ffmpeg-calls")
+	fakeFFmpeg := filepath.Join(dir, "fail-ffmpeg.sh")
+	script := fmt.Sprintf("#!/bin/sh\necho x >> %q\nexit 1\n", markerPath)
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+
+	dvr, dvrDir, _, _ := newTestDVR(t, fakeFFmpeg)
+	writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("chunk1"), time.Now().Add(-10*time.Minute))
+
+	var timelinePosted atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/daemon/v1/dvr/timeline" {
+			timelinePosted.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	d := New(Config{
+		ServerURL:  srv.URL,
+		CabToken:   "tok",
+		HTTPClient: srv.Client(),
+	}, newFakeOBS(obs.Status{Connected: true, RecordingActive: true}), dvr, nil)
+
+	d.SyncDVR(context.Background())
+
+	if timelinePosted.Load() != 1 {
+		t.Fatalf("timelinePosted = %d, want 1", timelinePosted.Load())
+	}
+	if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("SyncDVR must not invoke ffmpeg for backfill or thumbs (marker err=%v)", err)
+	}
+	select {
+	case <-d.bgWorkTrigger:
+	default:
+		t.Fatal("SyncDVR must signal bgWorkTrigger when sprites/waveforms are missing")
+	}
+
+	// Background pass with failing ffmpeg must not request an immediate retrigger or spam NotifyDVRChanged.
+	if retrigger := d.runDVRBackfillAndThumbsOnce(context.Background()); retrigger {
+		t.Fatal("runDVRBackfillAndThumbsOnce must return false when all attempts fail (no spin)")
+	}
+	select {
+	case <-d.syncTrigger:
+		t.Fatal("runDVRBackfillAndThumbsOnce must not notify DVR changed when nothing succeeded")
+	default:
+	}
+}
+
+func TestExecuteClipPreventsSilentTruncation(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 16)
+	fakeFFmpeg := writeFakeFFmpeg(t, payload)
+
+	seedHLSSegments := func(t *testing.T, spritesDir string, segs []media.HLSSegment) {
+		t.Helper()
+		hlsDir := filepath.Join(filepath.Dir(spritesDir), "hls")
+		if err := os.MkdirAll(hlsDir, 0o755); err != nil {
+			t.Fatalf("mkdir hls: %v", err)
+		}
+		for _, seg := range segs {
+			if err := os.WriteFile(filepath.Join(hlsDir, seg.InitFile), []byte("init"), 0o644); err != nil {
+				t.Fatalf("write init: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(hlsDir, seg.MediaFile), []byte("seg"), 0o644); err != nil {
+				t.Fatalf("write seg: %v", err)
+			}
+		}
+		raw, err := json.Marshal(map[string]any{"segments": segs})
+		if err != nil {
+			t.Fatalf("marshal hls state: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(hlsDir, "hls-state.json"), raw, 0o644); err != nil {
+			t.Fatalf("write hls-state.json: %v", err)
+		}
+	}
+
+	t.Run("failed_split_no_hls_fails_without_truncating", func(t *testing.T) {
+		dvr, dvrDir, clipsDir, _ := newTestDVR(t, fakeFFmpeg)
+		finalizedEnd := time.Now().Add(-1 * time.Minute).UTC().Truncate(time.Second)
+		writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("old"), finalizedEnd)
+		clipEnd := finalizedEnd.Add(30 * time.Second)
+
+		var finalProg map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/daemon/v1/clips/clip-trunc/claim":
+				_ = json.NewEncoder(w).Encode(clipClaimResponse{
+					ClipID:    "clip-trunc",
+					StartTime: finalizedEnd.Add(-20 * time.Second),
+					EndTime:   clipEnd,
+				})
+			case "/daemon/v1/clips/clip-trunc/progress":
+				_ = json.NewDecoder(r.Body).Decode(&finalProg)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		obsMock := newFakeOBS(obs.Status{Connected: true, RecordingActive: true})
+		obsMock.splitErr = errors.New("split disabled")
+		d := New(Config{
+			ServerURL:  srv.URL,
+			CabToken:   "tok",
+			HTTPClient: srv.Client(),
+		}, obsMock, dvr, nil)
+
+		d.executeClip(context.Background(), cloudstore.Clip{ID: "clip-trunc"})
+
+		if finalProg["status"] != "failed" {
+			t.Fatalf("status = %v, want failed (progress=%+v)", finalProg["status"], finalProg)
+		}
+		if _, err := os.Stat(filepath.Join(clipsDir, "clip-trunc.mp4")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no truncated clip file written, stat err=%v", err)
+		}
+	})
+
+	t.Run("split_disabled_short_hls_fails", func(t *testing.T) {
+		dvr, dvrDir, clipsDir, spritesDir := newTestDVR(t, fakeFFmpeg)
+		finalizedEnd := time.Now().Add(-1 * time.Minute).UTC().Truncate(time.Second)
+		writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("old"), finalizedEnd)
+		clipEnd := finalizedEnd.Add(30 * time.Second)
+		seedHLSSegments(t, spritesDir, []media.HLSSegment{
+			{
+				ID:          "seg-g1-000000",
+				Generation:  "g1",
+				InitFile:    "init-g1.mp4",
+				MediaFile:   "seg-g1-000000.m4s",
+				StartTime:   finalizedEnd.Add(10 * time.Second),
+				DurationSec: 4.0, // ends at finalizedEnd + 14s, short of clipEnd - 2s
+			},
+		})
+
+		var finalProg map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/daemon/v1/clips/clip-short-hls/claim":
+				_ = json.NewEncoder(w).Encode(clipClaimResponse{
+					ClipID:    "clip-short-hls",
+					StartTime: finalizedEnd.Add(-10 * time.Second),
+					EndTime:   clipEnd,
+				})
+			case "/daemon/v1/clips/clip-short-hls/progress":
+				_ = json.NewDecoder(r.Body).Decode(&finalProg)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		obsMock := newFakeOBS(obs.Status{Connected: true, RecordingActive: true})
+		d := New(Config{
+			ServerURL:  srv.URL,
+			CabToken:   "tok",
+			HTTPClient: srv.Client(),
+		}, obsMock, dvr, nil)
+		d.mu.Lock()
+		d.splitSupported = false
+		d.mu.Unlock()
+
+		d.executeClip(context.Background(), cloudstore.Clip{ID: "clip-short-hls"})
+
+		if finalProg["status"] != "failed" {
+			t.Fatalf("status = %v, want failed (progress=%+v)", finalProg["status"], finalProg)
+		}
+		if _, err := os.Stat(filepath.Join(clipsDir, "clip-short-hls.mp4")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected no truncated clip file written, stat err=%v", err)
+		}
+	})
+
+	t.Run("failed_split_with_covering_hls_succeeds", func(t *testing.T) {
+		dvr, dvrDir, clipsDir, spritesDir := newTestDVR(t, fakeFFmpeg)
+		finalizedEnd := time.Now().Add(-1 * time.Minute).UTC().Truncate(time.Second)
+		writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("old"), finalizedEnd)
+		clipEnd := finalizedEnd.Add(30 * time.Second)
+		seedHLSSegments(t, spritesDir, []media.HLSSegment{
+			{
+				ID:          "seg-g1-000000",
+				Generation:  "g1",
+				InitFile:    "init-g1.mp4",
+				MediaFile:   "seg-g1-000000.m4s",
+				StartTime:   finalizedEnd.Add(-10 * time.Second),
+				DurationSec: 40.0, // covers through clipEnd
+			},
+		})
+
+		var finalProg map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/daemon/v1/clips/clip-hls-ok/claim":
+				_ = json.NewEncoder(w).Encode(clipClaimResponse{
+					ClipID:    "clip-hls-ok",
+					StartTime: finalizedEnd.Add(-5 * time.Second),
+					EndTime:   clipEnd,
+				})
+			case "/daemon/v1/clips/clip-hls-ok/progress":
+				_ = json.NewDecoder(r.Body).Decode(&finalProg)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		obsMock := newFakeOBS(obs.Status{Connected: true, RecordingActive: true})
+		obsMock.splitErr = errors.New("split disabled")
+		d := New(Config{
+			ServerURL:  srv.URL,
+			CabToken:   "tok",
+			HTTPClient: srv.Client(),
+		}, obsMock, dvr, nil)
+
+		d.executeClip(context.Background(), cloudstore.Clip{ID: "clip-hls-ok"})
+
+		if finalProg["status"] != "ready" {
+			t.Fatalf("status = %v, want ready (progress=%+v)", finalProg["status"], finalProg)
+		}
+		gotClip, err := os.ReadFile(filepath.Join(clipsDir, "clip-hls-ok.mp4"))
+		if err != nil || !bytes.Equal(gotClip, payload) {
+			t.Fatalf("expected HLS-extracted clip payload, err=%v len=%d", err, len(gotClip))
+		}
+	})
+}

@@ -23,8 +23,9 @@ import (
 const (
 	// DefaultCacheMaxBytes is the default 4 GiB bounded LRU disk cache on the VPS.
 	DefaultCacheMaxBytes int64 = 4 << 30
-	// maxCacheableFileBytes caps any single cached object so a huge clip doesn't thrash the LRU.
-	maxCacheableFileBytes int64 = 256 << 20
+	// maxCacheableFileBytes caps any single cached object so large clips bypass the disk cache and
+	// stream immediately with Range support while HLS segments and sprites always cache fast.
+	maxCacheableFileBytes int64 = 32 << 20
 	cacheFetchTimeout           = 2 * time.Minute
 )
 
@@ -45,10 +46,11 @@ type inflightFetch struct {
 // TunnelCache is a bounded LRU disk cache with per-key singleflight coalescing for media fetched
 // over a cab's outbound tunnel.
 type TunnelCache struct {
-	dir        string
-	maxBytes   int64
-	maxObjSize int64
-	logger     *slog.Logger
+	dir          string
+	maxBytes     int64
+	maxObjSize   int64
+	fetchTimeout time.Duration
+	logger       *slog.Logger
 
 	mu         sync.Mutex
 	entries    map[string]*cacheEntry
@@ -75,12 +77,13 @@ func NewTunnelCache(dir string, maxBytes int64, logger *slog.Logger) (*TunnelCac
 		maxObj = half
 	}
 	c := &TunnelCache{
-		dir:        dir,
-		maxBytes:   maxBytes,
-		maxObjSize: maxObj,
-		logger:     logger,
-		entries:    make(map[string]*cacheEntry),
-		inflight:   make(map[string]*inflightFetch),
+		dir:          dir,
+		maxBytes:     maxBytes,
+		maxObjSize:   maxObj,
+		fetchTimeout: cacheFetchTimeout,
+		logger:       logger,
+		entries:      make(map[string]*cacheEntry),
+		inflight:     make(map[string]*inflightFetch),
 	}
 	c.loadExisting()
 	return c, nil
@@ -222,11 +225,18 @@ func (c *TunnelCache) openCached(hash string) (*os.File, time.Time, bool) {
 func (c *TunnelCache) fetchIntoCache(hash string, fetchFn func(ctx context.Context) (*tunnel.File, error)) error {
 	// Detach from a single viewer's request cancellation so coalesced viewers are not aborted
 	// if the first viewer disconnects mid-transfer.
-	fetchCtx, cancel := context.WithTimeout(context.Background(), cacheFetchTimeout)
+	timeout := c.fetchTimeout
+	if timeout <= 0 {
+		timeout = cacheFetchTimeout
+	}
+	fetchCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	src, err := fetchFn(fetchCtx)
 	if err != nil {
+		if errors.Is(fetchCtx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("%w: %v", context.DeadlineExceeded, err)
+		}
 		return err
 	}
 	defer src.Close()
@@ -248,6 +258,9 @@ func (c *TunnelCache) fetchIntoCache(hash string, fetchFn func(ctx context.Conte
 	n, copyErr := io.Copy(tmpF, io.LimitReader(src, c.maxObjSize+1))
 	if copyErr != nil {
 		cleanup()
+		if errors.Is(fetchCtx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("%w: %v", context.DeadlineExceeded, copyErr)
+		}
 		return copyErr
 	}
 	if n > c.maxObjSize {
@@ -352,7 +365,11 @@ func (s *Server) serveCabFileCached(
 			http.ServeContent(w, r, name, modTime, f)
 			return
 		}
-		if !errors.Is(err, errTooLargeToCache) {
+		if errors.Is(err, errTooLargeToCache) || (errors.Is(err, context.DeadlineExceeded) && r.Context().Err() == nil) {
+			if errors.Is(err, context.DeadlineExceeded) {
+				s.cfg.Logger.Warn("Cache fetch timed out; falling back to direct tunnel stream", "cab_id", cabID, "root", root, "name", name, "err", err)
+			}
+		} else {
 			s.writeTunnelError(w, err)
 			return
 		}

@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1707,5 +1708,292 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 	sp := getTLOut.Songs[0].Players[0]
 	if sp.Label != "Alice" || !sp.Mapped || !sp.IsMe || sp.Chart != "S21" || sp.Score != 853216 {
 		t.Fatalf("unexpected resolved song player: %+v", sp)
+	}
+}
+
+func TestHLSPlaylistSequencingEpochAndNoEndlist(t *testing.T) {
+	e := newAutoSaveTestEnv(t)
+	ts := httptest.NewServer(e.srv)
+	t.Cleanup(ts.Close)
+
+	postTL := func(payload map[string]any) {
+		t.Helper()
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+e.cabToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST timeline status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// 1. Legacy daemon payload (no sequence/epoch fields) uses 0 (never firstStart.Unix()/4).
+	postTL(map[string]any{
+		"chunks": []map[string]any{},
+		"hls_generations": []cloudstore.HLSGeneration{
+			{ID: "g1", StartTime: t0, FirstSeq: 0, DurationsMs: []int{4000, 4000}},
+		},
+	})
+	tlResp, err := e.ownerCl.Get(ts.URL + "/api/arcades/club-piu/cabs/piu-1/dvr/timeline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tlOut struct {
+		HLSPlaylistURL string `json:"hls_playlist_url"`
+	}
+	if err := json.NewDecoder(tlResp.Body).Decode(&tlOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = tlResp.Body.Close()
+	if tlOut.HLSPlaylistURL != "/api/arcades/club-piu/cabs/piu-1/dvr/hls/playlist.m3u8" {
+		t.Fatalf("legacy hls_playlist_url = %q, want no ?e= query", tlOut.HLSPlaylistURL)
+	}
+	plResp, err := e.ownerCl.Get(ts.URL + tlOut.HLSPlaylistURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plBytes, _ := io.ReadAll(plResp.Body)
+	_ = plResp.Body.Close()
+	pl := string(plBytes)
+	if !strings.Contains(pl, "#EXT-X-MEDIA-SEQUENCE:0\n") || !strings.Contains(pl, "#EXT-X-DISCONTINUITY-SEQUENCE:0\n") {
+		t.Fatalf("legacy playlist missing zero sequences:\n%s", pl)
+	}
+	if strings.Contains(pl, "#EXT-X-ENDLIST") {
+		t.Fatalf("rolling playlist must never emit #EXT-X-ENDLIST even when offline:\n%s", pl)
+	}
+
+	// 2. Modern daemon payload with sequence, discontinuity sequence, and epoch.
+	postTL(map[string]any{
+		"chunks": []map[string]any{},
+		"hls_generations": []cloudstore.HLSGeneration{
+			{ID: "g2", StartTime: t0, FirstSeq: 5, DurationsMs: []int{4000, 4000}},
+			{ID: "g3", StartTime: t0.Add(10 * time.Second), FirstSeq: 0, DurationsMs: []int{4000}},
+		},
+		"hls_media_sequence":         int64(123),
+		"hls_discontinuity_sequence": int64(4),
+		"hls_playlist_epoch":         int64(2),
+	})
+
+	tlResp2, err := e.ownerCl.Get(ts.URL + "/api/arcades/club-piu/cabs/piu-1/dvr/timeline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewDecoder(tlResp2.Body).Decode(&tlOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = tlResp2.Body.Close()
+	if tlOut.HLSPlaylistURL != "/api/arcades/club-piu/cabs/piu-1/dvr/hls/playlist.m3u8?e=2" {
+		t.Fatalf("epoch hls_playlist_url = %q, want ?e=2", tlOut.HLSPlaylistURL)
+	}
+
+	// Force cab offline and not recording; playlist must still omit #EXT-X-ENDLIST.
+	if err := e.store.UpdateCabHeartbeat(t.Context(), e.cab.ID, cloudstore.CabHeartbeat{
+		OBSConnected:    false,
+		RecordingActive: false,
+		SeenAt:          time.Now().UTC().Add(-10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	plResp2, err := e.ownerCl.Get(ts.URL + tlOut.HLSPlaylistURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plBytes2, _ := io.ReadAll(plResp2.Body)
+	_ = plResp2.Body.Close()
+	pl2 := string(plBytes2)
+	if plResp2.StatusCode != http.StatusOK {
+		t.Fatalf("playlist status = %d, want 200", plResp2.StatusCode)
+	}
+	if !strings.Contains(pl2, "#EXT-X-MEDIA-SEQUENCE:123\n") {
+		t.Fatalf("playlist missing exact media sequence:\n%s", pl2)
+	}
+	if !strings.Contains(pl2, "#EXT-X-DISCONTINUITY-SEQUENCE:4\n") {
+		t.Fatalf("playlist missing exact discontinuity sequence:\n%s", pl2)
+	}
+	if strings.Contains(pl2, "#EXT-X-ENDLIST") {
+		t.Fatalf("offline cab rolling playlist must not emit #EXT-X-ENDLIST:\n%s", pl2)
+	}
+}
+
+func TestCapHLSGenerationsKeepsNewest(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// Under cap: untouched.
+	in := []cloudstore.HLSGeneration{
+		{ID: "a", StartTime: t0, FirstSeq: 0, DurationsMs: []int{4000, 4000}},
+	}
+	kept, dSegs, dDiscs := capHLSGenerations(in, 5)
+	if len(kept) != 1 || dSegs != 0 || dDiscs != 0 {
+		t.Fatalf("under cap = (%+v, %d, %d), want untouched", kept, dSegs, dDiscs)
+	}
+
+	// Partial drop within first generation: FirstSeq and StartTime advance, droppedDiscs == 0.
+	in = []cloudstore.HLSGeneration{
+		{ID: "a", StartTime: t0, FirstSeq: 10, DurationsMs: []int{1000, 2000, 3000, 4000}},
+		{ID: "b", StartTime: t0.Add(10 * time.Second), FirstSeq: 0, DurationsMs: []int{4000}},
+	}
+	kept, dSegs, dDiscs = capHLSGenerations(in, 3)
+	if dSegs != 2 || dDiscs != 0 || len(kept) != 2 {
+		t.Fatalf("partial drop = (len=%d, segs=%d, discs=%d), want (2, 2, 0)", len(kept), dSegs, dDiscs)
+	}
+	if kept[0].FirstSeq != 12 || len(kept[0].DurationsMs) != 2 || !kept[0].StartTime.Equal(t0.Add(3*time.Second)) {
+		t.Fatalf("partial trimmed gen = %+v", kept[0])
+	}
+
+	// Exact drop of first generation: droppedDiscs == 1.
+	in = []cloudstore.HLSGeneration{
+		{ID: "a", StartTime: t0, FirstSeq: 0, DurationsMs: []int{4000, 4000}},
+		{ID: "b", StartTime: t0.Add(10 * time.Second), FirstSeq: 3, DurationsMs: []int{4000, 4000}},
+	}
+	kept, dSegs, dDiscs = capHLSGenerations(in, 2)
+	if dSegs != 2 || dDiscs != 1 || len(kept) != 1 || kept[0].ID != "b" || kept[0].FirstSeq != 3 {
+		t.Fatalf("exact gen drop = (%+v, segs=%d, discs=%d), want only gen b", kept, dSegs, dDiscs)
+	}
+
+	// Handler end-to-end: > maxTimelineHLSSegments drops oldest and advances sequence counters.
+	e := newAutoSaveTestEnv(t)
+	ts := httptest.NewServer(e.srv)
+	t.Cleanup(ts.Close)
+
+	oldDurs := make([]int, 5)
+	for i := range oldDurs {
+		oldDurs[i] = 4000
+	}
+	newDurs := make([]int, maxTimelineHLSSegments)
+	for i := range newDurs {
+		newDurs[i] = 4000
+	}
+	body, _ := json.Marshal(map[string]any{
+		"chunks": []map[string]any{},
+		"hls_generations": []cloudstore.HLSGeneration{
+			{ID: "old-gen", StartTime: t0, FirstSeq: 0, DurationsMs: oldDurs},
+			{ID: "new-gen", StartTime: t0.Add(30 * time.Second), FirstSeq: 7, DurationsMs: newDurs},
+		},
+		"hls_media_sequence":         int64(10),
+		"hls_discontinuity_sequence": int64(1),
+		"hls_playlist_epoch":         int64(3),
+	})
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+e.cabToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST timeline status = %d, want 200", resp.StatusCode)
+	}
+
+	tl, err := e.store.GetCabTimeline(t.Context(), e.cab.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tl.HLSGenerations) != 1 || tl.HLSGenerations[0].ID != "new-gen" || len(tl.HLSGenerations[0].DurationsMs) != maxTimelineHLSSegments {
+		t.Fatalf("expected only newest gen with %d segments, got %d gens", maxTimelineHLSSegments, len(tl.HLSGenerations))
+	}
+	if tl.HLSMediaSequence != 15 || tl.HLSDiscontinuitySequence != 2 || tl.HLSPlaylistEpoch != 3 {
+		t.Fatalf("capped sequence fields = (media=%d, disc=%d, epoch=%d), want (15, 2, 3)",
+			tl.HLSMediaSequence, tl.HLSDiscontinuitySequence, tl.HLSPlaylistEpoch)
+	}
+}
+
+type countingTimelineStore struct {
+	cloudstore.Store
+	gets atomic.Int64
+}
+
+func (s *countingTimelineStore) GetCabTimeline(ctx context.Context, cabID string) (cloudstore.CabTimeline, error) {
+	s.gets.Add(1)
+	return s.Store.GetCabTimeline(ctx, cabID)
+}
+
+func TestTimelineCacheTTLAndInvalidation(t *testing.T) {
+	e := newAutoSaveTestEnv(t)
+	counting := &countingTimelineStore{Store: e.store}
+	e.srv.store = counting
+	ts := httptest.NewServer(e.srv)
+	t.Cleanup(ts.Close)
+
+	postTL := func(epoch int64, mediaSeq int64) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"chunks": []map[string]any{},
+			"hls_generations": []cloudstore.HLSGeneration{
+				{ID: "g1", StartTime: time.Now().UTC(), FirstSeq: 0, DurationsMs: []int{4000}},
+			},
+			"hls_media_sequence": mediaSeq,
+			"hls_playlist_epoch": epoch,
+		})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+e.cabToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST timeline status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	postTL(1, 10)
+	counting.gets.Store(0)
+
+	// Repeated playlist, HLS file (404 on tunnel miss is fine), and sprite calls share 1 store read.
+	for _, path := range []string{
+		"/api/arcades/club-piu/cabs/piu-1/dvr/hls/playlist.m3u8",
+		"/api/arcades/club-piu/cabs/piu-1/dvr/hls/playlist.m3u8",
+		"/api/arcades/club-piu/cabs/piu-1/dvr/hls/files/unknown.m4s",
+		"/api/arcades/club-piu/cabs/piu-1/dvr/chunks/missing/sprite",
+	} {
+		resp, err := e.ownerCl.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+	}
+	if got := counting.gets.Load(); got != 1 {
+		t.Fatalf("GetCabTimeline calls = %d, want 1 (cached within TTL)", got)
+	}
+
+	// Daemon timeline upload invalidates cache immediately.
+	postTL(2, 25)
+	resp, err := e.ownerCl.Get(ts.URL + "/api/arcades/club-piu/cabs/piu-1/dvr/hls/playlist.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if got := counting.gets.Load(); got != 2 {
+		t.Fatalf("GetCabTimeline calls after invalidation = %d, want 2", got)
+	}
+	if !strings.Contains(string(plBytes), "#EXT-X-MEDIA-SEQUENCE:25\n") {
+		t.Fatalf("expected updated sequence 25 after invalidation, got:\n%s", string(plBytes))
+	}
+
+	// Expiry triggers a fresh store read.
+	e.srv.timelineTTL = 25 * time.Millisecond
+	e.srv.invalidateCabTimelineCache(e.cab.ID)
+	r1, _ := e.ownerCl.Get(ts.URL + "/api/arcades/club-piu/cabs/piu-1/dvr/hls/playlist.m3u8")
+	_ = r1.Body.Close()
+	time.Sleep(40 * time.Millisecond)
+	r2, _ := e.ownerCl.Get(ts.URL + "/api/arcades/club-piu/cabs/piu-1/dvr/hls/playlist.m3u8")
+	_ = r2.Body.Close()
+	if got := counting.gets.Load(); got != 4 {
+		t.Fatalf("GetCabTimeline calls after TTL expiry = %d, want 4", got)
 	}
 }

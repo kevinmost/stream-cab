@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	_ "image/jpeg"
 	_ "image/png"
-	"image"
 	"io"
 	"log/slog"
 	"net/http"
@@ -38,6 +38,11 @@ const (
 	livePreviewRefreshInterval = 25 * time.Second
 	hlsSyncDebounceInterval    = 4 * time.Second
 	hlsBackfillBatchSize       = 2
+	hlsTailBackoffInitial      = 2 * time.Second
+	hlsTailBackoffMax          = 30 * time.Second
+	bgWorkPollInterval         = 20 * time.Second
+	thumbBackfillBatch         = 4
+	clipEndTolerance           = 2 * time.Second
 	progressReportInterval     = 1500 * time.Millisecond
 	gameDetectInterval         = 3 * time.Second
 	gameDetectSyncCooldown     = 15 * time.Second
@@ -110,6 +115,7 @@ type Daemon struct {
 	spriteFailUntil    map[string]time.Time
 	waveformCache      map[string]media.WaveformResult
 	waveformFailUntil  map[string]time.Time
+	lastChunkIDs       map[string]struct{}
 	liveSprite         localSprite
 	liveWaveform       media.WaveformResult
 	livePreviewPath    string
@@ -131,6 +137,7 @@ type Daemon struct {
 	nextUpdateAttempt  time.Time
 	uploadSem          chan struct{}
 	syncTrigger        chan struct{}
+	bgWorkTrigger      chan struct{}
 }
 
 // New constructs an outbound Cab Daemon.
@@ -206,6 +213,7 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		splitSupported:    true,
 		uploadSem:         make(chan struct{}, cfg.UploadWorkers),
 		syncTrigger:       make(chan struct{}, 1),
+		bgWorkTrigger:     make(chan struct{}, 1),
 	}
 }
 
@@ -217,12 +225,21 @@ func (d *Daemon) NotifyDVRChanged() {
 	}
 }
 
-// Run starts the outbound cab tunnel, live HLS tailer, DVR sync loop, auto-split loop,
-// game detection loop, cache pruning, and adaptive heartbeat loop until ctx is canceled.
+func (d *Daemon) triggerBGWork() {
+	select {
+	case d.bgWorkTrigger <- struct{}{}:
+	default:
+	}
+}
+
+// Run starts the outbound cab tunnel, live HLS tailer, DVR sync loop, background backfill/thumb
+// worker, auto-split loop, game detection loop, cache pruning, and adaptive heartbeat loop until
+// ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) {
 	go d.newTunnelClient().Run(ctx)
 	go d.liveHLSLoop(ctx)
 	go d.dvrSyncLoop(ctx)
+	go d.dvrBackfillAndThumbLoop(ctx)
 	go d.autoSplitLoop(ctx)
 	go d.gameDetectionLoop(ctx)
 
@@ -289,6 +306,49 @@ func (d *Daemon) resolveActiveRecordPath(ctx context.Context, st obs.Status) str
 	return ""
 }
 
+type hlsTailBackoff struct {
+	lastPath string
+	delay    time.Duration
+	retryAt  time.Time
+}
+
+func (b *hlsTailBackoff) ready(activePath string, now time.Time) bool {
+	if activePath == "" {
+		b.reset()
+		return false
+	}
+	if activePath != b.lastPath {
+		b.lastPath = activePath
+		b.delay = 0
+		b.retryAt = time.Time{}
+	}
+	return b.retryAt.IsZero() || !now.Before(b.retryAt)
+}
+
+func (b *hlsTailBackoff) recordError(now time.Time) time.Duration {
+	if b.delay < hlsTailBackoffInitial {
+		b.delay = hlsTailBackoffInitial
+	} else {
+		b.delay *= 2
+		if b.delay > hlsTailBackoffMax {
+			b.delay = hlsTailBackoffMax
+		}
+	}
+	b.retryAt = now.Add(b.delay)
+	return b.delay
+}
+
+func (b *hlsTailBackoff) recordSuccess() {
+	b.delay = 0
+	b.retryAt = time.Time{}
+}
+
+func (b *hlsTailBackoff) reset() {
+	b.lastPath = ""
+	b.delay = 0
+	b.retryAt = time.Time{}
+}
+
 // liveHLSLoop tails the active OBS .mkv recording continuously into ~4s fMP4/HLS segments.
 func (d *Daemon) liveHLSLoop(ctx context.Context) {
 	if d.hls == nil || d.obs == nil {
@@ -296,6 +356,7 @@ func (d *Daemon) liveHLSLoop(ctx context.Context) {
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var backoff hlsTailBackoff
 	for {
 		select {
 		case <-ctx.Done():
@@ -304,7 +365,7 @@ func (d *Daemon) liveHLSLoop(ctx context.Context) {
 		}
 		st := d.obs.Status()
 		activePath := d.resolveActiveRecordPath(ctx, st)
-		if activePath == "" {
+		if !backoff.ready(activePath, time.Now()) {
 			continue
 		}
 		lowBitrate := d.getLowBitratePreview()
@@ -327,7 +388,10 @@ func (d *Daemon) liveHLSLoop(ctx context.Context) {
 			}
 		})
 		if err != nil && ctx.Err() == nil {
-			d.logger.Warn("Live HLS segmenter stopped; will retry", "path", activePath, "err", err)
+			delay := backoff.recordError(time.Now())
+			d.logger.Warn("Live HLS segmenter stopped; will retry", "path", activePath, "retry_in", delay.String(), "err", err)
+		} else if err == nil {
+			backoff.recordSuccess()
 		}
 	}
 }
@@ -593,9 +657,255 @@ type timelineChunkPayload struct {
 	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty"`
 }
 
-// SyncDVR scans finalized local DVR chunks, backfills missing HLS segments, generates local
-// 240x136 filmstrip sprites and audio waveform peaks (plus live-edge refreshes for the active
-// OBS recording), and pushes the rolling manifest + HLS generations to the server.
+type spriteSidecarMeta struct {
+	Cols        int `json:"cols"`
+	Rows        int `json:"rows"`
+	TileW       int `json:"tile_w"`
+	TileH       int `json:"tile_h"`
+	IntervalSec int `json:"interval_sec"`
+	Frames      int `json:"frames"`
+}
+
+func loadCachedSpriteFromDisk(spritesDir, chunkID string, durationSec float64) (localSprite, bool) {
+	if spritesDir == "" || chunkID == "" {
+		return localSprite{}, false
+	}
+	filename := chunkID + ".jpg"
+	spritePath := filepath.Join(spritesDir, filename)
+	info, err := os.Stat(spritePath)
+	if err != nil || info.IsDir() || info.Size() <= 0 {
+		return localSprite{}, false
+	}
+	dur := durationSec
+	if dur <= 0 {
+		dur = 300
+	}
+	frames, cols, rows := media.ComputeStoryboardGrid(dur)
+	sp := localSprite{
+		file:        filename,
+		cols:        cols,
+		rows:        rows,
+		tileW:       media.SpriteTileWidth,
+		tileH:       media.SpriteTileHeight,
+		intervalSec: media.SpriteIntervalSec,
+		frames:      frames,
+	}
+	if raw, err := os.ReadFile(spritePath + ".json"); err == nil {
+		var meta spriteSidecarMeta
+		if json.Unmarshal(raw, &meta) == nil && meta.Cols > 0 && meta.Rows > 0 && meta.Frames > 0 {
+			sp.cols = meta.Cols
+			sp.rows = meta.Rows
+			sp.tileW = meta.TileW
+			sp.tileH = meta.TileH
+			sp.intervalSec = meta.IntervalSec
+			sp.frames = meta.Frames
+		}
+	}
+	return sp, true
+}
+
+func (d *Daemon) dvrBackfillAndThumbLoop(ctx context.Context) {
+	ticker := time.NewTicker(bgWorkPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-d.bgWorkTrigger:
+		case <-ticker.C:
+		}
+		if d.runDVRBackfillAndThumbsOnce(ctx) {
+			d.triggerBGWork()
+		}
+	}
+}
+
+// runDVRBackfillAndThumbsOnce runs one non-blocking-to-SyncDVR batch of live-edge preview refresh,
+// HLS backfill, and finalized chunk storyboard/waveform generation. It returns true only when
+// progress was made AND more work remains (so failed/cooling-down items never spin).
+func (d *Daemon) runDVRBackfillAndThumbsOnce(ctx context.Context) bool {
+	if d.dvr == nil {
+		return false
+	}
+	dir := d.dvr.Dir()
+	if dir == "" {
+		return false
+	}
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+
+	activePath := ""
+	recordingActive := false
+	if d.obs != nil {
+		st := d.obs.Status()
+		recordingActive = st.Connected && st.RecordingActive
+		activePath = d.resolveActiveRecordPath(ctx, st)
+	}
+	chunks, err := d.dvr.ListChunks(ctx, activePath)
+	if err != nil {
+		d.logger.Warn("Background DVR scan failed", "dir", dir, "err", err)
+		return false
+	}
+
+	changed := false
+	shouldRetrigger := false
+
+	// Refresh live-edge storyboard & waveform when due.
+	if recordingActive && activePath != "" && ctx.Err() == nil {
+		liveStart := time.Time{}
+		if d.hls != nil {
+			if lp, ls := d.hls.LiveRecordingInfo(); lp == activePath && !ls.IsZero() {
+				liveStart = ls
+			}
+		}
+		if liveStart.IsZero() && len(chunks) > 0 {
+			liveStart = chunks[len(chunks)-1].EndTime
+		}
+		if liveChunk, ok := d.dvr.ActiveChunk(activePath, liveStart); ok {
+			d.mu.Lock()
+			pathChanged := d.livePreviewPath != activePath
+			refreshDue := pathChanged || d.lastLivePreviewAt.IsZero() || time.Since(d.lastLivePreviewAt) >= livePreviewRefreshInterval
+			liveSp := d.liveSprite
+			liveWf := d.liveWaveform
+			if pathChanged {
+				d.livePreviewPath = activePath
+				d.liveSprite = localSprite{}
+				d.liveWaveform = media.WaveformResult{}
+				liveSp = localSprite{}
+				liveWf = media.WaveformResult{}
+			}
+			d.mu.Unlock()
+
+			if refreshDue {
+				if sb, sbErr := d.dvr.GenerateLiveStoryboard(ctx, liveChunk.ID, liveChunk.Path, liveChunk.DurationSec); sbErr == nil {
+					liveSp = localSprite{
+						file:        sb.Filename,
+						rev:         strconv.FormatInt(time.Now().Unix(), 10),
+						cols:        sb.Cols,
+						rows:        sb.Rows,
+						tileW:       sb.TileW,
+						tileH:       sb.TileH,
+						intervalSec: sb.IntervalSec,
+						frames:      sb.Frames,
+					}
+					changed = true
+				}
+				if wf, wfErr := d.dvr.GenerateLiveWaveform(ctx, liveChunk.Path); wfErr == nil {
+					liveWf = wf
+					changed = true
+				}
+				d.mu.Lock()
+				if d.livePreviewPath == activePath {
+					d.liveSprite = liveSp
+					d.liveWaveform = liveWf
+					d.lastLivePreviewAt = time.Now()
+				}
+				d.mu.Unlock()
+			}
+		}
+	}
+
+	// Backfill missing HLS segments newest-first in bounded batches.
+	if d.hls != nil && len(chunks) > 0 && ctx.Err() == nil {
+		added, remaining := d.hls.BackfillChunks(ctx, chunks, d.getLowBitratePreview(), hlsBackfillBatchSize)
+		if added > 0 {
+			changed = true
+			if remaining {
+				shouldRetrigger = true
+			}
+		}
+		if !remaining {
+			if d.hls.UnlockBackfillWindow() {
+				changed = true
+			}
+		}
+	}
+
+	// Generate missing storyboards & waveforms newest-first in bounded batches.
+	thumbsAttempted := 0
+	thumbsDone := 0
+	thumbsRemaining := false
+	now := time.Now()
+	for i := len(chunks) - 1; i >= 0; i-- {
+		if ctx.Err() != nil {
+			break
+		}
+		chunk := chunks[i]
+		d.mu.Lock()
+		_, spCached := d.spriteCache[chunk.ID]
+		spFailUntil := d.spriteFailUntil[chunk.ID]
+		_, wfCached := d.waveformCache[chunk.ID]
+		wfFailUntil := d.waveformFailUntil[chunk.ID]
+		d.mu.Unlock()
+
+		needSprite := !spCached && (spFailUntil.IsZero() || !now.Before(spFailUntil))
+		needWave := !wfCached && (wfFailUntil.IsZero() || !now.Before(wfFailUntil))
+		if !needSprite && !needWave {
+			continue
+		}
+		if thumbsAttempted >= thumbBackfillBatch {
+			thumbsRemaining = true
+			break
+		}
+		thumbsAttempted++
+
+		if needSprite {
+			sb, sbErr := d.dvr.EnsureStoryboard(ctx, chunk)
+			if sbErr != nil {
+				d.mu.Lock()
+				d.spriteFailUntil[chunk.ID] = time.Now().Add(spriteFailureCooldown)
+				d.mu.Unlock()
+				d.logger.Warn("Failed to generate chunk storyboard", "chunk_id", chunk.ID, "file", chunk.Filename, "retry_in", spriteFailureCooldown.String(), "err", sbErr)
+			} else {
+				sp := localSprite{
+					file:        sb.Filename,
+					cols:        sb.Cols,
+					rows:        sb.Rows,
+					tileW:       sb.TileW,
+					tileH:       sb.TileH,
+					intervalSec: sb.IntervalSec,
+					frames:      sb.Frames,
+				}
+				d.mu.Lock()
+				delete(d.spriteFailUntil, chunk.ID)
+				d.spriteCache[chunk.ID] = sp
+				d.mu.Unlock()
+				thumbsDone++
+				changed = true
+			}
+		}
+
+		if needWave && ctx.Err() == nil {
+			extracted, wfErr := d.dvr.EnsureWaveform(ctx, chunk)
+			if wfErr != nil {
+				d.mu.Lock()
+				d.waveformFailUntil[chunk.ID] = time.Now().Add(spriteFailureCooldown)
+				d.mu.Unlock()
+				d.logger.Debug("Failed to generate chunk audio waveform", "chunk_id", chunk.ID, "file", chunk.Filename, "retry_in", spriteFailureCooldown.String(), "err", wfErr)
+			} else {
+				d.mu.Lock()
+				delete(d.waveformFailUntil, chunk.ID)
+				d.waveformCache[chunk.ID] = extracted
+				d.mu.Unlock()
+				thumbsDone++
+				changed = true
+			}
+		}
+	}
+	if thumbsDone > 0 && thumbsRemaining {
+		shouldRetrigger = true
+	}
+
+	if changed {
+		d.NotifyDVRChanged()
+	}
+	return shouldRetrigger
+}
+
+// SyncDVR scans finalized local DVR chunks, packs already-cached storyboard/waveform metadata
+// plus the current HLS playlist snapshot, and pushes the timeline manifest to the server without
+// blocking on ffmpeg backfill or thumbnail generation.
 func (d *Daemon) SyncDVR(ctx context.Context) {
 	if d.dvr == nil {
 		return
@@ -626,13 +936,12 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 		return
 	}
 
-	backfillRemaining := false
-	if d.hls != nil && len(chunks) > 0 {
-		_, backfillRemaining = d.hls.BackfillChunks(ctx, chunks, d.getLowBitratePreview(), hlsBackfillBatchSize)
-	}
-
+	now := time.Now()
+	needsBGWork := false
 	present := make(map[string]struct{}, len(chunks))
 	manifest := make([]timelineChunkPayload, 0, len(chunks)+1)
+	spritesDir := d.dvr.SpritesDir()
+
 	for _, chunk := range chunks {
 		if ctx.Err() != nil {
 			return
@@ -644,46 +953,28 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 		failUntil := d.spriteFailUntil[chunk.ID]
 		wf, wfCached := d.waveformCache[chunk.ID]
 		wfFailUntil := d.waveformFailUntil[chunk.ID]
+		_, seenBefore := d.lastChunkIDs[chunk.ID]
 		d.mu.Unlock()
 
-		if !cached && (failUntil.IsZero() || !time.Now().Before(failUntil)) {
-			sb, sbErr := d.dvr.EnsureStoryboard(ctx, chunk)
-			if sbErr != nil {
-				d.mu.Lock()
-				d.spriteFailUntil[chunk.ID] = time.Now().Add(spriteFailureCooldown)
-				d.mu.Unlock()
-				d.logger.Warn("Failed to generate chunk storyboard", "chunk_id", chunk.ID, "file", chunk.Filename, "retry_in", spriteFailureCooldown.String(), "err", sbErr)
-			} else {
-				sp = localSprite{
-					file:        sb.Filename,
-					cols:        sb.Cols,
-					rows:        sb.Rows,
-					tileW:       sb.TileW,
-					tileH:       sb.TileH,
-					intervalSec: sb.IntervalSec,
-					frames:      sb.Frames,
-				}
+		if !seenBefore && d.hls != nil {
+			needsBGWork = true
+		}
+
+		if !cached {
+			if diskSp, ok := loadCachedSpriteFromDisk(spritesDir, chunk.ID, chunk.DurationSec); ok {
+				sp = diskSp
+				cached = true
 				d.mu.Lock()
 				delete(d.spriteFailUntil, chunk.ID)
 				d.spriteCache[chunk.ID] = sp
 				d.mu.Unlock()
+			} else if failUntil.IsZero() || !now.Before(failUntil) {
+				needsBGWork = true
 			}
 		}
 
-		if !wfCached && (wfFailUntil.IsZero() || !time.Now().Before(wfFailUntil)) {
-			extracted, wfErr := d.dvr.EnsureWaveform(ctx, chunk)
-			if wfErr != nil {
-				d.mu.Lock()
-				d.waveformFailUntil[chunk.ID] = time.Now().Add(spriteFailureCooldown)
-				d.mu.Unlock()
-				d.logger.Debug("Failed to generate chunk audio waveform", "chunk_id", chunk.ID, "file", chunk.Filename, "retry_in", spriteFailureCooldown.String(), "err", wfErr)
-			} else {
-				wf = extracted
-				d.mu.Lock()
-				delete(d.waveformFailUntil, chunk.ID)
-				d.waveformCache[chunk.ID] = wf
-				d.mu.Unlock()
-			}
+		if !wfCached && (wfFailUntil.IsZero() || !now.Before(wfFailUntil)) {
+			needsBGWork = true
 		}
 
 		manifest = append(manifest, timelineChunkPayload{
@@ -705,8 +996,8 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 		})
 	}
 
-	// Include an incrementally refreshed live-edge chunk entry for the actively recording .mkv
-	// so the scrubbing filmstrip and waveform extend right up to the live edge.
+	// Include an entry for the actively recording .mkv using the most recent background-generated
+	// live-edge sprite and waveform so SyncDVR never blocks on ffmpeg.
 	if recordingActive && activePath != "" {
 		liveStart := time.Time{}
 		if d.hls != nil {
@@ -720,37 +1011,19 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 		if liveChunk, ok := d.dvr.ActiveChunk(activePath, liveStart); ok {
 			d.mu.Lock()
 			pathChanged := d.livePreviewPath != activePath
-			refreshDue := pathChanged || d.lastLivePreviewAt.IsZero() || time.Since(d.lastLivePreviewAt) >= livePreviewRefreshInterval
+			refreshDue := pathChanged || d.lastLivePreviewAt.IsZero() || now.Sub(d.lastLivePreviewAt) >= livePreviewRefreshInterval
 			if pathChanged {
 				d.livePreviewPath = activePath
 				d.liveSprite = localSprite{}
 				d.liveWaveform = media.WaveformResult{}
+				d.lastLivePreviewAt = time.Time{}
 			}
 			liveSp := d.liveSprite
 			liveWf := d.liveWaveform
 			d.mu.Unlock()
 
-			if refreshDue && ctx.Err() == nil {
-				if sb, sbErr := d.dvr.GenerateLiveStoryboard(ctx, liveChunk.ID, liveChunk.Path, liveChunk.DurationSec); sbErr == nil {
-					liveSp = localSprite{
-						file:        sb.Filename,
-						rev:         strconv.FormatInt(time.Now().Unix(), 10),
-						cols:        sb.Cols,
-						rows:        sb.Rows,
-						tileW:       sb.TileW,
-						tileH:       sb.TileH,
-						intervalSec: sb.IntervalSec,
-						frames:      sb.Frames,
-					}
-				}
-				if wf, wfErr := d.dvr.GenerateLiveWaveform(ctx, liveChunk.Path); wfErr == nil {
-					liveWf = wf
-				}
-				d.mu.Lock()
-				d.liveSprite = liveSp
-				d.liveWaveform = liveWf
-				d.lastLivePreviewAt = time.Now()
-				d.mu.Unlock()
+			if refreshDue {
+				needsBGWork = true
 			}
 
 			manifest = append(manifest, timelineChunkPayload{
@@ -775,20 +1048,25 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 		}
 	}
 
-	var hlsGens []cloudstore.HLSGeneration
+	var (
+		hlsGens  []cloudstore.HLSGeneration
+		mediaSeq int64
+		discSeq  int64
+		epoch    int64
+	)
 	if d.hls != nil {
-		hlsGens = packHLSGenerations(d.hls.Segments())
+		var segs []media.HLSSegment
+		segs, mediaSeq, discSeq, epoch = d.hls.PlaylistSnapshot()
+		hlsGens = packHLSGenerations(segs)
 	}
 
-	if err := d.postDVRTimeline(ctx, manifest, hlsGens); err != nil {
+	if err := d.postDVRTimeline(ctx, manifest, hlsGens, mediaSeq, discSeq, epoch); err != nil {
 		d.logger.Warn("Failed to push DVR timeline manifest", "chunk_count", len(manifest), "hls_generations", len(hlsGens), "err", err)
 		return
 	}
-	if backfillRemaining {
-		d.NotifyDVRChanged()
-	}
 
 	d.mu.Lock()
+	d.lastChunkIDs = present
 	for id := range d.spriteCache {
 		if _, ok := present[id]; !ok {
 			delete(d.spriteCache, id)
@@ -810,6 +1088,10 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 		}
 	}
 	d.mu.Unlock()
+
+	if needsBGWork {
+		d.triggerBGWork()
+	}
 }
 
 func parseHLSSegmentSeq(gen, mediaFile string) (int, bool) {
@@ -856,7 +1138,7 @@ func packHLSGenerations(segs []media.HLSSegment) []cloudstore.HLSGeneration {
 	return out
 }
 
-func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayload, hlsGens []cloudstore.HLSGeneration) error {
+func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayload, hlsGens []cloudstore.HLSGeneration, mediaSeq, discSeq, epoch int64) error {
 	var anns []cloudstore.DVRAnnotation
 	var songs []cloudstore.DVRSongAnnotation
 	if d.annotations != nil {
@@ -864,15 +1146,21 @@ func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayl
 		songs = d.annotations.SnapshotSongs()
 	}
 	payload, err := json.Marshal(struct {
-		Chunks         []timelineChunkPayload         `json:"chunks"`
-		HLSGenerations []cloudstore.HLSGeneration     `json:"hls_generations,omitempty"`
-		Annotations    []cloudstore.DVRAnnotation     `json:"annotations,omitempty"`
-		Songs          []cloudstore.DVRSongAnnotation `json:"songs,omitempty"`
+		Chunks                   []timelineChunkPayload         `json:"chunks"`
+		HLSGenerations           []cloudstore.HLSGeneration     `json:"hls_generations,omitempty"`
+		HLSMediaSequence         int64                          `json:"hls_media_sequence,omitempty"`
+		HLSDiscontinuitySequence int64                          `json:"hls_discontinuity_sequence,omitempty"`
+		HLSPlaylistEpoch         int64                          `json:"hls_playlist_epoch,omitempty"`
+		Annotations              []cloudstore.DVRAnnotation     `json:"annotations,omitempty"`
+		Songs                    []cloudstore.DVRSongAnnotation `json:"songs,omitempty"`
 	}{
-		Chunks:         chunks,
-		HLSGenerations: hlsGens,
-		Annotations:    anns,
-		Songs:          songs,
+		Chunks:                   chunks,
+		HLSGenerations:           hlsGens,
+		HLSMediaSequence:         mediaSeq,
+		HLSDiscontinuitySequence: discSeq,
+		HLSPlaylistEpoch:         epoch,
+		Annotations:              anns,
+		Songs:                    songs,
 	})
 	if err != nil {
 		return err
@@ -1349,6 +1637,30 @@ type clipClaimResponse struct {
 	Title     string    `json:"title"`
 }
 
+func latestFinalizedChunkEnd(chunks []media.DVRChunk) time.Time {
+	var latest time.Time
+	for _, ch := range chunks {
+		if ch.EndTime.After(latest) {
+			latest = ch.EndTime
+		}
+	}
+	return latest
+}
+
+func hlsSegmentsCoverEnd(segs []media.HLSSegment, wantEnd time.Time) bool {
+	if wantEnd.IsZero() {
+		return false
+	}
+	minEnd := wantEnd.Add(-clipEndTolerance)
+	for _, seg := range segs {
+		segEnd := seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second)))
+		if !segEnd.Before(minEnd) {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 	clipID := clip.ID
 	claim, err := d.claimClip(ctx, clipID)
@@ -1387,13 +1699,13 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 
 	// If the requested clip end extends past the latest finalized MKV chunk into the active
 	// recording, automatically split OBS so we can extract full lossless quality from the MKV.
+	finalizedChunks, _ := d.dvr.ListChunks(ctx, activePath)
 	if recordingActive {
 		d.mu.Lock()
 		canSplit := d.splitSupported
 		d.mu.Unlock()
 		if canSplit {
-			chunks, _ := d.dvr.ListChunks(ctx, activePath)
-			needsSplit := len(chunks) == 0 || claim.EndTime.After(chunks[len(chunks)-1].EndTime)
+			needsSplit := len(finalizedChunks) == 0 || claim.EndTime.After(latestFinalizedChunkEnd(finalizedChunks))
 			if needsSplit {
 				if _, splitErr := d.splitActiveChunk(ctx); splitErr == nil {
 					select {
@@ -1404,21 +1716,39 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 					if d.obs != nil {
 						activePath = d.obs.Status().CurrentRecordPath
 					}
+					finalizedChunks, _ = d.dvr.ListChunks(ctx, activePath)
 				} else {
-					d.logger.Debug("Auto-split before live-edge clip extraction failed; will try existing chunks/HLS", "clip_id", clipID, "err", splitErr)
+					d.logger.Debug("Auto-split before live-edge clip extraction failed; will try HLS if coverage is missing", "clip_id", clipID, "err", splitErr)
 				}
 			}
 		}
 	}
 
-	res, err := d.dvr.ExtractRange(ctx, activePath, claim.StartTime, claim.EndTime, claim.ClipID)
+	latestEnd := latestFinalizedChunkEnd(finalizedChunks)
+	mkvCoversEnd := len(finalizedChunks) > 0 && !claim.EndTime.After(latestEnd.Add(clipEndTolerance))
+
+	var res media.DVRExtractResult
+	err = nil
+	if mkvCoversEnd {
+		res, err = d.dvr.ExtractRange(ctx, activePath, claim.StartTime, claim.EndTime, claim.ClipID)
+	} else if len(finalizedChunks) == 0 {
+		err = errors.New("no finalized DVR chunks cover requested clip range")
+	} else {
+		err = fmt.Errorf("finalized DVR chunks only cover through %s (clip ends at %s)", latestEnd.UTC().Format(time.RFC3339), claim.EndTime.UTC().Format(time.RFC3339))
+	}
+
 	if err != nil && d.hls != nil {
-		d.logger.Info("Falling back to HLS segments for clip extraction", "clip_id", clipID, "mkv_err", err)
-		if hlsRes, hlsErr := d.dvr.ExtractFromHLS(ctx, d.hls.Segments(), claim.StartTime, claim.EndTime, claim.ClipID); hlsErr == nil {
-			res = hlsRes
-			err = nil
+		segs := d.hls.Segments()
+		if !hlsSegmentsCoverEnd(segs, claim.EndTime) {
+			err = fmt.Errorf("MKV unavailable (%v); HLS segments do not cover through clip end %s", err, claim.EndTime.UTC().Format(time.RFC3339))
 		} else {
-			err = fmt.Errorf("MKV extract: %v; HLS fallback: %w", err, hlsErr)
+			d.logger.Info("Falling back to HLS segments for clip extraction", "clip_id", clipID, "mkv_err", err)
+			if hlsRes, hlsErr := d.dvr.ExtractFromHLS(ctx, segs, claim.StartTime, claim.EndTime, claim.ClipID); hlsErr == nil {
+				res = hlsRes
+				err = nil
+			} else {
+				err = fmt.Errorf("MKV extract: %v; HLS fallback: %w", err, hlsErr)
+			}
 		}
 	}
 	if err != nil {

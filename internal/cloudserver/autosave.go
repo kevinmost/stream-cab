@@ -112,6 +112,11 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 		latestChunkEnd     time.Time
 	)
 	for _, ch := range tl.Chunks {
+		if ch.Live {
+			// Wait for natural OBS chunk rollover rather than counting the live-edge preview
+			// chunk and triggering a forced OBS split per auto-saved song.
+			continue
+		}
 		cs := ch.StartTime.UTC()
 		if cs.IsZero() {
 			cs = ch.EndTime.UTC()

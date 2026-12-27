@@ -1,4 +1,4 @@
-import Hls from "hls.js";
+import Hls, { type MediaFragment } from "hls.js";
 import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -59,6 +59,41 @@ const DEFAULT_SELECTION_MS = 15 * 60_000;
 const YOUTUBE_UNVERIFIED_LIMIT_SEC = 895; // 14:55
 const FILMSTRIP_TILE_W = 78;
 const WAVEFORM_HEIGHT_PX = 48;
+const HLS_NETWORK_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 15_000, 15_000];
+const HLS_MAX_NETWORK_RETRIES = HLS_NETWORK_BACKOFF_MS.length;
+const HLS_MAX_MEDIA_RECOVERIES = 3;
+const HLS_HEALTHY_RESET_MS = 5_000;
+
+type SafariVideoElement = HTMLVideoElement & {
+  getStartDate?: () => Date;
+};
+
+function getHlsFragments(hls: Hls | null): MediaFragment[] | null {
+  if (!hls || hls.levels.length === 0) return null;
+  const idx =
+    hls.currentLevel >= 0 && hls.currentLevel < hls.levels.length
+      ? hls.currentLevel
+      : hls.loadLevel >= 0 && hls.loadLevel < hls.levels.length
+        ? hls.loadLevel
+        : 0;
+  const frags = hls.levels[idx]?.details?.fragments;
+  return frags && frags.length > 0 ? frags : null;
+}
+
+function getNativeStartDateMs(video: HTMLVideoElement): number | null {
+  const getStartDate = (video as SafariVideoElement).getStartDate;
+  if (typeof getStartDate !== "function") return null;
+  try {
+    const startDate = getStartDate.call(video);
+    if (startDate instanceof Date) {
+      const ms = startDate.getTime();
+      if (Number.isFinite(ms) && ms > 0) return ms;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 function computeAutoZoom(spanMs: number, selectionMs: number, maxZoom: number): number {
   if (spanMs <= 0 || maxZoom <= 1) return 1;
@@ -252,6 +287,117 @@ function mediaSecToWallClock(mediaSec: number, gens: ParsedHLSGen[]): number | n
     }
   }
   return gens[gens.length - 1].endMs;
+}
+
+function videoTimeToWallClock(
+  video: HTMLVideoElement,
+  hls: Hls | null,
+  gens: ParsedHLSGen[],
+): number | null {
+  const ct = video.currentTime;
+  if (!Number.isFinite(ct)) return null;
+
+  if (hls) {
+    const playingDate = hls.playingDate;
+    if (playingDate instanceof Date) {
+      const ms = playingDate.getTime();
+      if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
+    }
+
+    const frags = getHlsFragments(hls);
+    if (frags) {
+      for (const frag of frags) {
+        const pdt = frag.programDateTime;
+        if (typeof pdt !== "number" || !Number.isFinite(pdt)) continue;
+        if (ct >= frag.start && ct <= frag.end) {
+          return Math.round(pdt + (ct - frag.start) * 1000);
+        }
+      }
+
+      let bestFrag: MediaFragment | null = null;
+      let bestDist = Infinity;
+      let bestClampedCt = ct;
+      for (const frag of frags) {
+        const pdt = frag.programDateTime;
+        if (typeof pdt !== "number" || !Number.isFinite(pdt)) continue;
+        const clampedCt = clamp(ct, frag.start, frag.end);
+        const dist = Math.abs(ct - clampedCt);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestFrag = frag;
+          bestClampedCt = clampedCt;
+        }
+      }
+      if (bestFrag && typeof bestFrag.programDateTime === "number") {
+        return Math.round(bestFrag.programDateTime + (bestClampedCt - bestFrag.start) * 1000);
+      }
+    }
+  } else {
+    const startMs = getNativeStartDateMs(video);
+    if (startMs !== null) {
+      return Math.round(startMs + ct * 1000);
+    }
+  }
+
+  return mediaSecToWallClock(ct, gens);
+}
+
+function wallClockToVideoTime(
+  wallMs: number,
+  video: HTMLVideoElement | null,
+  hls: Hls | null,
+  gens: ParsedHLSGen[],
+): number | null {
+  if (!Number.isFinite(wallMs)) return null;
+
+  if (hls) {
+    const frags = getHlsFragments(hls);
+    if (frags) {
+      let bestFrag: MediaFragment | null = null;
+      let bestDist = Infinity;
+      let bestSec = 0;
+
+      for (const frag of frags) {
+        const pdt = frag.programDateTime;
+        if (typeof pdt !== "number" || !Number.isFinite(pdt)) continue;
+        const durSec =
+          Number.isFinite(frag.duration) && frag.duration > 0
+            ? frag.duration
+            : Math.max(0, frag.end - frag.start);
+        const fragEndMs = pdt + durSec * 1000;
+
+        if (wallMs >= pdt && wallMs <= fragEndMs) {
+          return frag.start + (wallMs - pdt) / 1000;
+        }
+
+        const clampedMs = clamp(wallMs, pdt, fragEndMs);
+        const dist = Math.abs(wallMs - clampedMs);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestFrag = frag;
+          bestSec = frag.start + (clampedMs - pdt) / 1000;
+        }
+      }
+
+      if (bestFrag) {
+        return bestSec;
+      }
+    }
+  } else if (video) {
+    const startMs = getNativeStartDateMs(video);
+    if (startMs !== null) {
+      const targetSec = (wallMs - startMs) / 1000;
+      const seekable = video.seekable;
+      if (seekable && seekable.length > 0) {
+        const minSeek = seekable.start(0);
+        const maxSeek = seekable.end(seekable.length - 1);
+        return clamp(targetSec, minSeek, Math.max(minSeek, maxSeek - 0.1));
+      }
+      return Math.max(0, targetSec);
+    }
+  }
+
+  return wallClockToMediaSec(wallMs, gens);
 }
 
 /**
@@ -456,6 +602,7 @@ export function DvrTimeline({
   const [playheadMs, setPlayheadMs] = useState(0);
   const [videoPlaying, setVideoPlaying] = useState(false);
   const [hlsError, setHlsError] = useState("");
+  const [hlsReloadNonce, setHlsReloadNonce] = useState(0);
 
   const maxZoom = useMemo(
     () => (spanMs > 0 ? clamp(Math.ceil(spanMs / (5 * 60_000)), 1, 48) : 1),
@@ -476,25 +623,70 @@ export function DvrTimeline({
   const hlsRef = useRef<Hls | null>(null);
   const hlsGensRef = useRef<ParsedHLSGen[]>([]);
   const pendingSeekWallMsRef = useRef<{ wallMs: number; autoPlay: boolean } | null>(null);
+  const manifestRetryCountRef = useRef(0);
+  const mediaRecoverCountRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
+  const healthyTimerRef = useRef<number | null>(null);
+  const hlsFatalErrorRef = useRef(false);
+  const videoStalledRef = useRef(false);
+  const prevCabStateRef = useRef<{ cabId: string; online: boolean; recordingActive: boolean }>({
+    cabId: cab.id,
+    online: cab.online,
+    recordingActive: cab.recording_active,
+  });
+
+  const clearHlsTimers = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    if (healthyTimerRef.current !== null) {
+      window.clearTimeout(healthyTimerRef.current);
+      healthyTimerRef.current = null;
+    }
+  }, []);
+
+  const clearHealthyTimer = useCallback(() => {
+    if (healthyTimerRef.current !== null) {
+      window.clearTimeout(healthyTimerRef.current);
+      healthyTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHealthyReset = useCallback(() => {
+    if (mediaRecoverCountRef.current === 0 || healthyTimerRef.current !== null) return;
+    healthyTimerRef.current = window.setTimeout(() => {
+      healthyTimerRef.current = null;
+      mediaRecoverCountRef.current = 0;
+    }, HLS_HEALTHY_RESET_MS);
+  }, []);
+
+  const handleRetryHls = useCallback(() => {
+    clearHlsTimers();
+    manifestRetryCountRef.current = 0;
+    mediaRecoverCountRef.current = 0;
+    hlsFatalErrorRef.current = false;
+    videoStalledRef.current = false;
+    setHlsError("");
+    setHlsReloadNonce((n) => n + 1);
+  }, [clearHlsTimers]);
 
   useEffect(() => {
     hlsGensRef.current = hlsTimeline.gens;
   }, [hlsTimeline.gens]);
 
-  const seekVideoToWallMs = useCallback((wallMs: number, autoPlay = false) => {
-    const video = videoRef.current;
-    const sec = wallClockToMediaSec(wallMs, hlsGensRef.current);
-    setPlayheadMs(wallMs);
-    if (!video || sec === null) {
-      pendingSeekWallMsRef.current = { wallMs, autoPlay };
-      return;
+  const applyVideoSeekSec = useCallback((video: HTMLVideoElement, sec: number, autoPlay: boolean) => {
+    const seekable = video.seekable;
+    let clamped = sec;
+    if (seekable && seekable.length > 0) {
+      const minSeek = seekable.start(0);
+      const maxSeek = seekable.end(seekable.length - 1);
+      clamped = clamp(sec, minSeek, Math.max(minSeek, maxSeek - 0.1));
+    } else {
+      const maxMedia = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : sec;
+      clamped = clamp(sec, 0, Math.max(0, maxMedia - 0.1));
     }
-    if (video.readyState < 1) {
-      pendingSeekWallMsRef.current = { wallMs, autoPlay };
-      return;
-    }
-    const maxMedia = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : sec;
-    video.currentTime = clamp(sec, 0, Math.max(0, maxMedia - 0.1));
+    video.currentTime = clamped;
     if (autoPlay) {
       void video.play().catch(() => {
         // Ignore autoplay policy rejections.
@@ -502,9 +694,56 @@ export function DvrTimeline({
     }
   }, []);
 
+  const seekVideoToWallMs = useCallback(
+    (wallMs: number, autoPlay = false) => {
+      const video = videoRef.current;
+      const sec = wallClockToVideoTime(wallMs, video, hlsRef.current, hlsGensRef.current);
+      setPlayheadMs(wallMs);
+      if (!video || sec === null || video.readyState < 1) {
+        pendingSeekWallMsRef.current = { wallMs, autoPlay };
+        return;
+      }
+      applyVideoSeekSec(video, sec, autoPlay);
+    },
+    [applyVideoSeekSec],
+  );
+
+  // Re-attach player when cab comes back online or resumes recording while errored/ended/stalled.
+  useEffect(() => {
+    const prev = prevCabStateRef.current;
+    prevCabStateRef.current = {
+      cabId: cab.id,
+      online: cab.online,
+      recordingActive: cab.recording_active,
+    };
+
+    if (prev.cabId !== cab.id || !hlsPlaylistUrl) return;
+    const cameOnline = !prev.online && cab.online;
+    const resumedRecording = !prev.recordingActive && cab.recording_active;
+    if (!cameOnline && !resumedRecording) return;
+
+    const video = videoRef.current;
+    const needsRecover =
+      hlsFatalErrorRef.current ||
+      videoStalledRef.current ||
+      Boolean(video?.ended) ||
+      Boolean(video?.error) ||
+      Boolean(video && video.readyState < 2 && video.played.length > 0);
+
+    if (needsRecover) {
+      handleRetryHls();
+    }
+  }, [cab.id, cab.online, cab.recording_active, handleRetryHls, hlsPlaylistUrl]);
+
   // Attach hls.js (or native HLS on iOS/Safari) whenever a cab's HLS playlist becomes available.
   useEffect(() => {
     const video = videoRef.current;
+    clearHlsTimers();
+    manifestRetryCountRef.current = 0;
+    mediaRecoverCountRef.current = 0;
+    hlsFatalErrorRef.current = false;
+    videoStalledRef.current = false;
+
     if (!video || !hlsPlaylistUrl) {
       if (hlsRef.current) {
         hlsRef.current.destroy();
@@ -518,20 +757,18 @@ export function DvrTimeline({
     setHlsError("");
     let destroyed = false;
 
-    const flushPendingSeek = () => {
+    const flushPendingSeek = (allowGenFallback: boolean) => {
       const pending = pendingSeekWallMsRef.current;
-      if (!pending || !videoRef.current) return;
-      const sec = wallClockToMediaSec(pending.wallMs, hlsGensRef.current);
+      const currentVideo = videoRef.current;
+      if (!pending || !currentVideo) return;
+      const activeHls = hlsRef.current;
+      if (!allowGenFallback && activeHls && !getHlsFragments(activeHls)) {
+        return;
+      }
+      const sec = wallClockToVideoTime(pending.wallMs, currentVideo, activeHls, hlsGensRef.current);
       if (sec === null) return;
       pendingSeekWallMsRef.current = null;
-      const maxMedia =
-        Number.isFinite(videoRef.current.duration) && videoRef.current.duration > 0
-          ? videoRef.current.duration
-          : sec;
-      videoRef.current.currentTime = clamp(sec, 0, Math.max(0, maxMedia - 0.1));
-      if (pending.autoPlay) {
-        void videoRef.current.play().catch(() => {});
-      }
+      applyVideoSeekSec(currentVideo, sec, pending.autoPlay);
     };
 
     if (Hls.isSupported()) {
@@ -549,22 +786,75 @@ export function DvrTimeline({
       hls.loadSource(hlsPlaylistUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (!destroyed) {
-          setHlsError("");
-          flushPendingSeek();
-        }
+        if (destroyed) return;
+        setHlsError("");
+        hlsFatalErrorRef.current = false;
+        manifestRetryCountRef.current = 0;
+        flushPendingSeek(false);
+      });
+      hls.on(Hls.Events.LEVEL_LOADED, () => {
+        if (destroyed) return;
+        flushPendingSeek(true);
+      });
+      hls.on(Hls.Events.FRAG_BUFFERED, () => {
+        if (destroyed) return;
+        setHlsError("");
+        hlsFatalErrorRef.current = false;
+        videoStalledRef.current = false;
+        manifestRetryCountRef.current = 0;
+        scheduleHealthyReset();
+        flushPendingSeek(true);
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (destroyed || !data.fatal) return;
+        clearHealthyTimer();
+        hlsFatalErrorRef.current = true;
         const status = data.response?.code;
-        if (status === 503) {
-          setHlsError("Cab stream offline — waiting for tunnel to reconnect.");
-          return;
-        }
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          setHlsError("Live preview interrupted — retrying…");
-          hls.startLoad();
+        const isTransientStatus = status === 503 || status === 502 || status === 504;
+        const isManifestFailure =
+          data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
+          data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+          data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
+          data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR ||
+          data.details === Hls.ErrorDetails.LEVEL_LOAD_TIMEOUT;
+
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR || isTransientStatus) {
+          if (retryTimerRef.current !== null) return;
+          const attempt = manifestRetryCountRef.current;
+          if (attempt >= HLS_MAX_NETWORK_RETRIES) {
+            setHlsError(
+              status === 503
+                ? "Cab stream offline — tunnel did not reconnect."
+                : "Live preview connection lost.",
+            );
+            return;
+          }
+          manifestRetryCountRef.current = attempt + 1;
+          const delayMs = HLS_NETWORK_BACKOFF_MS[attempt];
+          const delaySec = Math.round(delayMs / 1000);
+          setHlsError(
+            status === 503
+              ? `Cab stream offline — retrying in ${delaySec}s (${attempt + 1}/${HLS_MAX_NETWORK_RETRIES})…`
+              : `Live preview interrupted — retrying in ${delaySec}s (${attempt + 1}/${HLS_MAX_NETWORK_RETRIES})…`,
+          );
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            if (destroyed || hlsRef.current !== hls) return;
+            if (isManifestFailure) {
+              hls.loadSource(hlsPlaylistUrl);
+              hls.startLoad();
+            } else {
+              hls.startLoad();
+            }
+          }, delayMs);
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          const attempt = mediaRecoverCountRef.current;
+          if (attempt >= HLS_MAX_MEDIA_RECOVERIES) {
+            setHlsError("Live preview playback failed after multiple recovery attempts.");
+            return;
+          }
+          mediaRecoverCountRef.current = attempt + 1;
+          setHlsError(`Recovering live preview playback (${attempt + 1}/${HLS_MAX_MEDIA_RECOVERIES})…`);
           hls.recoverMediaError();
         } else {
           setHlsError("Unable to play live preview stream.");
@@ -572,6 +862,7 @@ export function DvrTimeline({
       });
       return () => {
         destroyed = true;
+        clearHlsTimers();
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
       };
@@ -579,11 +870,22 @@ export function DvrTimeline({
 
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
       video.src = hlsPlaylistUrl;
-      const onLoaded = () => flushPendingSeek();
+      const onLoaded = () => {
+        if (!destroyed) flushPendingSeek(true);
+      };
+      const onNativeError = () => {
+        if (destroyed) return;
+        clearHealthyTimer();
+        hlsFatalErrorRef.current = true;
+        setHlsError("Unable to play live preview stream.");
+      };
       video.addEventListener("loadedmetadata", onLoaded);
+      video.addEventListener("error", onNativeError);
       return () => {
         destroyed = true;
+        clearHlsTimers();
         video.removeEventListener("loadedmetadata", onLoaded);
+        video.removeEventListener("error", onNativeError);
         video.removeAttribute("src");
         video.load();
       };
@@ -592,8 +894,17 @@ export function DvrTimeline({
     setHlsError("This browser does not support HLS video playback.");
     return () => {
       destroyed = true;
+      clearHlsTimers();
     };
-  }, [cab.id, hlsPlaylistUrl]);
+  }, [
+    applyVideoSeekSec,
+    cab.id,
+    clearHealthyTimer,
+    clearHlsTimers,
+    hlsPlaylistUrl,
+    hlsReloadNonce,
+    scheduleHealthyReset,
+  ]);
 
   // Observe scroll viewport width for crisp waveform canvas sizing, ruler ticks, and filmstrip tile density.
   useEffect(() => {
@@ -1188,11 +1499,40 @@ export function DvrTimeline({
                   playsInline
                   preload="metadata"
                   onPlay={() => setVideoPlaying(true)}
-                  onPause={() => setVideoPlaying(false)}
-                  onEnded={() => setVideoPlaying(false)}
+                  onPlaying={() => {
+                    setVideoPlaying(true);
+                    setHlsError("");
+                    hlsFatalErrorRef.current = false;
+                    videoStalledRef.current = false;
+                    manifestRetryCountRef.current = 0;
+                    scheduleHealthyReset();
+                  }}
+                  onPause={() => {
+                    setVideoPlaying(false);
+                    clearHealthyTimer();
+                  }}
+                  onEnded={() => {
+                    setVideoPlaying(false);
+                    videoStalledRef.current = true;
+                    clearHealthyTimer();
+                  }}
+                  onStalled={() => {
+                    videoStalledRef.current = true;
+                  }}
+                  onError={() => {
+                    clearHealthyTimer();
+                    hlsFatalErrorRef.current = true;
+                    if (!hlsRef.current) {
+                      setHlsError("Unable to play live preview stream.");
+                    }
+                  }}
                   onTimeUpdate={(e) => {
                     if (activeDrag) return;
-                    const wall = mediaSecToWallClock(e.currentTarget.currentTime, hlsGensRef.current);
+                    const wall = videoTimeToWallClock(
+                      e.currentTarget,
+                      hlsRef.current,
+                      hlsGensRef.current,
+                    );
                     if (wall !== null) setPlayheadMs(wall);
                   }}
                   className="h-full w-full bg-black object-contain"
@@ -1221,9 +1561,16 @@ export function DvrTimeline({
 
               {hlsError ? (
                 <div className="pointer-events-none absolute inset-x-3 top-11 flex justify-center">
-                  <span className="rounded-lg border border-warn/45 bg-black/85 px-3 py-1 text-xs font-medium text-amber-200 backdrop-blur-xs">
-                    {hlsError}
-                  </span>
+                  <div className="pointer-events-auto inline-flex items-center gap-2 rounded-lg border border-warn/45 bg-black/85 px-3 py-1 text-xs font-medium text-amber-200 backdrop-blur-xs">
+                    <span>{hlsError}</span>
+                    <button
+                      type="button"
+                      onClick={handleRetryHls}
+                      className="rounded border border-amber-300/45 bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-100 transition hover:bg-amber-500/35"
+                    >
+                      Retry
+                    </button>
+                  </div>
                 </div>
               ) : null}
 
@@ -1258,14 +1605,26 @@ export function DvrTimeline({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => applyStart(effectivePlayheadMs)}
+                    onClick={() => {
+                      const video = videoRef.current;
+                      const wall = video
+                        ? videoTimeToWallClock(video, hlsRef.current, hlsGensRef.current)
+                        : null;
+                      applyStart(wall ?? effectivePlayheadMs);
+                    }}
                     className="rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 font-semibold text-indigo-100 transition hover:bg-indigo-500/25"
                   >
                     Set Start Here
                   </button>
                   <button
                     type="button"
-                    onClick={() => applyEnd(effectivePlayheadMs)}
+                    onClick={() => {
+                      const video = videoRef.current;
+                      const wall = video
+                        ? videoTimeToWallClock(video, hlsRef.current, hlsGensRef.current)
+                        : null;
+                      applyEnd(wall ?? effectivePlayheadMs);
+                    }}
                     className="rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
                   >
                     Set End Here

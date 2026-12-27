@@ -53,6 +53,7 @@ const (
 	clipRetention          = 24 * time.Hour
 	inviteTTL              = 14 * 24 * time.Hour
 	maxTimelineHLSSegments = 10000
+	timelineCacheTTL       = 2 * time.Second
 	releaseCacheTTL        = 10 * time.Minute
 	releaseErrCacheTTL     = 5 * time.Minute
 	inviteCodeAlphabet     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -84,6 +85,12 @@ type Config struct {
 	CacheMaxBytes   int64  // max bytes for VPS LRU media cache (defaults to DefaultCacheMaxBytes)
 }
 
+type cachedTimeline struct {
+	tl        cloudstore.CabTimeline
+	found     bool
+	expiresAt time.Time
+}
+
 // Server is the single multi-tenant control plane & web UI for Stream Cab.
 type Server struct {
 	store       cloudstore.Store
@@ -93,6 +100,11 @@ type Server struct {
 	stateMACKey []byte
 	tunnels     *tunnel.Hub
 	cache       *TunnelCache
+
+	timelineMu    sync.Mutex
+	timelineCache map[string]cachedTimeline
+	timelineGen   map[string]uint64
+	timelineTTL   time.Duration
 
 	releaseMu        sync.Mutex
 	cachedLatestTag  string
@@ -157,13 +169,16 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 	}
 
 	s := &Server{
-		store:       st,
-		google:      g,
-		cfg:         cfg,
-		mux:         http.NewServeMux(),
-		stateMACKey: stateKey,
-		tunnels:     tunnel.NewHub(tunnel.HubConfig{Logger: cfg.Logger}),
-		cache:       cache,
+		store:         st,
+		google:        g,
+		cfg:           cfg,
+		mux:           http.NewServeMux(),
+		stateMACKey:   stateKey,
+		tunnels:       tunnel.NewHub(tunnel.HubConfig{Logger: cfg.Logger}),
+		cache:         cache,
+		timelineCache: make(map[string]cachedTimeline),
+		timelineGen:   make(map[string]uint64),
+		timelineTTL:   timelineCacheTTL,
 	}
 	s.registerRoutes()
 	return s
@@ -2279,6 +2294,9 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 			url.PathEscape(authRes.arcade.Slug),
 			url.PathEscape(authRes.cab.ID),
 		)
+		if tl.HLSPlaylistEpoch > 0 {
+			hlsPlaylistURL += "?e=" + strconv.FormatInt(tl.HLSPlaylistEpoch, 10)
+		}
 	}
 
 	annotations := resolveTimelineAnnotations(r.Context(), s.store, authRes.arcade.Slug, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations)
@@ -2393,6 +2411,56 @@ func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlu
 	return out
 }
 
+func (s *Server) getCabTimelineCached(ctx context.Context, cabID string) (cloudstore.CabTimeline, error) {
+	now := time.Now()
+	s.timelineMu.Lock()
+	if ent, ok := s.timelineCache[cabID]; ok && now.Before(ent.expiresAt) {
+		s.timelineMu.Unlock()
+		if !ent.found {
+			return cloudstore.CabTimeline{}, cloudstore.ErrNotFound
+		}
+		return ent.tl, nil
+	}
+	gen := s.timelineGen[cabID]
+	ttl := s.timelineTTL
+	if ttl <= 0 {
+		ttl = timelineCacheTTL
+	}
+	s.timelineMu.Unlock()
+
+	tl, err := s.store.GetCabTimeline(ctx, cabID)
+	if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
+		return cloudstore.CabTimeline{}, err
+	}
+	ent := cachedTimeline{
+		tl:        tl,
+		found:     err == nil,
+		expiresAt: time.Now().Add(ttl),
+	}
+	s.timelineMu.Lock()
+	if s.timelineGen[cabID] == gen {
+		if s.timelineCache == nil {
+			s.timelineCache = make(map[string]cachedTimeline)
+		}
+		s.timelineCache[cabID] = ent
+	}
+	s.timelineMu.Unlock()
+	if !ent.found {
+		return cloudstore.CabTimeline{}, cloudstore.ErrNotFound
+	}
+	return tl, nil
+}
+
+func (s *Server) invalidateCabTimelineCache(cabID string) {
+	s.timelineMu.Lock()
+	delete(s.timelineCache, cabID)
+	if s.timelineGen == nil {
+		s.timelineGen = make(map[string]uint64)
+	}
+	s.timelineGen[cabID]++
+	s.timelineMu.Unlock()
+}
+
 func (s *Server) handleDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
 	authRes := s.authorizeCabAccess(r)
 	if authRes.statusCode != http.StatusOK {
@@ -2400,7 +2468,7 @@ func (s *Server) handleDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chunkID := r.PathValue("chunkId")
-	tl, err := s.store.GetCabTimeline(r.Context(), authRes.cab.ID)
+	tl, err := s.getCabTimelineCached(r.Context(), authRes.cab.ID)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -2434,21 +2502,17 @@ func (s *Server) handleDVRHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logger.Warn("TouchCabActivity failed for HLS playlist", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
 	}
 
-	tl, err := s.store.GetCabTimeline(r.Context(), authRes.cab.ID)
+	tl, err := s.getCabTimelineCached(r.Context(), authRes.cab.ID)
 	if err != nil || len(tl.HLSGenerations) == 0 {
 		http.Error(w, "Live HLS preview is not ready yet.", http.StatusNotFound)
 		return
 	}
 
 	maxDurSec := 4
-	var firstStart time.Time
 	totalSegs := 0
 	for _, gen := range tl.HLSGenerations {
 		if len(gen.DurationsMs) == 0 {
 			continue
-		}
-		if firstStart.IsZero() && !gen.StartTime.IsZero() {
-			firstStart = gen.StartTime.UTC()
 		}
 		for _, ms := range gen.DurationsMs {
 			totalSegs++
@@ -2464,12 +2528,10 @@ func (s *Server) handleDVRHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mediaSeq := int64(0)
-	if !firstStart.IsZero() {
-		mediaSeq = firstStart.Unix() / 4
-		if mediaSeq < 0 {
-			mediaSeq = 0
-		}
+	if tl.HLSPlaylistEpoch > 0 || tl.HLSMediaSequence > 0 {
+		mediaSeq = max(tl.HLSMediaSequence, 0)
 	}
+	discSeq := max(tl.HLSDiscontinuitySequence, 0)
 
 	var b strings.Builder
 	b.Grow(totalSegs*48 + 256)
@@ -2477,6 +2539,7 @@ func (s *Server) handleDVRHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("#EXT-X-VERSION:7\n")
 	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", maxDurSec)
 	fmt.Fprintf(&b, "#EXT-X-MEDIA-SEQUENCE:%d\n", mediaSeq)
+	fmt.Fprintf(&b, "#EXT-X-DISCONTINUITY-SEQUENCE:%d\n", discSeq)
 	b.WriteString("#EXT-X-INDEPENDENT-SEGMENTS\n")
 
 	genWritten := 0
@@ -2496,9 +2559,6 @@ func (s *Server) handleDVRHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(&b, "files/seg-%s-%06d.m4s\n", gen.ID, gen.FirstSeq+i)
 		}
 		genWritten++
-	}
-	if !authRes.cab.Online(now) || !authRes.cab.RecordingActive {
-		b.WriteString("#EXT-X-ENDLIST\n")
 	}
 
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
@@ -2547,7 +2607,7 @@ func (s *Server) handleDVRHLSFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	tl, err := s.store.GetCabTimeline(r.Context(), authRes.cab.ID)
+	tl, err := s.getCabTimelineCached(r.Context(), authRes.cab.ID)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -2782,7 +2842,7 @@ func (s *Server) handleClipVideo(w http.ResponseWriter, r *http.Request) {
 		disposition = fmt.Sprintf(`attachment; filename="%s.mp4"`, slugifyFilename(clip.Title))
 		cacheControl = "private, no-store"
 	}
-	s.serveCabFileCached(w, r, clip.CabID, tunnel.RootClips, clip.ID+".mp4", "", "video/mp4", cacheControl, disposition)
+	s.serveCabFileDirect(w, r, clip.CabID, tunnel.RootClips, clip.ID+".mp4", "video/mp4", cacheControl, disposition)
 }
 
 func (s *Server) handleDeleteClip(w http.ResponseWriter, r *http.Request) {
@@ -4085,10 +4145,13 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req struct {
-		Chunks         []daemonChunkInput             `json:"chunks"`
-		HLSGenerations []cloudstore.HLSGeneration     `json:"hls_generations,omitempty"`
-		Annotations    []cloudstore.DVRAnnotation     `json:"annotations,omitempty"`
-		Songs          []cloudstore.DVRSongAnnotation `json:"songs,omitempty"`
+		Chunks                   []daemonChunkInput             `json:"chunks"`
+		HLSGenerations           []cloudstore.HLSGeneration     `json:"hls_generations,omitempty"`
+		HLSMediaSequence         int64                          `json:"hls_media_sequence,omitempty"`
+		HLSDiscontinuitySequence int64                          `json:"hls_discontinuity_sequence,omitempty"`
+		HLSPlaylistEpoch         int64                          `json:"hls_playlist_epoch,omitempty"`
+		Annotations              []cloudstore.DVRAnnotation     `json:"annotations,omitempty"`
+		Songs                    []cloudstore.DVRSongAnnotation `json:"songs,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
@@ -4139,37 +4202,34 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			WaveformIntervalMs: waveformIntervalMs,
 		})
 	}
+	hlsMediaSeq := max(req.HLSMediaSequence, 0)
+	hlsDiscSeq := max(req.HLSDiscontinuitySequence, 0)
+	hlsPlaylistEpoch := max(req.HLSPlaylistEpoch, 0)
 	var hlsGens []cloudstore.HLSGeneration
 	if len(req.HLSGenerations) > 0 {
-		totalSegs := 0
 		for _, g := range req.HLSGenerations {
 			id := strings.TrimSpace(g.ID)
 			if !isValidSegmentID(id) || g.FirstSeq < 0 || len(g.DurationsMs) == 0 {
 				continue
 			}
-			durs := make([]int, 0, len(g.DurationsMs))
-			for _, ms := range g.DurationsMs {
-				if totalSegs >= maxTimelineHLSSegments {
-					break
-				}
+			durs := make([]int, len(g.DurationsMs))
+			for i, ms := range g.DurationsMs {
 				if ms <= 0 || ms > 120_000 {
 					ms = 4000
 				}
-				durs = append(durs, ms)
-				totalSegs++
+				durs[i] = ms
 			}
-			if len(durs) > 0 {
-				hlsGens = append(hlsGens, cloudstore.HLSGeneration{
-					ID:          id,
-					StartTime:   g.StartTime.UTC(),
-					FirstSeq:    g.FirstSeq,
-					DurationsMs: durs,
-				})
-			}
-			if totalSegs >= maxTimelineHLSSegments {
-				break
-			}
+			hlsGens = append(hlsGens, cloudstore.HLSGeneration{
+				ID:          id,
+				StartTime:   g.StartTime.UTC(),
+				FirstSeq:    g.FirstSeq,
+				DurationsMs: durs,
+			})
 		}
+		var droppedSegs, droppedDiscs int64
+		hlsGens, droppedSegs, droppedDiscs = capHLSGenerations(hlsGens, maxTimelineHLSSegments)
+		hlsMediaSeq += droppedSegs
+		hlsDiscSeq += droppedDiscs
 	}
 	var annotations []cloudstore.DVRAnnotation
 	if len(req.Annotations) > 0 {
@@ -4272,21 +4332,66 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		}
 	}
 	tl := cloudstore.CabTimeline{
-		CabID:          cab.ID,
-		ArcadeSlug:     cab.ArcadeSlug,
-		Chunks:         chunks,
-		HLSGenerations: hlsGens,
-		Annotations:    annotations,
-		Songs:          songs,
-		UpdatedAt:      time.Now().UTC(),
+		CabID:                    cab.ID,
+		ArcadeSlug:               cab.ArcadeSlug,
+		Chunks:                   chunks,
+		HLSGenerations:           hlsGens,
+		HLSMediaSequence:         hlsMediaSeq,
+		HLSDiscontinuitySequence: hlsDiscSeq,
+		HLSPlaylistEpoch:         hlsPlaylistEpoch,
+		Annotations:              annotations,
+		Songs:                    songs,
+		UpdatedAt:                time.Now().UTC(),
 	}
 	if err := s.store.UpsertCabTimeline(r.Context(), tl); err != nil {
 		s.cfg.Logger.Error("UpsertCabTimeline failed", "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save DVR timeline."})
 		return
 	}
+	s.invalidateCabTimelineCache(cab.ID)
 	s.processAutoSaveSongs(r.Context(), cab, tl, tl.UpdatedAt)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(chunks)})
+}
+
+// capHLSGenerations keeps the newest maxSegs segments across gens, returning the trimmed slice
+// plus how many segments and inter-generation discontinuities were dropped from the front.
+func capHLSGenerations(gens []cloudstore.HLSGeneration, maxSegs int) ([]cloudstore.HLSGeneration, int64, int64) {
+	if maxSegs <= 0 || len(gens) == 0 {
+		return gens, 0, 0
+	}
+	totalSegs := 0
+	for _, g := range gens {
+		totalSegs += len(g.DurationsMs)
+	}
+	if totalSegs <= maxSegs {
+		return gens, 0, 0
+	}
+	toDrop := totalSegs - maxSegs
+	var droppedSegs, droppedDiscs int64
+	i := 0
+	for i < len(gens) && toDrop > 0 {
+		g := gens[i]
+		if len(g.DurationsMs) <= toDrop {
+			toDrop -= len(g.DurationsMs)
+			droppedSegs += int64(len(g.DurationsMs))
+			droppedDiscs++
+			i++
+			continue
+		}
+		var droppedMs int64
+		for _, ms := range g.DurationsMs[:toDrop] {
+			droppedMs += int64(ms)
+		}
+		g.FirstSeq += toDrop
+		g.DurationsMs = g.DurationsMs[toDrop:]
+		if !g.StartTime.IsZero() && droppedMs > 0 {
+			g.StartTime = g.StartTime.Add(time.Duration(droppedMs) * time.Millisecond).UTC()
+		}
+		gens[i] = g
+		droppedSegs += int64(toDrop)
+		toDrop = 0
+	}
+	return gens[i:], droppedSegs, droppedDiscs
 }
 
 func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Request) {
