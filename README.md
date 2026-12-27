@@ -141,6 +141,8 @@ When players submit a join request from `https://stream.cab/a/<slug>`, they appe
 
 - **Server (Ubuntu VPS — `systemd` + Caddy):** Structured JSON logs are captured by `journald`, and `https://<your-domain>/healthz` reports the live version, OAuth, and R2 status. Set `LOG_LEVEL=debug` for verbose output.
   ```bash
+  mise run vps:logs                                 # last 100 stream-cab log lines over SSH
+  # Or directly on the VPS:
   systemctl status stream-cab caddy --no-pager
   journalctl -u stream-cab -n 100 --no-pager
   journalctl -u caddy -n 100 --no-pager
@@ -168,17 +170,17 @@ fnox set HUB_VPS_TLS_MODE                  # acme (after DNS points to VPS), fil
 mise run gcloud:auth
 mise run fnox:store-r2-credentials         # Cloudflare R2 bucket + 1-day (24h) lifecycle rule + scoped API token
 mise run fnox:store-gcloud-api-credentials # Google OAuth client (openid + youtube.upload ONLY)
-mise run vps:deploy                        # builds web UI + static linux/amd64 binary, installs via systemd + Caddy
+mise run deploy                            # builds web UI + static linux/amd64 binary, installs via systemd + Caddy (`mise run vps:deploy` alias)
 
 # First-time super-admin bootstrap (zero PII):
-# On the VPS, run `journalctl -u stream-cab | grep bootstrap_invite_code` to get the one-time SA-XXXX-XXXX code,
-# visit <BASE_URL>/super-admin, sign in with Google, and claim Super-Admin access.
+# Run `mise run vps:bootstrap-code` (or on the VPS: `journalctl -u stream-cab | grep bootstrap_invite_code`)
+# to get the one-time SA-XXXX-XXXX code, visit <BASE_URL>/super-admin, sign in with Google, and claim Super-Admin access.
 # From /super-admin you can create/manage arcades, mint AR-XXXX-XXXX arcade creation codes,
 # and mint SA-XXXX-XXXX super-admin invite codes. Arcade owners mint CO-XXXX-XXXX co-admin codes
 # inside their arcade's Admin Console (redeemed at <BASE_URL>/admin).
 ```
 
-See **[docs/self-hosting.md](docs/self-hosting.md)** for the full VPS setup (Firestore + `stream-cab-vps` service account, Secret Manager encryption key, TLS modes, DNS cutover, rollback, and key rotation), Google OAuth verification checklist, environment variable reference, and the legacy Cloud Run deployment option.
+See **[docs/self-hosting.md](docs/self-hosting.md)** for the full VPS setup (Firestore + `stream-cab-vps` service account, Secret Manager encryption key, TLS modes, DNS cutover, rollback, and key rotation), Google OAuth verification checklist, and environment variable reference.
 
 ---
 

@@ -7,7 +7,8 @@ Give any arcade or rhythm-game community clean player and operator URLs (`/<slug
 ## Architecture
 
 ```text
-Player's Phone ──HTTPS──▶ Stream Cab Cloud Run (cmd/server)
+Player's Phone ──HTTPS──▶ Stream Cab Server — Ubuntu VPS + Caddy + systemd (cmd/server)
+                            │  • Automatic HTTPS via Caddy + hardened systemd unit
                             │  • First-party session cookies (HttpOnly, SameSite=Lax)
                             │  • Google OAuth: openid (sign-in) + optional youtube.upload
                             │    (zero email/name/profile requested or stored)
@@ -44,13 +45,13 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 ## Key Design Decisions
 
 1. **Single Multi-Tenant Service:**
-   - One Cloud Run service (`cmd/server`) serves every arcade on a single origin with first-party cookies (`HttpOnly; SameSite=Lax; Path=/`, `Secure` over HTTPS).
+   - One Go server (`cmd/server`) behind Caddy on an Ubuntu VPS serves every arcade on a single origin with first-party cookies (`HttpOnly; SameSite=Lax; Path=/`, `Secure` over HTTPS).
    - Arcades are unlisted by slug (`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`, reserving app route names) with no public browse or list-all endpoint.
    - All player, member, admin, and daemon routes strictly verify `arcade_slug` ownership to prevent cross-tenant access or key injection.
 
 2. **Zero Google PII (`openid` Only):**
    - Sign-in requests only `openid`, keying accounts by Google's opaque `sub` identifier. `email` and `profile` are never requested or stored.
-   - Super-admins are stored in the database (`platform_config/singleton` in Firestore, `super_admins` table in SQLite). On startup with zero super-admins, the server logs a one-time `super_admin` bootstrap invite code (`SC-XXXX-XXXX`) redeemed via the same `/admin` invite flow used for inviting additional super-admins.
+   - Super-admins are stored in the database (`platform_config/singleton` in Firestore, `super_admins` table in SQLite). On startup with zero super-admins, the server logs a one-time `super_admin` bootstrap invite code (`SA-XXXX-XXXX`) redeemed via the `/super-admin` claim flow (`mise run vps:bootstrap-code`).
    - Players choose a per-cab `display_name` when requesting access; cab admins approve/block/promote members by display name without seeing any Google account data.
    - `https://www.googleapis.com/auth/youtube.upload` is requested incrementally only when a user opts to send a clip directly to YouTube.
 
@@ -72,13 +73,13 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 6. **Cloudflare R2 (24h Auto-Expiry) & Direct YouTube Uploads:**
    - Cloudflare R2 stores both sprite sheets and private extracted MP4 clips with zero egress fees and a **1-day (24-hour)** object lifecycle rule (`expire-media-24h`).
    - All R2 operations use pure-stdlib AWS SigV4 signing (`internal/cloudstore/r2.go`), including `PresignGetWithDisposition`, `CreateMultipartUpload`, `PresignUploadPart`, `CompleteMultipartUpload`, and `AbortMultipartUpload`.
-   - Clip delivery and uploads do not send raw video through Cloud Run: extraction uploads go directly daemon → R2, and optional YouTube uploads stream directly daemon → YouTube resumable API using a short-lived access token minted per job.
+   - Clip delivery and uploads do not send raw video through the server: extraction uploads go directly daemon → R2, and optional YouTube uploads stream directly daemon → YouTube resumable API using a short-lived access token minted per job.
    - Locally (or when R2 is unconfigured), `cmd/server` falls back to `DiskBlobStore` under `DATA_DIR/blobs`.
 
 7. **Zero Custom Firestore Composite Indexes:**
    - Pending `clips`, `jobs`, and `commands` use a single indexed `cab_status_key` field (`"<cabId>:<status>"`) so queries work out of the box on a fresh Firestore database.
    - Cab memberships live in `cabs/{cabId}/members/{userSub}`; per-user lookups iterate the arcade's cabs instead of requiring a collection-group index.
-   - Adaptive daemon polling (`15s` idle / `2s` active) minimizes Cloud Run and Firestore usage.
+   - Adaptive daemon polling (`15s` idle / `2s` active) minimizes server and Firestore usage.
 
 8. **Security Boundaries & Key Management:**
    - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `ENCRYPTION_KEY_HEX` (AES-256-GCM), and R2 credentials live exclusively in Secret Manager / server environment.
@@ -87,8 +88,8 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - Automated daemon updates verify SHA-256 checksums against GitHub Releases and pin to the server's exact release tag.
 
 9. **Embedded Web UI & Hermetic Ops:**
-   - All browser views (`index`, `users`, `adminHome`, `privacy`, `terms`) live in `web/` (React 19, TypeScript, Vite, Tailwind CSS v4, `pnpm`) and compile into `internal/webui/dist/`, embedded directly into `cmd/server`.
-   - Deployment uses only `mise` (pinned toolchain + hermetic `.gcloud/`) and `fnox` (`age`-encrypted config in `fnox.toml`). CI/CD deploys to Cloud Run via GitHub Actions OIDC Workload Identity Federation (`FNOX_AGE_KEY`).
+   - All browser views (`index`, `users`, `adminHome`, `superAdmin`, `privacy`, `terms`) live in `web/` (React 19, TypeScript, Vite, Tailwind CSS v4, `pnpm`) and compile into `internal/webui/dist/`, embedded directly into `cmd/server`.
+   - Deployment uses only `mise` (pinned toolchain + hermetic `.gcloud/`) and `fnox` (`age`-encrypted config in `fnox.toml`). `mise run deploy` (`mise run vps:deploy`) builds a static `linux/amd64` binary and installs it atomically on the Ubuntu VPS behind Caddy (`deploy/vps/`).
 
 10. **Cab Tunnel (`internal/tunnel`):**
     - The daemon dials `GET /daemon/v1/tunnel` as a WebSocket with its `cab_token` and reconnects with jittered backoff (1s to 60s). HTTP/2 runs over it with roles reversed: the daemon serves, the server requests. This provides multiplexing, flow control, cancellation, and keepalive pings in pure Go.
@@ -110,7 +111,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 ```text
 stream-cab/
 ├── cmd/
-│   ├── server/             # Multi-tenant Cloud Run server (Firestore+R2 or SQLite+disk)
+│   ├── server/             # Multi-tenant Go server (Firestore+R2 on VPS, or SQLite+disk locally)
 │   └── daemon/             # Outbound Windows Cab Daemon (stream-cab-daemon.exe)
 ├── web/                    # React 19 + TypeScript + Vite + Tailwind CSS v4 web UI (pnpm)
 ├── internal/
@@ -127,18 +128,18 @@ stream-cab/
 │   ├── tunnel/             # Persistent outbound cab connection: server-initiated file & byte-range reads
 │   ├── updater/            # SHA-256 verified GitHub Releases tag-pinned updater
 │   └── youtube/            # YouTube Data API v3 resumable chunked uploader
-├── Dockerfile              # Multi-stage Vite + distroless Cloud Run container for cmd/server
+├── Dockerfile              # Multi-stage Vite + distroless container image for cmd/server (published to GHCR)
 ├── mise.toml               # Hermetic toolchain & task runner
 ├── fnox.toml               # age-encrypted deployment configuration & secrets
 ├── deploy/
-│   ├── bootstrap-hub-sa.sh # Enable APIs, ensure Firestore, create deployer SA & GitHub OIDC WIF
+│   ├── cf-dmarc.sh               # Cloudflare _dmarc TXT check/apply & mise doctor checks
 │   ├── store-cloudflare-token.sh # Guided Cloudflare Zone:DNS:Edit token setup
 │   ├── store-r2-credentials.sh   # Guided Cloudflare R2 bucket (1-day lifecycle) & token setup
-│   ├── store-hub-oauth.sh  # Guided Google OAuth setup (openid + youtube.upload only)
-│   └── deploy-hub.sh       # Build Dockerfile, sync secrets, deploy Cloud Run & DNS/IAM checks
+│   ├── store-hub-oauth.sh        # Guided Google OAuth setup (openid + youtube.upload only)
+│   └── vps/                      # Ubuntu VPS deploy, hardened systemd unit, Caddyfile & tests
 ├── docs/
-│   └── self-hosting.md     # Self-hosting guide (fnox, R2 24h lifecycle, OAuth, WIF, env vars)
+│   └── self-hosting.md     # Self-hosting guide (VPS, Caddy, fnox, R2 24h lifecycle, OAuth, env vars)
 ├── scripts/
 │   └── install-daemon.ps1  # One-liner Windows Cab Daemon installer (headless Task Scheduler)
-└── .github/workflows/      # CI, multi-binary releases, and automated Cloud Run deploy
+└── .github/workflows/      # CI (Linux + Windows daemon tests) and multi-binary GitHub Releases
 ```

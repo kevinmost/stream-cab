@@ -22,8 +22,6 @@ unset GOOGLE_APPLICATION_CREDENTIALS \
   CLOUDSDK_PYTHON
 
 PROJECT_ID="${HUB_GCP_PROJECT_ID:-}"
-REGION="${HUB_GCP_REGION:-us-central1}"
-SERVICE_NAME="${HUB_SERVICE_NAME:-stream-cab-hub}"
 BASE_URL="${HUB_BASE_URL:-}"
 BASE_URL="${BASE_URL%/}"
 
@@ -33,19 +31,8 @@ if [ -z "${PROJECT_ID}" ]; then
   exit 1
 fi
 if [ -z "${BASE_URL}" ]; then
-  BASE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
-    --region="${REGION}" \
-    --project="${PROJECT_ID}" \
-    --format='value(status.url)' 2>/dev/null || true)"
-  BASE_URL="${BASE_URL%/}"
-fi
-if [ -z "${BASE_URL}" ]; then
-  echo "ERROR: HUB_BASE_URL is not set and Cloud Run service '${SERVICE_NAME}' is not deployed yet." >&2
-  echo "       Either set a custom domain with:" >&2
-  echo "         fnox set HUB_BASE_URL   (e.g. https://example.com)" >&2
-  echo "       Or deploy first on *.run.app with:" >&2
-  echo "         mise run deploy" >&2
-  echo "       Then re-run 'mise run fnox:store-gcloud-api-credentials' and 'mise run deploy'." >&2
+  echo "ERROR: HUB_BASE_URL is not set." >&2
+  echo "       Run: fnox set HUB_BASE_URL   (e.g. https://example.com)" >&2
   exit 1
 fi
 

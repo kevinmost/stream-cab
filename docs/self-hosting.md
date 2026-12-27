@@ -1,15 +1,16 @@
 # Self-Hosting Stream Cab
 
-This guide walks through deploying your own multi-tenant Stream Cab instance on **Google Cloud Run + Firestore + Cloudflare R2** (for example at `https://example.com`, or directly on the default `*.run.app` URL).
+This guide walks through deploying your own multi-tenant Stream Cab instance on an **Ubuntu VPS (`systemd` + Caddy) + Google Cloud Firestore + Cloudflare R2** (for example at `https://example.com`).
 
 ## 1. Prerequisites
 
 **`mise` is the only local tool prerequisite.** All other tooling (`go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and a hermetic `gcloud` isolated under `.gcloud/`) is pinned in [`mise.toml`](../mise.toml).
 
 You will need:
-- A Google Cloud project with billing enabled
-- A Cloudflare account (free tier) for R2 storage (optional locally; recommended in production so sprite sheets and extracted clips persist across Cloud Run restarts with zero egress fees)
-- Optional: a custom domain (e.g., `https://example.com`). If managed on Cloudflare DNS, `mise run deploy` can configure records automatically.
+- An Ubuntu x86_64 VPS with `systemd` and root SSH key login
+- A Google Cloud project with Firestore (Native mode) and Secret Manager enabled
+- A Cloudflare account (free tier) for R2 storage (24-hour auto-expiring preview packs and private clips with zero egress fees)
+- A public domain name (e.g., `https://example.com`) pointing to your VPS
 
 Install the pinned toolchain and web dependencies:
 
@@ -30,15 +31,14 @@ Project configuration and encrypted secrets live in [`fnox.toml`](../fnox.toml) 
    ```
    - Save the contents of `~/.config/fnox/stream-cab-age.txt` in your password manager.
    - Copy the printed public recipient (`age1...` or `age1pq1...`) into `[providers.age].recipients` in `fnox.toml`.
-   - If using GitHub Actions auto-deploy, add the private key contents as repository secret `FNOX_AGE_KEY`.
 
 2. Set your core deployment values:
    ```bash
    fnox set HUB_GCP_PROJECT_ID     # your GCP project ID
-   # Optional custom domain (omit to run on the Cloud Run *.run.app URL):
    fnox set HUB_BASE_URL           # e.g. https://example.com
-   # Optional public contact email shown on /privacy and /terms (required for VPS deploys):
-   # fnox set HUB_CONTACT_EMAIL     # e.g. admin@example.com
+   fnox set HUB_CONTACT_EMAIL      # public contact email shown on /privacy and /terms
+   fnox set HUB_VPS_HOST           # VPS hostname or IP (root SSH key login)
+   fnox set HUB_VPS_TLS_MODE       # acme (after DNS points to VPS), file, or internal
    ```
    *(No super-admin env var is needed—on first startup with zero super-admins, the server logs a one-time `SA-XXXX-XXXX` bootstrap invite code. See [Bootstrapping Your First Super-Admin](#bootstrapping-your-first-super-admin).)*
 
@@ -49,9 +49,9 @@ Project configuration and encrypted secrets live in [`fnox.toml`](../fnox.toml) 
 
 ---
 
-## 3. Optional: Automatic Cloudflare DNS Setup
+## 3. Optional: Cloudflare DMARC Token
 
-If your custom domain (e.g., `example.com`) uses Cloudflare nameservers, store a scoped API token so `mise run deploy` automatically creates and maintains the Cloud Run DNS records in **DNS Only (Gray Cloud)** mode:
+If your domain uses Cloudflare nameservers, store a scoped API token so `mise run cf:dmarc` can manage your `_dmarc` TXT record:
 
 ```bash
 mise run fnox:store-cloudflare-token
@@ -108,7 +108,7 @@ Provide the downloaded `client_secret_*.json` file (or paste the ID and secret).
 
 ---
 
-## 6. Bootstrap Service Account, Firestore & Deploy
+## 6. GCP One-Time Setup & Super-Admin Bootstrap
 
 Sign in to Google Cloud inside the project's hermetic `.gcloud/` directory:
 
@@ -116,37 +116,26 @@ Sign in to Google Cloud inside the project's hermetic `.gcloud/` directory:
 mise run gcloud:auth
 ```
 
-Run the one-time bootstrap script:
+Enable Firestore, Secret Manager, and the YouTube Data API, create the `(default)` Firestore database if needed, create the `stream-cab-vps` service account (Firestore-only), and create the `stream-cab-encryption-key` secret once (replace `PROJECT_ID` and `REGION`):
 
 ```bash
-mise run hub:bootstrap-sa
+mise x -- gcloud services enable firestore.googleapis.com secretmanager.googleapis.com youtube.googleapis.com --project=PROJECT_ID
+mise x -- gcloud firestore databases create --location=us-central1 --type=firestore-native --project=PROJECT_ID
+mise x -- gcloud iam service-accounts create stream-cab-vps --project=PROJECT_ID
+mise x -- gcloud projects add-iam-policy-binding PROJECT_ID \
+  --member=serviceAccount:stream-cab-vps@PROJECT_ID.iam.gserviceaccount.com \
+  --role=roles/datastore.user --condition=None
+openssl rand -hex 32 | tr -d '\n' | mise x -- gcloud secrets create stream-cab-encryption-key \
+  --data-file=- --project=PROJECT_ID
 ```
 
-This script:
-- Enables required GCP APIs
-- Idempotently creates the `(default)` Firestore Native database in `HUB_GCP_REGION` (default `us-central1`)
-- Creates a deployer service account and grants deployer + runtime IAM roles (`roles/datastore.user`, Cloud Build, Artifact Registry, Secret Manager, Cloud Run)
-- Sets up keyless GitHub Actions **Workload Identity Federation** (no static service account JSON keys) and encrypts `HUB_WIF_PROVIDER` and `HUB_DEPLOYER_SA` into `fnox.toml`
-
-Deploy Stream Cab to Cloud Run:
+Then deploy to your VPS (see [Section 9](#9-deploy-to-the-vps)):
 
 ```bash
 mise run deploy
 ```
 
-(`mise run hub:deploy` is an alias for `mise run deploy`.)
-
-On every deploy, `deploy/deploy-hub.sh`:
-1. Enables required APIs, including `youtube.googleapis.com` and `firestore.googleapis.com`.
-2. Checks that the `(default)` Firestore database exists and ensures the Artifact Registry repository exists.
-3. Builds [`Dockerfile`](../Dockerfile) (compiling `web/` and `./cmd/server`) via Cloud Build.
-4. Auto-ensures a persistent 32-byte hex AES-GCM encryption key secret (`stream-cab-encryption-key`) in Secret Manager—created **once** if missing and **never overwritten**—and binds `ENCRYPTION_KEY_HEX` to Cloud Run.
-5. Syncs `HUB_GOOGLE_CLIENT_ID` / `HUB_GOOGLE_CLIENT_SECRET` to Secret Manager (`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`).
-6. If R2 secrets are configured, syncs `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` to Secret Manager and sets `R2_ACCOUNT_ID` and `R2_BUCKET`.
-7. Deploys Cloud Run with `STORE_BACKEND=firestore`, `GCP_PROJECT_ID`, `PUBLIC_BASE_URL`, and `GITHUB_REPO`. It allows one instance, because cab tunnels are held in memory, and a 60-minute request timeout, the Cloud Run maximum. A connected tunnel keeps that instance active and billed.
-8. Verifies public invoker access (`allUsers` → `roles/run.invoker`), alerting if a Google Workspace org policy blocks it.
-9. Checks/creates the Cloud Run domain mapping (when `HUB_BASE_URL` is a custom domain) and auto-syncs Cloudflare DNS records in **DNS Only** mode if `HUB_CLOUDFLARE_API_TOKEN` is set.
-10. Prints the exact OAuth Authorized redirect URI (`<PUBLIC_BASE_URL>/auth/google/callback`) and first-time bootstrap instructions.
+(`mise run vps:deploy` is an alias for `mise run deploy`.)
 
 ### Bootstrapping Your First Super-Admin
 
@@ -154,26 +143,14 @@ Super-admins are stored directly in the database (Firestore `platform_config/sin
 
 1. After your first deploy, run:
    ```bash
-   mise run hub:bootstrap-code
+   mise run vps:bootstrap-code
    ```
    (When running locally, check stdout from `mise run dev`.)
 2. Copy the printed `SA-XXXX-XXXX` bootstrap invite code.
-3. Visit `https://example.com/super-admin` (or your `*.run.app/super-admin` URL) and sign in with Google (`openid` only).
+3. Visit `https://example.com/super-admin` and sign in with Google (`openid` only).
 4. Enter the code under **Claim Super-Admin Access**.
 
-Once redeemed, the bootstrap code (and any other unredeemed system bootstrap code from concurrent cold starts) is immediately invalidated. On `/super-admin`, the **Super-Admins** section mints one-time `SA-` invite codes to add co-super-admins (redeemed under **Claim Super-Admin Access** on the same page) and removes super-admins (at least one must remain). The **Arcades** section issues one-time `AR-` arcade creation invite codes.
-
-### Automatic Deploys via GitHub Actions
-
-Commit and push `fnox.toml` after running `mise run hub:bootstrap-sa`, and add your `age` private key (`~/.config/fnox/stream-cab-age.txt`) as GitHub Actions secret `FNOX_AGE_KEY`.
-
-Pushes to `main` touching `cmd/server/**`, `internal/**`, `web/**`, `Dockerfile`, `.gcloudignore`, `deploy/*.sh`, `mise.toml`, `fnox.toml`, `go.mod`, `go.sum`, or `.github/workflows/deploy-hub.yml` automatically run tests and redeploy via [`.github/workflows/deploy-hub.yml`](../.github/workflows/deploy-hub.yml) using keyless OIDC Workload Identity Federation.
-
-### Custom Domain & TLS Notes
-
-- **Apex vs subdomain:** Apex domains (e.g., `example.com`) map to Cloud Run `A`/`AAAA` records (`@`); subdomains (e.g., `dvr.example.com`) map to a `CNAME` record (`ghs.googlehosted.com`).
-- **Cloudflare Proxy Status:** Keep records set to **DNS Only (Gray Cloud)** during Google-managed TLS certificate provisioning (typically 5–15 minutes). If you enable Orange Cloud later, set Cloudflare SSL/TLS mode to **Full (strict)**.
-- **Domain verification with a service account:** Creating a brand-new Cloud Run domain mapping requires Google Search Console ownership verification, which a CI service account cannot perform. Run the one-time `gcloud beta run domain-mappings create` command printed by `mise run deploy` using your personal Google account.
+Once redeemed, the bootstrap code (and any other unredeemed system bootstrap code) is immediately invalidated. On `/super-admin`, the **Super-Admins** section mints one-time `SA-` invite codes to add co-super-admins (redeemed under **Claim Super-Admin Access** on the same page) and removes super-admins (at least one must remain). The **Arcades** section issues one-time `AR-` arcade creation invite codes.
 
 ---
 
@@ -226,14 +203,16 @@ To remove the 100-user cap, hide the warning screen, and support YouTube Brand A
 ### Useful Operations
 
 ```bash
-mise run hub:logs          # read the last 100 Cloud Run log lines
+mise run deploy            # build and deploy the committed release to the VPS (`mise run vps:deploy` alias)
+mise run vps:logs          # read the last 100 stream-cab log lines from the VPS
+mise run vps:bootstrap-code # fetch the one-time SA-XXXX-XXXX bootstrap code from VPS logs
 mise run secrets:check     # verify fnox secrets resolve cleanly
 mise run dev               # run cmd/server locally with SQLite + fnox secrets
 ```
 
 ---
 
-## 9. Optional: Run on a VPS
+## 9. Deploy to the VPS
 
 `mise run vps:deploy` builds the committed code, installs it on your own Ubuntu server behind [Caddy](../deploy/vps/Caddyfile.template), and leaves DNS and Cloud Run alone.
 

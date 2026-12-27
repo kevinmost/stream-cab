@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Guided setup for an optional scoped Cloudflare API token used by
-# deploy/deploy-hub.sh to automatically create/update Cloud Run custom domain
-# DNS records (in DNS Only mode) when a domain uses Cloudflare nameservers.
+# deploy/cf-dmarc.sh (`mise run cf:dmarc`) to manage DMARC TXT records
+# when a domain uses Cloudflare nameservers.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -81,4 +81,4 @@ printf '%s' "${CF_TOKEN}" | fnox set HUB_CLOUDFLARE_API_TOKEN
 
 echo ""
 echo "Done! Cloudflare DNS token verified and encrypted in fnox."
-echo "Next step: mise run deploy"
+echo "Next step: mise run cf:dmarc"
