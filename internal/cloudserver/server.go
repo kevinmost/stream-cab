@@ -381,6 +381,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs", s.handleAdminCreateCab)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}", s.handleAdminUpdateCab)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/test-detection", s.handleAdminTestCabDetection)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/restart", s.handleAdminRestartCab)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/game-tags", s.handleAdminSetGameTag)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}/members/{userSub}", s.handleAdminUpdateCabMember)
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/cabs/{cabId}/members/{userSub}", s.handleAdminDeleteCabMember)
@@ -3809,6 +3810,67 @@ func (s *Server) handleAdminTestCabDetection(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusAccepted, map[string]any{"command": cmd})
 }
 
+func (s *Server) handleAdminRestartCab(w http.ResponseWriter, r *http.Request) {
+	arcade, cab, ok := s.authorizeCabAdmin(w, r)
+	if !ok {
+		return
+	}
+	u, _ := s.currentUser(r)
+	now := time.Now().UTC()
+	if !cab.Online(now) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Cab daemon is offline."})
+		return
+	}
+	pending, err := s.store.ListPendingCommandsByCab(r.Context(), cab.ID, now)
+	if err != nil {
+		s.cfg.Logger.Error("ListPendingCommandsByCab failed for restart", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to check pending commands."})
+		return
+	}
+	for _, existing := range pending {
+		if existing.Type == "restart" && existing.Status == cloudstore.CommandPending && (existing.ExpiresAt.IsZero() || !now.After(existing.ExpiresAt)) {
+			s.cfg.Logger.Info("Reusing pending cab daemon restart",
+				"arcade", arcade.Slug,
+				"cab_id", cab.ID,
+				"cmd_id", existing.ID,
+				"requested_by_sub", u.GoogleSub,
+			)
+			if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+				s.cfg.Logger.Warn("TouchCabActivity failed for restart", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+			}
+			writeJSON(w, http.StatusAccepted, map[string]any{"command": existing})
+			return
+		}
+	}
+	cmd := cloudstore.Command{
+		ID:             uuid.NewString(),
+		ArcadeSlug:     arcade.Slug,
+		CabID:          cab.ID,
+		Type:           "restart",
+		RequestedBySub: u.GoogleSub,
+		Status:         cloudstore.CommandPending,
+		StatusDetail:   "Waiting for cab daemon to start restart…",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		ExpiresAt:      now.Add(45 * time.Second),
+	}
+	if err := s.store.CreateCommand(r.Context(), cmd); err != nil {
+		s.cfg.Logger.Error("CreateCommand failed for restart", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue cab restart."})
+		return
+	}
+	s.cfg.Logger.Info("Queued cab daemon restart",
+		"arcade", arcade.Slug,
+		"cab_id", cab.ID,
+		"cmd_id", cmd.ID,
+		"requested_by_sub", u.GoogleSub,
+	)
+	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+		s.cfg.Logger.Warn("TouchCabActivity failed for restart", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"command": cmd})
+}
+
 func (s *Server) handleAdminSetGameTag(w http.ResponseWriter, r *http.Request) {
 	arcade, ok := s.loadArcade(w, r)
 	if !ok {
@@ -4386,9 +4448,12 @@ func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Reques
 		case cloudstore.CommandRunning:
 			detail = "Running command…"
 		case cloudstore.CommandDone:
-			if cmd.Type == "test_detection" {
+			switch cmd.Type {
+			case "test_detection":
 				detail = "Detection test completed."
-			} else {
+			case "restart":
+				detail = "Restart started; the cab daemon should reconnect shortly."
+			default:
 				detail = "Live chunk flushed to timeline."
 			}
 		case cloudstore.CommandFailed:

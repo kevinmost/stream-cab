@@ -99,6 +99,12 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
     - Apart from that switch, the tunnel is independent of the heartbeat, which still carries status and pending work.
     - A tunnel is registered only on the instance that accepted it, and Cloud Run ends it at the service's request timeout, after which the daemon reconnects.
 
+11. **Remote Cab Daemon Restart (`restart` Command):**
+    - Arcade admins can request `POST /api/arcades/{slug}/admin/cabs/{cabId}/restart` (no OBS requirement; 503 if the cab is offline; 45s expiry; reuses an unexpired pending restart instead of queueing duplicates).
+    - **Fail-closed refusal rules:** Because cab PCs are often physically unreachable, any setup failure leaves the daemon running. The daemon checks and claims the restart synchronously under its lock so no new commands, clips, or upload jobs start from the same or later heartbeats. It refuses with active work counts if any other command, clip extraction, or upload job is in progress, or if no restart handler is configured. Running version updates block restart; a failed update in retry cooldown lets only `restart` through.
+    - **Execution order:** Report `running` (server must accept it so the command cannot replay after restart) → prepare restart (on Windows, verify the executable and query the configured Scheduled Task under a 10s timeout, then spawn the detached restart helper; on Unix, verify the executable for `syscall.Exec`) → best-effort report `done` (1s timeout) → exit/re-exec.
+    - **Known limits / accepted risks:** There is no force option, so a hung clip extraction or stuck upload blocks restart until it finishes or fails. On Windows, if the Scheduled Task is disabled or `schtasks /Run` fails after the daemon exits, the cab stays stopped until someone restarts it at the PC.
+
 ## Repo Layout
 
 ```text

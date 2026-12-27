@@ -1312,3 +1312,437 @@ func TestSplitActiveChunkDoesNotMarkUnsupportedWhenNotRecording(t *testing.T) {
 		t.Fatalf("expected splitSupported=true and empty recordingError when not recording, got splitSupported=%v err=%q", d.splitSupported, d.recordingError)
 	}
 }
+
+// restartHarness is a fake server that records command reports, claims and restart steps in order.
+type restartHarness struct {
+	srv    *httptest.Server
+	events chan string
+
+	mu            sync.Mutex
+	heartbeat     map[string]any
+	details       map[string]string // last status_detail per "<cmd id> <status>"
+	rejectRunning bool
+	dropRunning   bool          // close the connection without answering the running report
+	rejectDone    bool          // answer the done report with HTTP 500
+	holdDone      chan struct{} // if non-nil, the done report is not answered until it is closed
+}
+
+func newRestartHarness(t *testing.T) *restartHarness {
+	t.Helper()
+	h := &restartHarness{
+		events:    make(chan string, 64),
+		heartbeat: map[string]any{},
+		details:   map[string]string{},
+	}
+	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/daemon/v1/"), "/")
+		switch {
+		case r.URL.Path == "/daemon/v1/heartbeat":
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(h.heartbeat)
+		case len(parts) == 3 && parts[0] == "commands" && parts[2] == "result":
+			var report struct {
+				Status       string `json:"status"`
+				StatusDetail string `json:"status_detail"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+				t.Errorf("decode command report: %v", err)
+			}
+			h.mu.Lock()
+			h.details[parts[1]+" "+report.Status] = report.StatusDetail
+			reject := h.rejectRunning && report.Status == "running"
+			drop := h.dropRunning && report.Status == "running"
+			failDone := h.rejectDone && report.Status == "done"
+			var hold chan struct{}
+			if report.Status == "done" {
+				hold = h.holdDone
+			}
+			h.mu.Unlock()
+			if reject {
+				w.WriteHeader(http.StatusConflict)
+			}
+			if failDone {
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+			h.events <- parts[1] + " " + report.Status
+			if drop {
+				panic(http.ErrAbortHandler)
+			}
+			if hold != nil {
+				<-hold
+			}
+		case len(parts) == 3 && parts[2] == "claim":
+			// Refusing the claim ends the clip or job without doing any work.
+			w.WriteHeader(http.StatusConflict)
+			h.events <- "claim " + parts[1]
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(h.srv.Close)
+	return h
+}
+
+func (h *restartHarness) newDaemon(cfg Config) *Daemon {
+	cfg.ServerURL = h.srv.URL
+	cfg.CabToken = "tok"
+	cfg.HTTPClient = h.srv.Client()
+	return New(cfg, newFakeOBS(obs.Status{}), nil, nil)
+}
+
+// serve sets the next heartbeat response. Commands are "<id>:<type>".
+func (h *restartHarness) serve(desired string, withMedia bool, commands ...string) {
+	pending := []cloudstore.Command{}
+	for _, spec := range commands {
+		id, kind, _ := strings.Cut(spec, ":")
+		pending = append(pending, cloudstore.Command{ID: id, Type: kind})
+	}
+	heartbeat := map[string]any{"desired_version": desired, "pending_commands": pending}
+	if withMedia {
+		heartbeat["pending_clips"] = []cloudstore.Clip{{ID: "clip-1"}}
+		heartbeat["pending_jobs"] = []cloudstore.Job{{ID: "job-1"}}
+	}
+	h.mu.Lock()
+	h.heartbeat = heartbeat
+	h.mu.Unlock()
+}
+
+func (h *restartHarness) detail(key string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.details[key]
+}
+
+func (h *restartHarness) expect(t *testing.T, want ...string) {
+	t.Helper()
+	for _, event := range want {
+		select {
+		case got := <-h.events:
+			if got != event {
+				t.Fatalf("event = %q, want %q", got, event)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for event %q", event)
+		}
+	}
+}
+
+// expectUnordered waits for events that come from concurrent goroutines.
+func (h *restartHarness) expectUnordered(t *testing.T, want ...string) {
+	t.Helper()
+	remaining := map[string]bool{}
+	for _, event := range want {
+		remaining[event] = true
+	}
+	for len(remaining) > 0 {
+		select {
+		case got := <-h.events:
+			if !remaining[got] {
+				t.Fatalf("unexpected event %q, waiting for %v", got, remaining)
+			}
+			delete(remaining, got)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for events %v", remaining)
+		}
+	}
+}
+
+func pollOnce(t *testing.T, d *Daemon) {
+	t.Helper()
+	if _, err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+}
+
+// activeWork returns the counts of active commands, clips and jobs. Dispatch registers work
+// synchronously, so right after PollOnce this shows everything that heartbeat started.
+func activeWork(d *Daemon) [3]int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return [3]int{len(d.activeCmds), len(d.activeClips), len(d.activeJobs)}
+}
+
+func waitIdle(t *testing.T, d *Daemon) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for activeWork(d) != [3]int{} {
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon still busy: %v", activeWork(d))
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func isUpdating(d *Daemon) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.updating
+}
+
+func TestRestartReportsRunningThenDoneThenFinishesOnce(t *testing.T) {
+	h := newRestartHarness(t)
+	var finishes atomic.Int32
+	d := h.newDaemon(Config{PrepareRestart: func() (func(), error) {
+		h.events <- "prepare"
+		return func() {
+			finishes.Add(1)
+			h.events <- "finish"
+		}, nil
+	}})
+
+	h.serve("", false, "r1:restart")
+	pollOnce(t, d)
+	h.expect(t, "r1 running", "prepare", "r1 done", "finish")
+	waitIdle(t, d)
+	if detail := h.detail("r1 done"); !strings.Contains(detail, "Restart started") {
+		t.Fatalf("done detail = %q", detail)
+	}
+
+	h.serve("", true, "r1:restart", "r2:restart", "s1:split_now")
+	pollOnce(t, d)
+	if work := activeWork(d); work != ([3]int{}) || !isUpdating(d) {
+		t.Fatalf("after successful prepare: work=%v updating=%v, want no work and updating", work, isUpdating(d))
+	}
+	if finishes.Load() != 1 || len(h.events) != 0 {
+		t.Fatalf("finishes=%d extra events=%d", finishes.Load(), len(h.events))
+	}
+}
+
+func TestRestartFinishesWhenDoneReportFails(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hang bool
+	}{
+		{name: "rejected"},
+		{name: "hanging", hang: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRestartHarness(t)
+			if tc.hang {
+				release := make(chan struct{})
+				h.holdDone = release
+				// Registered after the harness, so it runs before the server waits for its handlers.
+				t.Cleanup(func() { close(release) })
+			} else {
+				h.rejectDone = true
+			}
+			var finishes atomic.Int32
+			d := h.newDaemon(Config{PrepareRestart: func() (func(), error) {
+				return func() {
+					finishes.Add(1)
+					h.events <- "finish"
+				}, nil
+			}})
+
+			h.serve("", false, "r1:restart")
+			pollOnce(t, d)
+			h.expect(t, "r1 running", "r1 done", "finish")
+			waitIdle(t, d)
+			if finishes.Load() != 1 || len(h.events) != 0 {
+				t.Fatalf("finishes=%d extra events=%d", finishes.Load(), len(h.events))
+			}
+		})
+	}
+}
+
+func TestPollOnceReportsUnsupportedCommandOnce(t *testing.T) {
+	h := newRestartHarness(t)
+	d := h.newDaemon(Config{})
+
+	h.serve("", false, "x1:no_such_command")
+	pollOnce(t, d)
+	h.expect(t, "x1 failed")
+	waitIdle(t, d)
+	if isUpdating(d) || len(h.events) != 0 {
+		t.Fatalf("updating=%v extra events=%d", isUpdating(d), len(h.events))
+	}
+}
+
+func TestPollOnceIgnoresRestartThatIsAlreadyActive(t *testing.T) {
+	h := newRestartHarness(t)
+	d := h.newDaemon(Config{PrepareRestart: func() (func(), error) {
+		t.Error("prepare must not be called")
+		return nil, errors.New("unexpected prepare")
+	}})
+	d.activeCmds["r1"] = struct{}{}
+
+	h.serve("", false, "r1:restart")
+	pollOnce(t, d)
+	// A duplicate dispatch would report from its own goroutine, so allow it time to arrive.
+	select {
+	case event := <-h.events:
+		t.Fatalf("unexpected event %q", event)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if work := activeWork(d); work != ([3]int{1, 0, 0}) || isUpdating(d) {
+		t.Fatalf("work=%v updating=%v, want only the existing restart and not updating", work, isUpdating(d))
+	}
+}
+
+func TestRestartBlocksOtherWorkUntilPrepareFails(t *testing.T) {
+	h := newRestartHarness(t)
+	release := make(chan struct{})
+	d := h.newDaemon(Config{PrepareRestart: func() (func(), error) {
+		h.events <- "prepare"
+		<-release
+		return nil, errors.New("task not found")
+	}})
+
+	h.serve("", true, "r1:restart", "r2:restart", "s1:split_now")
+	pollOnce(t, d)
+	if work := activeWork(d); work != ([3]int{1, 0, 0}) {
+		t.Fatalf("active work = %v, want only the restart", work)
+	}
+	h.expect(t, "r1 running", "prepare")
+
+	h.serve("", true, "r1:restart", "r2:restart")
+	pollOnce(t, d)
+	if work := activeWork(d); work != ([3]int{1, 0, 0}) {
+		t.Fatalf("second restart changed active work: %v", work)
+	}
+
+	close(release)
+	h.expect(t, "r1 failed")
+	waitIdle(t, d)
+	if detail := h.detail("r1 failed"); !strings.Contains(detail, "task not found") {
+		t.Fatalf("failed detail = %q", detail)
+	}
+	if isUpdating(d) || len(h.events) != 0 {
+		t.Fatalf("updating=%v extra events=%d", isUpdating(d), len(h.events))
+	}
+
+	h.serve("", true)
+	pollOnce(t, d)
+	h.expectUnordered(t, "claim clip-1", "claim job-1")
+	waitIdle(t, d)
+}
+
+func TestRestartThatCannotProceedLeavesDaemonRunning(t *testing.T) {
+	workingPrepare := func() (func(), error) {
+		return func() { t.Error("finish must not be called") }, nil
+	}
+	unreachablePrepare := func() (func(), error) {
+		t.Error("prepare must not be called")
+		return nil, errors.New("unexpected prepare")
+	}
+	cases := []struct {
+		name          string
+		rejectRunning bool
+		dropRunning   bool
+		prepare       func() (func(), error)
+		busy          string
+		events        []string
+		wantDetail    string
+	}{
+		{name: "rejected running report", rejectRunning: true, prepare: workingPrepare, events: []string{"r1 running"}},
+		{name: "connection dropped on running report", dropRunning: true, prepare: unreachablePrepare, events: []string{"r1 running"}},
+		{
+			name:       "prepare error",
+			prepare:    func() (func(), error) { return nil, errors.New("no executable") },
+			events:     []string{"r1 running", "r1 failed"},
+			wantDetail: "no executable",
+		},
+		{name: "nil PrepareRestart", events: []string{"r1 failed"}, wantDetail: "cannot restart"},
+		{name: "active command", prepare: workingPrepare, busy: "command", events: []string{"r1 failed"}, wantDetail: "active commands: 1, clips: 0, upload jobs: 0"},
+		{name: "active clip", prepare: workingPrepare, busy: "clip", events: []string{"r1 failed"}, wantDetail: "active commands: 0, clips: 1, upload jobs: 0"},
+		{name: "active job", prepare: workingPrepare, busy: "job", events: []string{"r1 failed"}, wantDetail: "active commands: 0, clips: 0, upload jobs: 1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRestartHarness(t)
+			h.rejectRunning = tc.rejectRunning
+			h.dropRunning = tc.dropRunning
+			d := h.newDaemon(Config{PrepareRestart: tc.prepare})
+			busy := map[string]map[string]struct{}{"command": d.activeCmds, "clip": d.activeClips, "job": d.activeJobs}[tc.busy]
+			if busy != nil {
+				busy["busy-1"] = struct{}{}
+			}
+
+			h.serve("", false, "r1:restart")
+			pollOnce(t, d)
+			h.expect(t, tc.events...)
+			d.mu.Lock()
+			delete(busy, "busy-1")
+			d.mu.Unlock()
+			waitIdle(t, d)
+
+			if detail := h.detail("r1 failed"); !strings.Contains(detail, tc.wantDetail) {
+				t.Fatalf("failed detail = %q, want %q", detail, tc.wantDetail)
+			}
+			if isUpdating(d) || len(h.events) != 0 {
+				t.Fatalf("updating=%v extra events=%d", isUpdating(d), len(h.events))
+			}
+			h.serve("", true)
+			pollOnce(t, d)
+			h.expectUnordered(t, "claim clip-1", "claim job-1")
+			waitIdle(t, d)
+		})
+	}
+}
+
+func TestRestartDispatchDuringVersionUpdate(t *testing.T) {
+	prepareFails := func(h *restartHarness) func() (func(), error) {
+		return func() (func(), error) {
+			h.events <- "prepare"
+			return nil, errors.New("not now")
+		}
+	}
+
+	t.Run("failed update cooldown allows only restart", func(t *testing.T) {
+		h := newRestartHarness(t)
+		d := h.newDaemon(Config{
+			DaemonVersion:  "v0.5.0",
+			PrepareRestart: prepareFails(h),
+			ApplyUpdate: func(context.Context, string, string) error {
+				t.Error("update must not run during cooldown")
+				return nil
+			},
+		})
+		d.nextUpdateAttempt = time.Now().Add(time.Hour)
+
+		// split_now comes first: had it been dispatched, the restart would be refused as busy.
+		h.serve("v0.6.0", true, "s1:split_now", "r1:restart")
+		pollOnce(t, d)
+		if work := activeWork(d); work[1] != 0 || work[2] != 0 {
+			t.Fatalf("clips and jobs dispatched during cooldown: %v", work)
+		}
+		h.expect(t, "r1 running", "prepare", "r1 failed")
+		waitIdle(t, d)
+		if len(h.events) != 0 {
+			t.Fatalf("extra events = %d", len(h.events))
+		}
+	})
+
+	t.Run("running update blocks everything", func(t *testing.T) {
+		h := newRestartHarness(t)
+		release := make(chan struct{})
+		updated := make(chan struct{})
+		d := h.newDaemon(Config{
+			DaemonVersion:  "v0.5.0",
+			PrepareRestart: prepareFails(h),
+			ApplyUpdate: func(context.Context, string, string) error {
+				<-release
+				return nil
+			},
+			OnUpdated: func(string) { close(updated) },
+		})
+
+		h.serve("v0.6.0", true, "r1:restart", "s1:split_now")
+		for range 2 {
+			pollOnce(t, d)
+			if work := activeWork(d); work != ([3]int{}) || !isUpdating(d) {
+				t.Fatalf("during update: work=%v updating=%v", work, isUpdating(d))
+			}
+		}
+		close(release)
+		select {
+		case <-updated:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the update to finish")
+		}
+		if len(h.events) != 0 {
+			t.Fatalf("events during update = %d", len(h.events))
+		}
+	})
+}

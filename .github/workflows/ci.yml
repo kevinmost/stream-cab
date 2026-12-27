@@ -51,3 +51,17 @@ jobs:
         run: |
           GOOS=linux GOARCH=amd64 go build -o /tmp/server ./cmd/server
           GOOS=windows GOARCH=amd64 go build -o /tmp/stream-cab-daemon-windows-amd64.exe ./cmd/daemon
+
+  test-windows-daemon:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Test Windows daemon restart
+        env:
+          STREAM_CAB_RUN_WINDOWS_RESTART_E2E: "1"
+        run: go test -v -count=1 ./cmd/daemon
