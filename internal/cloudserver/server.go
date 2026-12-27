@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -51,6 +52,8 @@ const (
 	oauthStateTTL          = 10 * time.Minute
 	splitCooldown          = 15 * time.Second
 	clipRetention          = 24 * time.Hour
+	staleUploadRetryAfter  = 15 * time.Minute
+	maxClipTitleRunes      = 100
 	inviteTTL              = 14 * 24 * time.Hour
 	maxTimelineHLSSegments = 10000
 	timelineCacheTTL       = 2 * time.Second
@@ -2743,6 +2746,20 @@ func parseRFC3339Flexible(raw string) (time.Time, error) {
 	return time.Parse(time.RFC3339Nano, s)
 }
 
+func validateClipTitle(raw string) (string, error) {
+	title := strings.TrimSpace(raw)
+	if title == "" {
+		return "", errors.New("Title is required.")
+	}
+	if strings.ContainsAny(title, "<>") {
+		return "", errors.New("Title cannot contain '<' or '>' characters.")
+	}
+	if utf8.RuneCountInString(title) > maxClipTitleRunes {
+		return "", errors.New("Title must be 100 characters or fewer.")
+	}
+	return title, nil
+}
+
 func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 	authRes := s.authorizeCabAccess(r)
 	if authRes.statusCode != http.StatusOK {
@@ -2780,15 +2797,16 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		title = fmt.Sprintf("%s — %s",
+	rawTitle := strings.TrimSpace(req.Title)
+	if rawTitle == "" {
+		rawTitle = fmt.Sprintf("%s — %s",
 			s.arcadeTitlePrefix(authRes.arcade),
 			start.In(s.arcadeLocation(authRes.arcade)).Format("2006-01-02 3:04 PM"),
 		)
 	}
-	if len([]rune(title)) > 120 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Clip title must be 120 characters or fewer."})
+	title, err := validateClipTitle(rawTitle)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 
@@ -2907,12 +2925,13 @@ func (s *Server) handleUploadClip(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		title = clip.Title
+	rawTitle := strings.TrimSpace(req.Title)
+	if rawTitle == "" {
+		rawTitle = clip.Title
 	}
-	if len([]rune(title)) > 120 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Title must be 120 characters or fewer."})
+	title, err := validateClipTitle(rawTitle)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 
@@ -2982,8 +3001,10 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Upload job not found."})
 		return
 	}
-	if job.Status != cloudstore.JobStatusFailed {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Only failed jobs can be retried."})
+	now := time.Now().UTC()
+	isStaleUploading := job.Status == cloudstore.JobStatusUploading && !job.UpdatedAt.IsZero() && now.Sub(job.UpdatedAt) > staleUploadRetryAfter
+	if job.Status != cloudstore.JobStatusFailed && !isStaleUploading {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Only failed jobs or stalled uploads (inactive for over 15 minutes) can be retried."})
 		return
 	}
 	if !s.oauthConfigured() {
@@ -4518,6 +4539,16 @@ func (s *Server) handleDaemonClipProgress(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if req.Status == cloudstore.ClipStatusQueued {
+		if clip.Status == cloudstore.ClipStatusReady || clip.Status == cloudstore.ClipStatusFailed {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "Cannot requeue a completed or failed clip."})
+			return
+		}
+		if clip.Status == cloudstore.ClipStatusExtracting || clip.Status == cloudstore.ClipStatusUploading {
+			clip.BytesUploaded = 0
+			clip.ErrorMessage = ""
+		}
+	}
 	if req.Status != "" {
 		clip.Status = req.Status
 	}

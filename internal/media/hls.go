@@ -61,20 +61,24 @@ type HLSManager struct {
 	discSeqBase       int64
 	playlistEpoch     int64
 	publishedHead     time.Time
+	lastPublishedIDs  []string
+	lastPublishedGens []string
 	liveGen           string
 	liveStartTime     time.Time
 	livePath          string
 }
 
 type hlsPersistedState struct {
-	Segments         []HLSSegment         `json:"segments"`
-	BackfilledChunks []string             `json:"backfilled_chunks,omitempty"`
-	BackfilledGens   map[string]string    `json:"backfilled_gens,omitempty"`
-	LiveAnchors      map[string]time.Time `json:"live_anchors,omitempty"`
-	MediaSeqBase     int64                `json:"media_seq_base,omitempty"`
-	DiscSeqBase      int64                `json:"disc_seq_base,omitempty"`
-	PlaylistEpoch    int64                `json:"playlist_epoch,omitempty"`
-	PublishedHead    time.Time            `json:"published_head,omitempty"`
+	Segments          []HLSSegment         `json:"segments"`
+	BackfilledChunks  []string             `json:"backfilled_chunks,omitempty"`
+	BackfilledGens    map[string]string    `json:"backfilled_gens,omitempty"`
+	LiveAnchors       map[string]time.Time `json:"live_anchors,omitempty"`
+	MediaSeqBase      int64                `json:"media_seq_base,omitempty"`
+	DiscSeqBase       int64                `json:"disc_seq_base,omitempty"`
+	PlaylistEpoch     int64                `json:"playlist_epoch,omitempty"`
+	PublishedHead     time.Time            `json:"published_head,omitempty"`
+	LastPublishedIDs  []string             `json:"last_published_ids,omitempty"`
+	LastPublishedGens []string             `json:"last_published_gens,omitempty"`
 }
 
 // NewHLSManager creates an HLSManager backed by dvr.HLSDir() and loads any persisted state.
@@ -86,7 +90,7 @@ func NewHLSManager(dvr *DVRManager) *HLSManager {
 		backfillFailUntil: make(map[string]time.Time),
 		liveAnchors:       make(map[string]time.Time),
 		liveAnchorPaths:   make(map[string]string),
-		playlistEpoch:     1,
+		playlistEpoch:     time.Now().UTC().Unix(),
 	}
 	h.loadState()
 	return h
@@ -154,38 +158,142 @@ func publishedSlice(segs []HLSSegment, publishedHead time.Time) []HLSSegment {
 	return out
 }
 
-// advancePlaylistSeq calculates how many published segments and discontinuity transitions
-// rolled off the front when transitioning from prevPub to keptPub (both sorted oldest to newest).
-func advancePlaylistSeq(prevPub, keptPub []HLSSegment) (droppedSegs, droppedDisc int64) {
-	if len(prevPub) == 0 || len(keptPub) == len(prevPub) {
-		return 0, 0
+func countDiscontinuities(gens []string) int64 {
+	var n int64
+	for i := 1; i < len(gens); i++ {
+		if gens[i] != gens[i-1] {
+			n++
+		}
 	}
-	droppedSegs = int64(len(prevPub) - len(keptPub))
-	if len(keptPub) == 0 {
-		for i := 1; i < len(prevPub); i++ {
-			if prevPub[i].Generation != prevPub[i-1].Generation {
-				droppedDisc++
+	return n
+}
+
+func (h *HLSManager) pruneExpiredLocked(cutoff time.Time) (changed bool, refFiles map[string]bool) {
+	sortHLSSegments(h.segments)
+	kept := make([]HLSSegment, 0, len(h.segments))
+	keptGens := make(map[string]bool, len(h.segments))
+	refFiles = make(map[string]bool, len(h.segments)*2)
+	for _, seg := range h.segments {
+		end := seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second)))
+		if end.Before(cutoff) {
+			continue
+		}
+		kept = append(kept, seg)
+		keptGens[seg.Generation] = true
+		refFiles[seg.InitFile] = true
+		refFiles[seg.MediaFile] = true
+	}
+	if len(kept) != len(h.segments) {
+		recomputeDiscontinuities(kept)
+		h.segments = kept
+		for cid, gen := range h.backfilledGens {
+			if !keptGens[gen] {
+				delete(h.backfilledGens, cid)
+				delete(h.backfilledChunks, cid)
 			}
 		}
-		return droppedSegs, droppedDisc
+		changed = true
 	}
-	keptIDs := make(map[string]struct{}, len(keptPub))
-	for _, s := range keptPub {
-		keptIDs[s.ID] = struct{}{}
+	return changed, refFiles
+}
+
+// reconcilePublishedLocked reconciles the candidate visible playlist slice against the
+// last published ID/generation sequence. Valid drop-from-front + append-at-end transitions
+// advance mediaSeqBase and discSeqBase monotonically; any other edit bumps playlistEpoch
+// while keeping sequence numbers strictly increasing across epochs.
+func (h *HLSManager) reconcilePublishedLocked(cand []HLSSegment) (changed bool) {
+	candIDs := make([]string, len(cand))
+	candGens := make([]string, len(cand))
+	for i, seg := range cand {
+		candIDs[i] = seg.ID
+		candGens[i] = seg.Generation
 	}
-	firstKeptIdx := len(prevPub)
-	for i, s := range prevPub {
-		if _, ok := keptIDs[s.ID]; ok {
-			firstKeptIdx = i
+
+	if len(h.lastPublishedIDs) == 0 {
+		if h.playlistEpoch <= 0 {
+			h.playlistEpoch = time.Now().UTC().Unix()
+			changed = true
+		}
+		if len(candIDs) > 0 {
+			h.publishedHead = cand[0].StartTime
+			h.lastPublishedIDs = candIDs
+			h.lastPublishedGens = candGens
+			changed = true
+		}
+		return changed
+	}
+
+	prevIDs := h.lastPublishedIDs
+	prevGens := h.lastPublishedGens
+
+	valid := false
+	dropped := 0
+	if len(candIDs) == 0 {
+		valid = true
+		dropped = len(prevIDs)
+	} else {
+		for d := 0; d < len(prevIDs); d++ {
+			if prevIDs[d] != candIDs[0] {
+				continue
+			}
+			rem := len(prevIDs) - d
+			if rem <= len(candIDs) {
+				match := true
+				for k := 0; k < rem; k++ {
+					if prevIDs[d+k] != candIDs[k] {
+						match = false
+						break
+					}
+				}
+				if match {
+					valid = true
+					dropped = d
+				}
+			}
 			break
 		}
 	}
-	for i := 1; i <= firstKeptIdx && i < len(prevPub); i++ {
-		if prevPub[i].Generation != prevPub[i-1].Generation {
-			droppedDisc++
+
+	if valid {
+		if dropped > 0 {
+			h.mediaSeqBase += int64(dropped)
+			maxIdx := dropped
+			if len(prevGens)-1 < maxIdx {
+				maxIdx = len(prevGens) - 1
+			}
+			for k := 1; k <= maxIdx; k++ {
+				if prevGens[k] != prevGens[k-1] {
+					h.discSeqBase++
+				}
+			}
+			if dropped == len(prevGens) && len(prevGens) > 0 && len(candGens) > 0 && candGens[0] != prevGens[len(prevGens)-1] {
+				h.discSeqBase++
+			}
 		}
+		if len(cand) > 0 {
+			h.publishedHead = cand[0].StartTime
+		}
+		if dropped > 0 || len(candIDs) != len(prevIDs) {
+			changed = true
+		}
+		h.lastPublishedIDs = candIDs
+		h.lastPublishedGens = candGens
+		return changed
 	}
-	return droppedSegs, droppedDisc
+
+	if h.playlistEpoch <= 0 {
+		h.playlistEpoch = time.Now().UTC().Unix()
+	} else {
+		h.playlistEpoch++
+	}
+	h.mediaSeqBase += int64(len(prevIDs)) + 1
+	h.discSeqBase += countDiscontinuities(prevGens) + 1
+	if len(cand) > 0 {
+		h.publishedHead = cand[0].StartTime
+	}
+	h.lastPublishedIDs = candIDs
+	h.lastPublishedGens = candGens
+	return true
 }
 
 func (h *HLSManager) loadState() {
@@ -206,12 +314,14 @@ func (h *HLSManager) loadState() {
 	if st.PlaylistEpoch > 0 {
 		h.playlistEpoch = st.PlaylistEpoch
 	} else {
-		h.playlistEpoch = 1
+		h.playlistEpoch = time.Now().UTC().Unix()
 	}
 	h.publishedHead = st.PublishedHead.UTC()
 	if st.PublishedHead.IsZero() {
 		h.publishedHead = time.Time{}
 	}
+	h.lastPublishedIDs = append([]string(nil), st.LastPublishedIDs...)
+	h.lastPublishedGens = append([]string(nil), st.LastPublishedGens...)
 	for k, v := range st.LiveAnchors {
 		norm := normalizeTrackKey(k)
 		if norm != "" && !v.IsZero() {
@@ -220,7 +330,6 @@ func (h *HLSManager) loadState() {
 	}
 
 	sortHLSSegments(st.Segments)
-	prevPub := publishedSlice(st.Segments, h.publishedHead)
 
 	dir := h.dvr.HLSDir()
 	cutoff := time.Now().UTC().Add(-h.dvr.Retention())
@@ -238,25 +347,7 @@ func (h *HLSManager) loadState() {
 		kept = append(kept, seg)
 	}
 
-	stateChanged := false
-	if !h.publishedHead.IsZero() {
-		keptPub := publishedSlice(kept, h.publishedHead)
-		droppedSegs, droppedDisc := advancePlaylistSeq(prevPub, keptPub)
-		if droppedSegs > 0 || droppedDisc > 0 {
-			h.mediaSeqBase += droppedSegs
-			h.discSeqBase += droppedDisc
-			stateChanged = true
-		}
-		if len(keptPub) > 0 && keptPub[0].StartTime.After(h.publishedHead) {
-			h.publishedHead = keptPub[0].StartTime
-			stateChanged = true
-		}
-	}
-
-	kept, deduped := dedupeOverlappingSegments(kept)
-	if deduped {
-		stateChanged = true
-	}
+	kept, stateChanged := dedupeOverlappingSegments(kept)
 	sortHLSSegments(kept)
 	recomputeDiscontinuities(kept)
 
@@ -360,7 +451,7 @@ func dedupeOverlappingSegments(segs []HLSSegment) ([]HLSSegment, bool) {
 			}
 			overlap := ovEnd.Sub(ovStart).Seconds()
 			if overlap > 0 {
-				sameSource := cand.sourcePath != "" && acc.sourcePath != "" && cand.sourcePath == acc.sourcePath
+				sameSource := SamePath(cand.sourcePath, acc.sourcePath)
 				minDur := candDur
 				if accDur := acc.end.Sub(acc.start).Seconds(); accDur < minDur {
 					minDur = accDur
@@ -419,26 +510,52 @@ func (h *HLSManager) saveStateLocked() {
 	}
 	epoch := h.playlistEpoch
 	if epoch <= 0 {
-		epoch = 1
+		epoch = time.Now().UTC().Unix()
+		h.playlistEpoch = epoch
+	}
+	var lastIDs, lastGens []string
+	if len(h.lastPublishedIDs) > 0 {
+		lastIDs = append([]string(nil), h.lastPublishedIDs...)
+	}
+	if len(h.lastPublishedGens) > 0 {
+		lastGens = append([]string(nil), h.lastPublishedGens...)
 	}
 	raw, err := json.Marshal(hlsPersistedState{
-		Segments:         h.segments,
-		BackfilledChunks: chunkIDs,
-		BackfilledGens:   bfGens,
-		LiveAnchors:      anchors,
-		MediaSeqBase:     h.mediaSeqBase,
-		DiscSeqBase:      h.discSeqBase,
-		PlaylistEpoch:    epoch,
-		PublishedHead:    h.publishedHead,
+		Segments:          h.segments,
+		BackfilledChunks:  chunkIDs,
+		BackfilledGens:    bfGens,
+		LiveAnchors:       anchors,
+		MediaSeqBase:      h.mediaSeqBase,
+		DiscSeqBase:       h.discSeqBase,
+		PlaylistEpoch:     epoch,
+		PublishedHead:     h.publishedHead,
+		LastPublishedIDs:  lastIDs,
+		LastPublishedGens: lastGens,
 	})
 	if err != nil {
 		return
 	}
 	tmp := p + ".tmp"
-	if os.WriteFile(tmp, raw, 0o644) == nil {
-		if os.Rename(tmp, p) != nil {
-			_ = os.Remove(tmp)
-		}
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if os.Rename(tmp, p) != nil {
+		_ = os.Remove(tmp)
 	}
 }
 
@@ -468,41 +585,37 @@ func (h *HLSManager) Segments() []HLSSegment {
 func (h *HLSManager) PlaylistSnapshot() (segs []HLSSegment, mediaSeq int64, discSeq int64, epoch int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	retained := h.retainedSegmentsLocked()
-	if h.playlistEpoch <= 0 {
-		h.playlistEpoch = 1
+	pruned, _ := h.pruneExpiredLocked(time.Now().UTC().Add(-h.dvr.Retention()))
+	var cand []HLSSegment
+	if h.publishedHead.IsZero() {
+		cand = append([]HLSSegment(nil), h.segments...)
+	} else {
+		cand = publishedSlice(h.segments, h.publishedHead)
 	}
-	if h.publishedHead.IsZero() && len(retained) > 0 {
-		h.publishedHead = retained[0].StartTime
+	reconciled := h.reconcilePublishedLocked(cand)
+	recomputeDiscontinuities(cand)
+	if pruned || reconciled {
 		h.saveStateLocked()
 	}
-	visible := publishedSlice(retained, h.publishedHead)
-	recomputeDiscontinuities(visible)
-	return visible, h.mediaSeqBase, h.discSeqBase, h.playlistEpoch
+	return cand, h.mediaSeqBase, h.discSeqBase, h.playlistEpoch
 }
 
 // UnlockBackfillWindow reveals older retained segments that completed background backfill before
-// the current publishedHead by advancing playlistEpoch and resetting sequence bases to 0.
+// the current publishedHead by advancing playlistEpoch while keeping sequence numbers strictly increasing.
 func (h *HLSManager) UnlockBackfillWindow() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	retained := h.retainedSegmentsLocked()
-	if len(retained) == 0 || h.publishedHead.IsZero() {
-		return false
+	pruned, _ := h.pruneExpiredLocked(time.Now().UTC().Add(-h.dvr.Retention()))
+	if len(h.segments) > 0 && !h.publishedHead.IsZero() && h.segments[0].StartTime.Before(h.publishedHead) {
+		h.publishedHead = h.segments[0].StartTime
+		h.reconcilePublishedLocked(h.segments)
+		h.saveStateLocked()
+		return true
 	}
-	if !retained[0].StartTime.Before(h.publishedHead) {
-		return false
+	if pruned {
+		h.saveStateLocked()
 	}
-	h.publishedHead = retained[0].StartTime
-	if h.playlistEpoch <= 0 {
-		h.playlistEpoch = 1
-	} else {
-		h.playlistEpoch++
-	}
-	h.mediaSeqBase = 0
-	h.discSeqBase = 0
-	h.saveStateLocked()
-	return true
+	return false
 }
 
 // LiveRecordingInfo returns the currently tailed active recording path and its observed start time.
@@ -524,45 +637,9 @@ func (h *HLSManager) Prune() int {
 		ts         time.Time
 	}
 	h.mu.Lock()
-	cutoff := time.Now().UTC().Add(-h.dvr.Retention())
-	sortHLSSegments(h.segments)
-	prevPub := publishedSlice(h.segments, h.publishedHead)
-	kept := make([]HLSSegment, 0, len(h.segments))
-	keptGens := make(map[string]bool)
-	refFiles := make(map[string]bool)
+	stateChanged, refFiles := h.pruneExpiredLocked(time.Now().UTC().Add(-h.dvr.Retention()))
 	liveGen := h.liveGen
 	activeNorm := normalizeTrackKey(h.livePath)
-	for _, seg := range h.segments {
-		end := seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second)))
-		if end.Before(cutoff) {
-			continue
-		}
-		kept = append(kept, seg)
-		keptGens[seg.Generation] = true
-		refFiles[seg.InitFile] = true
-		refFiles[seg.MediaFile] = true
-	}
-	stateChanged := false
-	if len(kept) != len(h.segments) {
-		if !h.publishedHead.IsZero() {
-			keptPub := publishedSlice(kept, h.publishedHead)
-			droppedSegs, droppedDisc := advancePlaylistSeq(prevPub, keptPub)
-			h.mediaSeqBase += droppedSegs
-			h.discSeqBase += droppedDisc
-			if len(keptPub) > 0 && keptPub[0].StartTime.After(h.publishedHead) {
-				h.publishedHead = keptPub[0].StartTime
-			}
-		}
-		recomputeDiscontinuities(kept)
-		h.segments = kept
-		for cid, gen := range h.backfilledGens {
-			if !keptGens[gen] {
-				delete(h.backfilledGens, cid)
-				delete(h.backfilledChunks, cid)
-			}
-		}
-		stateChanged = true
-	}
 	anchorsToCheck := make([]anchorEntry, 0, len(h.liveAnchors))
 	for k, ts := range h.liveAnchors {
 		if k == activeNorm {
@@ -673,6 +750,7 @@ func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowB
 	}
 
 	now := time.Now()
+	cutoff := now.UTC().Add(-h.dvr.Retention())
 	attempted := 0
 	for i := len(chunks) - 1; i >= 0; i-- {
 		ch := chunks[i]
@@ -681,6 +759,9 @@ func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowB
 		}
 		// Never backfill an unfinalized recording whose duration header has not been written yet.
 		if ch.DurationSec <= 0 || ch.StartTime.IsZero() || !ch.EndTime.After(ch.StartTime) {
+			continue
+		}
+		if ch.StartTime.Before(cutoff) || ch.EndTime.Before(cutoff) {
 			continue
 		}
 		h.mu.Lock()
@@ -772,10 +853,15 @@ func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowB
 			newSegs[idx].SourcePath = sourceNorm
 		}
 
+		chunkEnd := ch.EndTime.UTC()
+		if !chunkEnd.After(baseStart) {
+			chunkEnd = baseStart.Add(time.Duration(ch.DurationSec * float64(time.Second)))
+		}
 		h.mu.Lock()
 		delete(h.backfillFailUntil, ch.ID)
 		h.backfilledChunks[ch.ID] = true
 		h.backfilledGens[ch.ID] = gen
+		h.replaceLiveSegmentsForChunkLocked(inputPath, baseStart, chunkEnd)
 		h.mergeSegmentsLocked(newSegs)
 		h.saveStateLocked()
 		h.mu.Unlock()
@@ -784,9 +870,39 @@ func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowB
 	return added, remaining
 }
 
+func (h *HLSManager) replaceLiveSegmentsForChunkLocked(inputPath string, start, end time.Time) int {
+	kept := make([]HLSSegment, 0, len(h.segments))
+	removed := 0
+	for _, seg := range h.segments {
+		if strings.HasPrefix(seg.Generation, "l") {
+			sameSrc := SamePath(seg.SourcePath, inputPath)
+			segEnd := seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second)))
+			overlaps := !start.IsZero() && end.After(start) && segEnd.After(start) && seg.StartTime.Before(end)
+			if sameSrc || overlaps {
+				removed++
+				continue
+			}
+		}
+		kept = append(kept, seg)
+	}
+	if removed > 0 {
+		sortHLSSegments(kept)
+		recomputeDiscontinuities(kept)
+		h.segments = kept
+	}
+	return removed
+}
+
 func (h *HLSManager) rangeCoveredLocked(start, end time.Time) bool {
 	if start.IsZero() || end.IsZero() || !end.After(start) {
 		return false
+	}
+	cutoff := time.Now().UTC().Add(-h.dvr.Retention())
+	if start.Before(cutoff) {
+		start = cutoff
+	}
+	if !end.After(start) {
+		return true
 	}
 	totalDur := end.Sub(start).Seconds()
 	if totalDur <= 0 {
@@ -858,6 +974,21 @@ func parseOBSFilenameTime(name string, now time.Time) (time.Time, bool) {
 	return utc, true
 }
 
+func disambiguateOBSStartTime(parsed, birth time.Time) time.Time {
+	if birth.IsZero() || birth.Year() < 2000 {
+		return parsed
+	}
+	bUTC := birth.UTC()
+	diff := parsed.Sub(bUTC)
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff >= 55*time.Minute && diff <= 65*time.Minute {
+		return bUTC
+	}
+	return parsed
+}
+
 func (h *HLSManager) resolveLiveStartAnchor(ctx context.Context, activePath string, info os.FileInfo) time.Time {
 	normPath := normalizeTrackKey(activePath)
 	h.mu.Lock()
@@ -871,6 +1002,9 @@ func (h *HLSManager) resolveLiveStartAnchor(ctx context.Context, activePath stri
 	var anchor time.Time
 	if fnTime, ok := parseOBSFilenameTime(activePath, now); ok {
 		anchor = fnTime
+		if bt, bOK := fileBirthTime(info); bOK {
+			anchor = disambiguateOBSStartTime(anchor, bt)
+		}
 	} else {
 		var probed float64
 		if h.dvr.ffprobePath != "" {
@@ -904,14 +1038,13 @@ func (h *HLSManager) resolveLiveStartAnchor(ctx context.Context, activePath stri
 }
 
 func (h *HLSManager) removeLiveSegmentsForSourceLocked(normPath string) int {
-	if normPath == "" {
+	if strings.TrimSpace(normPath) == "" {
 		return 0
 	}
-	prevPub := publishedSlice(h.segments, h.publishedHead)
 	kept := make([]HLSSegment, 0, len(h.segments))
 	removed := 0
 	for _, seg := range h.segments {
-		if strings.HasPrefix(seg.Generation, "l") && normalizeTrackKey(seg.SourcePath) == normPath {
+		if strings.HasPrefix(seg.Generation, "l") && SamePath(seg.SourcePath, normPath) {
 			removed++
 			continue
 		}
@@ -919,12 +1052,6 @@ func (h *HLSManager) removeLiveSegmentsForSourceLocked(normPath string) int {
 	}
 	if removed == 0 {
 		return 0
-	}
-	if !h.publishedHead.IsZero() {
-		keptPub := publishedSlice(kept, h.publishedHead)
-		droppedSegs, droppedDisc := advancePlaylistSeq(prevPub, keptPub)
-		h.mediaSeqBase += droppedSegs
-		h.discSeqBase += droppedDisc
 	}
 	sortHLSSegments(kept)
 	recomputeDiscontinuities(kept)

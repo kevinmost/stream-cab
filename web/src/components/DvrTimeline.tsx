@@ -63,6 +63,7 @@ const HLS_NETWORK_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 15_000, 15_000];
 const HLS_MAX_NETWORK_RETRIES = HLS_NETWORK_BACKOFF_MS.length;
 const HLS_MAX_MEDIA_RECOVERIES = 3;
 const HLS_HEALTHY_RESET_MS = 5_000;
+const HLS_LIVE_EDGE_THRESHOLD_MS = 12_000;
 
 type SafariVideoElement = HTMLVideoElement & {
   getStartDate?: () => Date;
@@ -340,6 +341,26 @@ function videoTimeToWallClock(
   }
 
   return mediaSecToWallClock(ct, gens);
+}
+
+function getHlsLiveEdgeWallMs(hls: Hls | null, gens: ParsedHLSGen[]): number | null {
+  const frags = getHlsFragments(hls);
+  if (frags) {
+    for (let i = frags.length - 1; i >= 0; i -= 1) {
+      const frag = frags[i];
+      const pdt = frag.programDateTime;
+      if (typeof pdt !== "number" || !Number.isFinite(pdt)) continue;
+      const durSec =
+        Number.isFinite(frag.duration) && frag.duration > 0
+          ? frag.duration
+          : Math.max(0, frag.end - frag.start);
+      return pdt + durSec * 1000;
+    }
+  }
+  if (gens.length > 0) {
+    return gens[gens.length - 1].endMs;
+  }
+  return null;
 }
 
 function wallClockToVideoTime(
@@ -623,6 +644,8 @@ export function DvrTimeline({
   const hlsRef = useRef<Hls | null>(null);
   const hlsGensRef = useRef<ParsedHLSGen[]>([]);
   const pendingSeekWallMsRef = useRef<{ wallMs: number; autoPlay: boolean } | null>(null);
+  const shouldResumeRef = useRef(false);
+  const prevHlsCabIdRef = useRef<string>("");
   const manifestRetryCountRef = useRef(0);
   const mediaRecoverCountRef = useRef(0);
   const retryTimerRef = useRef<number | null>(null);
@@ -744,6 +767,12 @@ export function DvrTimeline({
     hlsFatalErrorRef.current = false;
     videoStalledRef.current = false;
 
+    if (prevHlsCabIdRef.current !== cab.id) {
+      prevHlsCabIdRef.current = cab.id;
+      pendingSeekWallMsRef.current = null;
+      shouldResumeRef.current = false;
+    }
+
     if (!video || !hlsPlaylistUrl) {
       if (hlsRef.current) {
         hlsRef.current.destroy();
@@ -757,6 +786,23 @@ export function DvrTimeline({
     setHlsError("");
     let destroyed = false;
 
+    const savePlaybackStateForReload = (el: HTMLVideoElement, activeHls: Hls | null) => {
+      if (el.readyState < 1 || el.currentTime <= 0) return;
+      const wasPlaying = !el.paused && !el.ended;
+      if (!pendingSeekWallMsRef.current) {
+        const wallMs = videoTimeToWallClock(el, activeHls, hlsGensRef.current);
+        const liveEdgeMs = getHlsLiveEdgeWallMs(activeHls, hlsGensRef.current);
+        if (
+          wallMs !== null &&
+          liveEdgeMs !== null &&
+          liveEdgeMs - wallMs > HLS_LIVE_EDGE_THRESHOLD_MS
+        ) {
+          pendingSeekWallMsRef.current = { wallMs, autoPlay: wasPlaying };
+        }
+      }
+      shouldResumeRef.current = wasPlaying;
+    };
+
     const flushPendingSeek = (allowGenFallback: boolean) => {
       const pending = pendingSeekWallMsRef.current;
       const currentVideo = videoRef.current;
@@ -767,8 +813,20 @@ export function DvrTimeline({
       }
       const sec = wallClockToVideoTime(pending.wallMs, currentVideo, activeHls, hlsGensRef.current);
       if (sec === null) return;
+      const autoPlay = pending.autoPlay || shouldResumeRef.current;
       pendingSeekWallMsRef.current = null;
-      applyVideoSeekSec(currentVideo, sec, pending.autoPlay);
+      shouldResumeRef.current = false;
+      applyVideoSeekSec(currentVideo, sec, autoPlay);
+    };
+
+    const maybeResumePlayback = () => {
+      if (pendingSeekWallMsRef.current || !shouldResumeRef.current) return;
+      const currentVideo = videoRef.current;
+      if (!currentVideo) return;
+      shouldResumeRef.current = false;
+      void currentVideo.play().catch(() => {
+        // Ignore autoplay policy rejections.
+      });
     };
 
     if (Hls.isSupported()) {
@@ -791,10 +849,12 @@ export function DvrTimeline({
         hlsFatalErrorRef.current = false;
         manifestRetryCountRef.current = 0;
         flushPendingSeek(false);
+        maybeResumePlayback();
       });
       hls.on(Hls.Events.LEVEL_LOADED, () => {
         if (destroyed) return;
         flushPendingSeek(true);
+        maybeResumePlayback();
       });
       hls.on(Hls.Events.FRAG_BUFFERED, () => {
         if (destroyed) return;
@@ -804,6 +864,7 @@ export function DvrTimeline({
         manifestRetryCountRef.current = 0;
         scheduleHealthyReset();
         flushPendingSeek(true);
+        maybeResumePlayback();
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (destroyed || !data.fatal) return;
@@ -862,6 +923,7 @@ export function DvrTimeline({
       });
       return () => {
         destroyed = true;
+        savePlaybackStateForReload(video, hls);
         clearHlsTimers();
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
@@ -871,7 +933,9 @@ export function DvrTimeline({
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
       video.src = hlsPlaylistUrl;
       const onLoaded = () => {
-        if (!destroyed) flushPendingSeek(true);
+        if (destroyed) return;
+        flushPendingSeek(true);
+        maybeResumePlayback();
       };
       const onNativeError = () => {
         if (destroyed) return;
@@ -883,6 +947,7 @@ export function DvrTimeline({
       video.addEventListener("error", onNativeError);
       return () => {
         destroyed = true;
+        savePlaybackStateForReload(video, null);
         clearHlsTimers();
         video.removeEventListener("loadedmetadata", onLoaded);
         video.removeEventListener("error", onNativeError);
@@ -1402,10 +1467,19 @@ export function DvrTimeline({
       setValidationError("Select a valid clip range before extracting.");
       return;
     }
+    const trimmedTitle = customTitle.trim();
+    if (trimmedTitle.includes("<") || trimmedTitle.includes(">")) {
+      setValidationError("Clip title cannot contain '<' or '>' characters.");
+      return;
+    }
+    if (Array.from(trimmedTitle).length > 100) {
+      setValidationError("Clip title must be 100 characters or fewer.");
+      return;
+    }
     const ok = await onExtract({
       startTime: new Date(effectiveStartMs).toISOString(),
       endTime: new Date(effectiveEndMs).toISOString(),
-      title: customTitle.trim(),
+      title: trimmedTitle,
     });
     if (ok) {
       setCustomTitle("");
@@ -2152,7 +2226,10 @@ export function DvrTimeline({
               type="text"
               maxLength={100}
               value={customTitle}
-              onChange={(e) => setCustomTitle(e.target.value)}
+              onChange={(e) => {
+                setCustomTitle(e.target.value);
+                if (validationError) setValidationError("");
+              }}
               placeholder="Optional clip title (e.g. Tournament Finals Set)"
               aria-label="Clip title"
               className="min-w-0 flex-1 rounded-xl border border-border-strong bg-bg px-3.5 py-2.5 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
