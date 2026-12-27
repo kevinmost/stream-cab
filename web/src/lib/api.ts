@@ -300,6 +300,13 @@ export function createArcadeAPI(slug: string) {
       );
     },
 
+    restartCab(cabID: string): Promise<{ command: CommandStatus }> {
+      return fetchJSON<{ command: CommandStatus }>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/restart`,
+        { method: "POST" },
+      );
+    },
+
     setMemberGameTag(
       userSub: string,
       gameType: string,

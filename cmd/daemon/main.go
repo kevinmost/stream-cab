@@ -331,8 +331,11 @@ func main() {
 		DVRChunkInterval: time.Duration(cfg.DVRChunkMinutes) * time.Minute,
 		Logger:           logger,
 	}
+	taskName := strings.TrimSpace(*taskNameFlag)
+	daemonCfg.PrepareRestart = func() (func(), error) {
+		return prepareRestart(taskName, stop, logger)
+	}
 	if !*disableAutoSync {
-		taskName := strings.TrimSpace(*taskNameFlag)
 		daemonCfg.ApplyUpdate = func(updateCtx context.Context, repo, targetTag string) error {
 			u := &updater.Updater{
 				Repo:           repo,
@@ -389,6 +392,29 @@ func main() {
 	)
 
 	dm.Run(ctx)
+}
+
+// restartableExecutable returns the running binary's path after confirming it can be started again.
+func restartableExecutable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("locate daemon executable: %w", err)
+	}
+	if err := requireRegularFile(exe); err != nil {
+		return "", err
+	}
+	return exe, nil
+}
+
+func requireRegularFile(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("check daemon executable: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("daemon executable %q is not a regular file", path)
+	}
+	return nil
 }
 
 func printOBSProfileDiff(report obs.DVRProfileReport) {

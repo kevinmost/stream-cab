@@ -38,6 +38,8 @@ const (
 	gameDetectInterval         = 3 * time.Second
 	gameDetectSyncCooldown     = 15 * time.Second
 	multipartPartMaxAttempts   = 3
+	restartCommandType         = "restart"
+	restartDoneReportTimeout   = time.Second
 	splitUnsupportedErrMsg     = "OBS Automatic File Splitting is not enabled (run stream-cab-daemon.exe configure-obs on the cab PC, or enable Advanced → Recording → MKV + Automatic File Splitting in OBS)"
 )
 
@@ -68,6 +70,9 @@ type Config struct {
 	ApplyUpdate         func(ctx context.Context, repo, targetTag string) error
 	OnUpdated           func(targetTag string)
 	UpdateRetryCooldown time.Duration
+	// PrepareRestart does every step of a restart that can fail. The daemon keeps running
+	// unless it succeeds, after which finish is called once. Nil refuses restart commands.
+	PrepareRestart func() (finish func(), err error)
 }
 
 type uploadedSprite struct {
@@ -114,7 +119,7 @@ type Daemon struct {
 	annotationsDirty   bool
 	lastSplitAt        time.Time
 	wasRecording       bool
-	updating           bool
+	updating           bool // set while a version update or restart is in progress; no new work starts
 	nextUpdateAttempt  time.Time
 	stopTunnel         context.CancelFunc // non-nil while the server tunnel is switched on
 	uploadSem          chan struct{}
@@ -983,10 +988,15 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	updating := d.updating
 	d.mu.Unlock()
 
-	if !updating && !versionMismatch {
+	if !updating {
 		for _, cmd := range hb.PendingCommands {
-			d.dispatchCommand(ctx, cmd)
+			// An update that is cooling down or deferred must not block a restart.
+			if !versionMismatch || cmd.Type == restartCommandType {
+				d.dispatchCommand(ctx, cmd)
+			}
 		}
+	}
+	if !updating && !versionMismatch {
 		for _, clip := range hb.PendingClips {
 			d.dispatchClip(ctx, clip)
 		}
@@ -1069,9 +1079,22 @@ func (d *Daemon) maybeStartUpdate(ctx context.Context, targetTag, releaseRepo st
 
 func (d *Daemon) dispatchCommand(ctx context.Context, cmd cloudstore.Command) {
 	d.mu.Lock()
-	if _, running := d.activeCmds[cmd.ID]; running {
+	if _, running := d.activeCmds[cmd.ID]; running || d.updating {
 		d.mu.Unlock()
 		return
+	}
+	run := func() { d.executeCommand(ctx, cmd) }
+	if cmd.Type == restartCommandType {
+		// Decided before the lock is released so nothing else in this heartbeat can start.
+		if refusal := d.restartRefusalLocked(); refusal != "" {
+			run = func() {
+				d.logger.Warn("Refused restart command", "cmd_id", cmd.ID, "reason", refusal)
+				_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, refusal, refusal)
+			}
+		} else {
+			d.updating = true
+			run = func() { d.executeRestart(ctx, cmd) }
+		}
 	}
 	d.activeCmds[cmd.ID] = struct{}{}
 	d.mu.Unlock()
@@ -1082,8 +1105,53 @@ func (d *Daemon) dispatchCommand(ctx context.Context, cmd cloudstore.Command) {
 			delete(d.activeCmds, cmd.ID)
 			d.mu.Unlock()
 		}()
-		d.executeCommand(ctx, cmd)
+		run()
 	}()
+}
+
+// restartRefusalLocked returns why a restart cannot start now, or "" if it can.
+// The caller holds d.mu and has not yet added the restart to activeCmds.
+func (d *Daemon) restartRefusalLocked() string {
+	if d.cfg.PrepareRestart == nil {
+		return "This cab daemon cannot restart itself."
+	}
+	if len(d.activeCmds) > 0 || len(d.activeClips) > 0 || len(d.activeJobs) > 0 {
+		return fmt.Sprintf("Cab is busy; restart again when its work finishes (active commands: %d, clips: %d, upload jobs: %d).",
+			len(d.activeCmds), len(d.activeClips), len(d.activeJobs))
+	}
+	return ""
+}
+
+// executeRestart runs an accepted restart command. d.updating is already set, and is
+// cleared only if the daemon is going to keep running.
+func (d *Daemon) executeRestart(ctx context.Context, cmd cloudstore.Command) {
+	resume := func() {
+		d.mu.Lock()
+		d.updating = false
+		d.mu.Unlock()
+	}
+
+	// The server must record the command as running, or it would be delivered again after the restart.
+	if err := d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "Preparing to restart the cab daemon…", ""); err != nil {
+		d.logger.Warn("Not restarting: server did not accept the running report", "cmd_id", cmd.ID, "err", err)
+		resume()
+		return
+	}
+
+	finish, err := d.cfg.PrepareRestart()
+	if err != nil {
+		d.logger.Warn("Restart preparation failed; daemon keeps running", "cmd_id", cmd.ID, "err", err)
+		resume()
+		errMsg := "Restart failed: " + err.Error()
+		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, errMsg, errMsg)
+		return
+	}
+
+	d.logger.Info("Restarting on server command", "cmd_id", cmd.ID, "requested_by_sub", cmd.RequestedBySub)
+	reportCtx, cancel := context.WithTimeout(ctx, restartDoneReportTimeout)
+	defer cancel()
+	_ = d.reportCommand(reportCtx, cmd.ID, cloudstore.CommandDone, "Restart started; the cab daemon should reconnect shortly.", "")
+	finish()
 }
 
 func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
@@ -1218,7 +1286,7 @@ func (d *Daemon) reportCommandWithResult(ctx context.Context, cmdID string, stat
 
 func (d *Daemon) dispatchClip(ctx context.Context, clip cloudstore.Clip) {
 	d.mu.Lock()
-	if _, running := d.activeClips[clip.ID]; running {
+	if _, running := d.activeClips[clip.ID]; running || d.updating {
 		d.mu.Unlock()
 		return
 	}
@@ -1669,7 +1737,7 @@ func (d *Daemon) reportClipProgress(ctx context.Context, clipID string, payload 
 
 func (d *Daemon) dispatchJob(ctx context.Context, job cloudstore.Job) {
 	d.mu.Lock()
-	if _, running := d.activeJobs[job.ID]; running {
+	if _, running := d.activeJobs[job.ID]; running || d.updating {
 		d.mu.Unlock()
 		return
 	}

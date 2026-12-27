@@ -62,6 +62,12 @@ interface TestState {
   message?: string;
 }
 
+interface RestartState {
+  restarting: boolean;
+  kind?: "pending" | "ok" | "warn" | "err";
+  message?: string;
+}
+
 interface StatusMessage {
   kind: "pending" | "ok" | "err";
   text: string;
@@ -123,8 +129,9 @@ function HealthBadge({ kind, label }: { kind: "ok" | "warn" | "err" | "info"; la
   );
 }
 
-function resultBannerClass(kind: "pending" | "ok" | "err"): string {
+function resultBannerClass(kind: "pending" | "ok" | "warn" | "err"): string {
   if (kind === "ok") return "border-ok/35 bg-ok/10 text-emerald-200";
+  if (kind === "warn") return "border-warn/35 bg-warn/10 text-amber-200";
   if (kind === "err") return "border-danger/35 bg-danger/10 text-red-200";
   return "border-accent/35 bg-accent/10 text-indigo-200";
 }
@@ -218,6 +225,7 @@ export function AdminView({
 
   // Per-cab transient UI state
   const [testStates, setTestStates] = useState<Record<string, TestState>>({});
+  const [restartStates, setRestartStates] = useState<Record<string, RestartState>>({});
   const [savingCabs, setSavingCabs] = useState<Record<string, "saving" | "saved" | "failed">>({});
   const [deletingCabs, setDeletingCabs] = useState<Record<string, boolean>>({});
   const [busyMembers, setBusyMembers] = useState<Record<string, boolean>>({});
@@ -799,6 +807,116 @@ export function AdminView({
       if (mountedRef.current) {
         onAlert(err instanceof Error ? err.message : "Failed to rotate token.");
       }
+    }
+  };
+
+  const handleRestartCab = async (cab: AdminCabSummary) => {
+    if (restartStates[cab.id]?.restarting) return;
+    const displayName = cab.name || cab.id;
+    if (
+      !window.confirm(
+        `Restart daemon on "${displayName}" (${cab.id})?\n\nThe cab will go offline briefly while it restarts. OBS will keep recording, but someone must be at the PC if the daemon does not come back online.`,
+      )
+    ) {
+      return;
+    }
+    onAlert("");
+    setRestartStates((prev) => ({
+      ...prev,
+      [cab.id]: {
+        restarting: true,
+        kind: "pending",
+        message: "Queueing daemon restart…",
+      },
+    }));
+    try {
+      const { command } = await api.restartCab(cab.id);
+      const deadline = Date.now() + 45_000;
+      let latest = command;
+      while (Date.now() < deadline && mountedRef.current) {
+        if (latest.status === "done" || latest.status === "failed") {
+          break;
+        }
+        setRestartStates((prev) => ({
+          ...prev,
+          [cab.id]: {
+            restarting: true,
+            kind: "pending",
+            message: latest.status_detail || "Waiting for cab daemon to start restart…",
+          },
+        }));
+        await sleep(TEST_POLL_INTERVAL_MS);
+        if (!mountedRef.current) return;
+        const polled = await api.getCommand(latest.id);
+        latest = polled.command;
+      }
+      if (!mountedRef.current) return;
+      if (latest.status === "done") {
+        setRestartStates((prev) => ({
+          ...prev,
+          [cab.id]: {
+            restarting: false,
+            kind: "ok",
+            message:
+              "Restart started (this does not confirm the cab is back yet). Watch the status badge above to verify it reconnects.",
+          },
+        }));
+        void loadOverview(true);
+      } else if (latest.status === "failed") {
+        const rawErr = (latest.error_message || latest.status_detail || "").trim();
+        if (rawErr.toLowerCase().includes("unsupported command type")) {
+          setRestartStates((prev) => ({
+            ...prev,
+            [cab.id]: {
+              restarting: false,
+              kind: "err",
+              message:
+                "This cab's daemon version is too old for remote restart. Wait for it to auto-update or update it on the cab PC.",
+            },
+          }));
+        } else if (rawErr.toLowerCase().includes("timed out waiting for cab daemon")) {
+          setRestartStates((prev) => ({
+            ...prev,
+            [cab.id]: {
+              restarting: false,
+              kind: "warn",
+              message:
+                "Timed out waiting for a response (result unknown). The cab may be installing an update, or a lost reply may have left the restart in progress — check its status before trying again.",
+            },
+          }));
+        } else {
+          setRestartStates((prev) => ({
+            ...prev,
+            [cab.id]: {
+              restarting: false,
+              kind: "err",
+              message: rawErr || "Cab daemon refused or failed to restart.",
+            },
+          }));
+        }
+      } else {
+        setRestartStates((prev) => ({
+          ...prev,
+          [cab.id]: {
+            restarting: false,
+            kind: "warn",
+            message:
+              latest.status === "running"
+                ? "Timed out waiting for confirmation (result unknown). A lost reply may have left the command at \"running\" while the daemon restarts — check whether the cab reconnects before trying again."
+                : "Timed out waiting for a response (result unknown). The cab may be installing an update, or a lost reply may have left the restart in progress — check its status before trying again.",
+          },
+        }));
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setRestartStates((prev) => ({
+        ...prev,
+        [cab.id]: {
+          restarting: false,
+          kind: "err",
+          message: err instanceof Error ? err.message : "Failed to request cab restart.",
+        },
+      }));
     }
   };
 
@@ -1451,8 +1569,11 @@ export function AdminView({
           {cabs.map((cab) => {
             const draft = drafts[cab.id] || draftFromCab(cab);
             const testState = testStates[cab.id];
+            const restartState = restartStates[cab.id];
             const saveState = savingCabs[cab.id];
             const isDeleting = Boolean(deletingCabs[cab.id]);
+            const canRestart = Boolean(cab.online && !restartState?.restarting);
+            const restartDisabledReason = !cab.online ? "Daemon is offline" : "";
             const canTestSplit = Boolean(
               cab.online &&
                 cab.obs_connected &&
@@ -2081,24 +2202,60 @@ export function AdminView({
                   </details>
                 ) : null}
 
-                {/* Footer cab token / delete actions */}
-                <div className="flex flex-wrap gap-2 border-t border-border/60 pt-3">
-                  <button
-                    type="button"
-                    onClick={() => void handleRotateToken(cab)}
-                    className="rounded-xl border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition hover:bg-border"
-                  >
-                    Rotate Cab Token
-                  </button>
-                  {cab.can_delete ? (
+                {/* Footer cab restart / token / delete actions */}
+                <div className="space-y-2 border-t border-border/60 pt-3">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      disabled={isDeleting}
-                      onClick={() => void handleDeleteCab(cab)}
-                      className="rounded-xl border border-danger/40 bg-danger/15 px-3.5 py-1.5 text-xs font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
+                      disabled={!canRestart}
+                      title={
+                        restartState?.restarting
+                          ? "Restart already in progress"
+                          : restartDisabledReason
+                            ? `Cannot restart daemon: ${restartDisabledReason}`
+                            : "Restart the cab daemon process on this PC"
+                      }
+                      onClick={() => void handleRestartCab(cab)}
+                      className="rounded-xl border border-warn/40 bg-warn/12 px-3.5 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-warn/20 disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      {isDeleting ? "Deleting…" : "Delete Cab"}
+                      {restartState?.restarting ? "Restarting…" : "Restart Daemon"}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRotateToken(cab)}
+                      className="rounded-xl border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-semibold text-ink transition hover:bg-border"
+                    >
+                      Rotate Cab Token
+                    </button>
+                    {cab.can_delete ? (
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={() => void handleDeleteCab(cab)}
+                        className="rounded-xl border border-danger/40 bg-danger/15 px-3.5 py-1.5 text-xs font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {isDeleting ? "Deleting…" : "Delete Cab"}
+                      </button>
+                    ) : null}
+                    {restartDisabledReason && !restartState?.restarting ? (
+                      <span className="text-xs text-subtle">
+                        Restart unavailable: {restartDisabledReason}
+                      </span>
+                    ) : null}
+                  </div>
+                  {restartState?.kind && restartState.message ? (
+                    <div
+                      role="status"
+                      className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-xs ${resultBannerClass(restartState.kind)}`}
+                    >
+                      {restartState.kind === "pending" ? (
+                        <span
+                          className="h-2 w-2 shrink-0 animate-pulse-dot rounded-full bg-indigo-400"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                      <span>{restartState.message}</span>
+                    </div>
                   ) : null}
                 </div>
               </article>
