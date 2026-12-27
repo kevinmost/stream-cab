@@ -389,7 +389,7 @@ function SuperAdminApp() {
               <code className="rounded bg-black/30 px-1 py-0.5 font-mono">SA-XXXX-XXXX</code>{" "}
               bootstrap code with{" "}
               <code className="rounded bg-black/30 px-1 py-0.5 font-mono">
-                mise run hub:bootstrap-code
+                mise run vps:bootstrap-code
               </code>{" "}
               (or from server startup logs), and redeem it here.
             </div>
@@ -493,7 +493,7 @@ function SuperAdminApp() {
                   <code className="rounded bg-black/30 px-1 py-0.5 font-mono">SA-XXXX-XXXX</code>{" "}
                   bootstrap code using{" "}
                   <code className="rounded bg-black/30 px-1 py-0.5 font-mono">
-                    mise run hub:bootstrap-code
+                    mise run vps:bootstrap-code
                   </code>{" "}
                   (or in server startup logs) and redeem it below.
                 </div>

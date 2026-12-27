@@ -11,7 +11,7 @@ umask 077
 #
 # Environment: HUB_VPS_HOST (required), HUB_VPS_TLS_MODE=internal|file|acme (required, no default),
 # HUB_VPS_CERT_FILE + HUB_VPS_KEY_FILE (file mode only, together), and the HUB_*/R2_* values
-# that deploy/deploy-hub.sh uses.
+# configured in fnox.toml.
 #
 # Exit codes: 0 installed; 1 failed here before install.sh ran (a Google key installed by this run
 # stays on the server); 1 2 3 4 75 passed through from install.sh; 5 installed but the check from
@@ -254,7 +254,7 @@ version_re='^[A-Za-z0-9][A-Za-z0-9._+-]*$'
 [[ "${VERSION}" =~ ${version_re} ]] || die "The version from git describe has characters install.sh rejects."
 
 # ---------------------------------------------------------------------------
-# Hermetic gcloud (as in deploy-hub.sh), with file and HTTP logging off so that no secret is logged.
+# Hermetic gcloud, with file and HTTP logging off so that no secret is logged.
 # ---------------------------------------------------------------------------
 
 export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-${REPO_ROOT}/.gcloud}"
@@ -272,7 +272,7 @@ unset CLOUDSDK_ACTIVE_CONFIG_NAME \
 
 echo "==> Reading the encryption key from Secret Manager..."
 enc_key="$(gcloud secrets versions access latest --secret="${ENC_SECRET}" --project="${PROJECT_ID}")" ||
-  die "Cannot read the secret ${ENC_SECRET}. Are you signed in ('mise run gcloud:auth')? It is created by 'mise run deploy', never by this script."
+  die "Cannot read the secret ${ENC_SECRET}. Are you signed in ('mise run gcloud:auth')? Create it once in Secret Manager with 64 hex chars (openssl rand -hex 32); this script never creates it."
 hex_re='^[0-9A-Fa-f]{64}$'
 [[ "${enc_key}" =~ ${hex_re} ]] || die "The secret ${ENC_SECRET} is not exactly 64 hex characters."
 ENV_CONTENT="${ENV_CONTENT}

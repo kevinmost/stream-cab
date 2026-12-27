@@ -98,8 +98,7 @@ echo "  $(age-keygen -y "${KEY_PATH}")"
 echo ""
 echo "Next steps:"
 echo "  1. Save the contents of ${KEY_PATH} in your password manager."
-echo "  2. Add the same private key as GitHub Actions secret FNOX_AGE_KEY."
-echo "  3. Add the public recipient above to [providers.age].recipients in fnox.toml."
+echo "  2. Add the public recipient above to [providers.age].recipients in fnox.toml."
 """
 
 [tasks."secrets:list"]
@@ -115,7 +114,7 @@ description = "Guided setup to create the shared Google OAuth client and encrypt
 run = "fnox exec -- bash deploy/store-hub-oauth.sh"
 
 [tasks."fnox:store-cloudflare-token"]
-description = "Guided setup to store a scoped Cloudflare DNS API token in fnox.toml for automatic DNS setup"
+description = "Guided setup to store a scoped Cloudflare DNS API token in fnox.toml for mise run cf:dmarc"
 run = "fnox exec -- bash deploy/store-cloudflare-token.sh"
 
 [tasks."cf:dmarc"]
@@ -158,10 +157,6 @@ fnox exec -- sh -c '
 '
 """
 
-[tasks."hub:bootstrap-sa"]
-description = "Create a deployer service account, ensure Firestore, and configure keyless GitHub Actions WIF in fnox.toml"
-run = "fnox exec -- bash deploy/bootstrap-hub-sa.sh"
-
 [tasks.dev]
 description = "Run Stream Cab locally (SQLite + disk blobs) reading optional OAuth and R2 config from fnox"
 depends = ["web:build"]
@@ -178,80 +173,31 @@ fnox exec -- sh -c '
 '
 """
 
-[tasks."hub:dev"]
-description = "Alias for `mise run dev` (runs cmd/server locally with fnox secrets)"
-depends = ["web:build"]
-run = """
-fnox exec -- sh -c '
-  unset GCP_PROJECT_ID GOOGLE_APPLICATION_CREDENTIALS
-  LOCAL_URL="http://localhost:${PORT:-8080}"
-  export STORE_BACKEND="sqlite"
-  export PUBLIC_BASE_URL="${LOCAL_URL}"
-  export GOOGLE_CLIENT_ID="${HUB_GOOGLE_CLIENT_ID:-${GOOGLE_CLIENT_ID:-}}"
-  export GOOGLE_CLIENT_SECRET="${HUB_GOOGLE_CLIENT_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
-  export CONTACT_EMAIL="${HUB_CONTACT_EMAIL:-${CONTACT_EMAIL:-}}"
-  exec go run ./cmd/server
-'
-"""
-
 [tasks.deploy]
-description = "Deploy Stream Cab to Cloud Run using fnox secrets and hermetic gcloud"
-run = "fnox exec -- bash deploy/deploy-hub.sh"
-
-[tasks."hub:deploy"]
-description = "Alias for `mise run deploy`"
-run = "fnox exec -- bash deploy/deploy-hub.sh"
-
-[tasks."vps:deploy"]
-description = "Build one release and install it on the VPS (HUB_VPS_HOST); leaves DNS and Cloud Run alone"
+description = "Build one release and deploy it to the VPS (HUB_VPS_HOST)"
 depends = ["web:install"]
 run = "fnox exec -- bash deploy/vps/deploy-vps.sh"
 
-[tasks."hub:logs"]
-description = "Read recent Cloud Run logs for Stream Cab (including structured JSON logs)"
+[tasks."vps:deploy"]
+description = "Alias for `mise run deploy` (build one release and install it on the VPS)"
+depends = ["web:install"]
+run = "fnox exec -- bash deploy/vps/deploy-vps.sh"
+
+[tasks."vps:logs"]
+description = "Read the last 100 stream-cab service log lines from the VPS"
 run = '''
 fnox exec -- sh -c '
-  unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
-  SVC="${HUB_SERVICE_NAME:-stream-cab-hub}"
-  LOC="${HUB_GCP_REGION:-us-central1}"
-  PROJ="${HUB_GCP_PROJECT_ID:?Set HUB_GCP_PROJECT_ID in fnox.toml}"
-  gcloud logging read \
-    "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${SVC}\" AND resource.labels.location=\"${LOC}\"" \
-    --project="${PROJ}" \
-    --limit=100 \
-    --format=json \
-  | jq -r '\''
-      reverse[] |
-      (.timestamp // "") as $ts |
-      (.severity // "DEFAULT") as $sev |
-      if .jsonPayload then
-        (.jsonPayload.message // .jsonPayload.msg // "") as $msg |
-        (.jsonPayload | del(.message, .msg, .time, .severity, .level) | to_entries | map("\(.key)=\(.value | if type == "string" then . else tojson end)") | join(" ")) as $fields |
-        "\($ts) [\($sev)] \($msg)\(if $fields != "" then " " + $fields else "" end)"
-      elif .textPayload then
-        "\($ts) [\($sev)] \(.textPayload)"
-      elif .httpRequest then
-        "\($ts) [HTTP] \(.httpRequest.requestMethod // "") \(.httpRequest.status // "") \(.httpRequest.requestUrl // "")"
-      else
-        "\($ts) [\($sev)] \(. | tojson)"
-      end
-    '\''
+  HOST="${HUB_VPS_HOST:?Set HUB_VPS_HOST in fnox.toml or the environment}"
+  exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "root@${HOST}" "journalctl -u stream-cab -n 100 --no-pager"
 '
 '''
 
-[tasks."hub:bootstrap-code"]
-description = "Fetch the one-time bootstrap super-admin invite code from Cloud Run logs"
+[tasks."vps:bootstrap-code"]
+description = "Fetch the one-time bootstrap super-admin invite code from VPS service logs"
 run = '''
 fnox exec -- sh -c '
-  unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE
-  SVC="${HUB_SERVICE_NAME:-stream-cab-hub}"
-  LOC="${HUB_GCP_REGION:-us-central1}"
-  PROJ="${HUB_GCP_PROJECT_ID:?Set HUB_GCP_PROJECT_ID in fnox.toml}"
-  gcloud logging read \
-    "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"${SVC}\" AND resource.labels.location=\"${LOC}\" AND jsonPayload.bootstrap_invite_code:*" \
-    --project="${PROJ}" \
-    --limit=5 \
-    --format="value(timestamp,jsonPayload.bootstrap_invite_code,jsonPayload.admin_url,jsonPayload.expires_at)"
+  HOST="${HUB_VPS_HOST:?Set HUB_VPS_HOST in fnox.toml or the environment}"
+  exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "root@${HOST}" "journalctl -u stream-cab --no-pager | grep bootstrap_invite_code || true"
 '
 '''
 
