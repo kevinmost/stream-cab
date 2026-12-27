@@ -48,11 +48,6 @@ func newAutoSaveTestEnv(t *testing.T) *autoSaveTestEnv {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatalf("OpenDiskBlobStore: %v", err)
-	}
-	t.Cleanup(func() { _ = blobs.Close() })
 
 	googleClient := &auth.GoogleClient{
 		ClientID:     "cid",
@@ -90,12 +85,13 @@ func newAutoSaveTestEnv(t *testing.T) *autoSaveTestEnv {
 		t.Fatalf("UpsertCab: %v", err)
 	}
 
-	srv := New(st, blobs, googleClient, Config{
+	srv := New(st, googleClient, Config{
 		PublicBaseURL: "http://cloud.local",
 		SessionTTL:    24 * time.Hour,
 		IdlePollSec:   15,
 		ActivePollSec: 2,
 		Logger:        logger,
+		CacheDir:      filepath.Join(dir, "cache"),
 	})
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
@@ -119,18 +115,18 @@ func (e *autoSaveTestEnv) postTimeline(t *testing.T, chunks []cloudstore.DVRChun
 	t.Helper()
 	cin := make([]daemonChunkInput, 0, len(chunks))
 	for _, ch := range chunks {
-		key := ch.SpriteBlobKey
-		if key == "" {
-			key = fmt.Sprintf("%s/%s/sprites/%s.jpg", e.arcade.Slug, e.cab.ID, ch.ID)
+		sf := ch.SpriteFile
+		if sf == "" {
+			sf = ch.ID + ".jpg"
 		}
 		cin = append(cin, daemonChunkInput{
-			ID:            ch.ID,
-			Filename:      ch.Filename,
-			StartTime:     ch.StartTime,
-			EndTime:       ch.EndTime,
-			DurationSec:   ch.DurationSec,
-			SizeBytes:     ch.SizeBytes,
-			SpriteBlobKey: key,
+			ID:          ch.ID,
+			Filename:    ch.Filename,
+			StartTime:   ch.StartTime,
+			EndTime:     ch.EndTime,
+			DurationSec: ch.DurationSec,
+			SizeBytes:   ch.SizeBytes,
+			SpriteFile:  sf,
 		})
 	}
 	body, _ := json.Marshal(map[string]any{

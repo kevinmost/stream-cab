@@ -1,32 +1,33 @@
+import Hls from "hls.js";
 import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { formatClockTime, formatDuration, formatScoreShort, formatSpanDuration } from "../lib/hub";
-import type { CabView, DVRAnnotationItem, DVRChunkItem, DVRSongItem } from "../types";
-
-export interface SplitBannerStatus {
-  kind: "pending" | "ok" | "err";
-  message: string;
-}
+import type {
+  CabView,
+  DVRAnnotationItem,
+  DVRChunkItem,
+  DVRSongItem,
+  HLSGenerationItem,
+} from "../types";
 
 export interface DvrTimelineProps {
   cab: CabView;
   chunks: DVRChunkItem[];
+  hlsGenerations?: HLSGenerationItem[];
+  hlsPlaylistUrl?: string;
   annotations?: DVRAnnotationItem[];
   songs?: DVRSongItem[];
   timezone: string;
   loading: boolean;
   extracting: boolean;
-  splitting: boolean;
-  splitStatus: SplitBannerStatus | null;
-  liveSyncSeq?: number;
-  onFlushLive: () => void;
   onRefresh: () => void;
   onExtract: (payload: { startTime: string; endTime: string; title: string }) => Promise<boolean>;
 }
@@ -35,6 +36,14 @@ interface ParsedChunk {
   chunk: DVRChunkItem;
   startMs: number;
   endMs: number;
+}
+
+interface ParsedHLSGen {
+  id: string;
+  startMs: number;
+  endMs: number;
+  mediaStartSec: number;
+  mediaEndSec: number;
 }
 
 interface WaveformChunk {
@@ -180,19 +189,69 @@ function spriteStyleFromParsed(tsMs: number, parsed: ParsedChunk[]): CSSProperti
   };
 }
 
-function previewFrameURLFromParsed(tsMs: number, parsed: ParsedChunk[]): string | null {
-  const match = findChunkMatch(tsMs, parsed);
-  if (!match) return null;
-
-  const { chunk } = match.item;
-  if (!chunk.frame_url_template || !chunk.hd_frames || chunk.hd_frames <= 0) {
-    return null;
+function parseHLSGenerations(gens: HLSGenerationItem[]): {
+  gens: ParsedHLSGen[];
+  totalDurationSec: number;
+  minStartMs: number;
+  maxEndMs: number;
+} {
+  const out: ParsedHLSGen[] = [];
+  let mediaCursorSec = 0;
+  let minStartMs = 0;
+  let maxEndMs = 0;
+  for (const g of gens) {
+    if (!g.durations_ms || g.durations_ms.length === 0) continue;
+    const startMs = Date.parse(g.start_time);
+    if (Number.isNaN(startMs)) continue;
+    let durMs = 0;
+    for (const ms of g.durations_ms) {
+      if (ms > 0) durMs += ms;
+    }
+    if (durMs <= 0) continue;
+    const endMs = startMs + durMs;
+    const durSec = durMs / 1000;
+    out.push({
+      id: g.id,
+      startMs,
+      endMs,
+      mediaStartSec: mediaCursorSec,
+      mediaEndSec: mediaCursorSec + durSec,
+    });
+    if (minStartMs === 0 || startMs < minStartMs) minStartMs = startMs;
+    if (endMs > maxEndMs) maxEndMs = endMs;
+    mediaCursorSec += durSec;
   }
+  return { gens: out, totalDurationSec: mediaCursorSec, minStartMs, maxEndMs };
+}
 
-  const intervalSec = chunk.sprite_interval_sec > 0 ? chunk.sprite_interval_sec : 5;
-  const offsetSec = Math.max(0, (match.clampedMs - match.item.startMs) / 1000);
-  const idx = Math.max(0, Math.min(chunk.hd_frames - 1, Math.floor(offsetSec / intervalSec)));
-  return chunk.frame_url_template.replace("{index}", String(idx));
+function wallClockToMediaSec(wallMs: number, gens: ParsedHLSGen[]): number | null {
+  if (gens.length === 0) return null;
+  for (const g of gens) {
+    if (wallMs >= g.startMs && wallMs <= g.endMs) {
+      return g.mediaStartSec + (wallMs - g.startMs) / 1000;
+    }
+  }
+  if (wallMs < gens[0].startMs) return gens[0].mediaStartSec;
+  for (let i = 0; i < gens.length - 1; i += 1) {
+    if (wallMs > gens[i].endMs && wallMs < gens[i + 1].startMs) {
+      const distPrev = wallMs - gens[i].endMs;
+      const distNext = gens[i + 1].startMs - wallMs;
+      return distPrev <= distNext ? gens[i].mediaEndSec : gens[i + 1].mediaStartSec;
+    }
+  }
+  return gens[gens.length - 1].mediaEndSec;
+}
+
+function mediaSecToWallClock(mediaSec: number, gens: ParsedHLSGen[]): number | null {
+  if (gens.length === 0 || !Number.isFinite(mediaSec)) return null;
+  if (mediaSec <= 0) return gens[0].startMs;
+  for (const g of gens) {
+    if (mediaSec <= g.mediaEndSec + 0.05) {
+      const offsetSec = clamp(mediaSec - g.mediaStartSec, 0, g.mediaEndSec - g.mediaStartSec);
+      return Math.round(g.startMs + offsetSec * 1000);
+    }
+  }
+  return gens[gens.length - 1].endMs;
 }
 
 /**
@@ -207,33 +266,39 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-function splitBannerClasses(kind: "pending" | "ok" | "err"): string {
-  if (kind === "ok") return "border-ok/35 bg-ok/10 text-emerald-200";
-  if (kind === "err") return "border-danger/35 bg-danger/10 text-red-200";
-  return "border-accent/35 bg-accent/10 text-indigo-200";
-}
-
 export function DvrTimeline({
   cab,
   chunks,
+  hlsGenerations = [],
+  hlsPlaylistUrl = "",
   annotations = [],
   songs = [],
   timezone,
   loading,
   extracting,
-  splitting,
-  splitStatus,
-  liveSyncSeq = 0,
-  onFlushLive,
   onRefresh,
   onExtract,
 }: DvrTimelineProps) {
   const parsedChunks = useMemo(() => parseChunks(chunks), [chunks]);
-  const minStartMs = parsedChunks.length > 0 ? parsedChunks[0].startMs : 0;
-  const maxEndMs =
-    parsedChunks.length > 0
-      ? parsedChunks.reduce((max, item) => Math.max(max, item.endMs), parsedChunks[0].endMs)
-      : 0;
+  const hlsTimeline = useMemo(() => parseHLSGenerations(hlsGenerations), [hlsGenerations]);
+  const hasTimelineData = parsedChunks.length > 0 || hlsTimeline.gens.length > 0;
+
+  const minStartMs = useMemo(() => {
+    const cands: number[] = [];
+    if (parsedChunks.length > 0) cands.push(parsedChunks[0].startMs);
+    if (hlsTimeline.minStartMs > 0) cands.push(hlsTimeline.minStartMs);
+    return cands.length > 0 ? Math.min(...cands) : 0;
+  }, [hlsTimeline.minStartMs, parsedChunks]);
+
+  const maxEndMs = useMemo(() => {
+    let max = 0;
+    for (const item of parsedChunks) {
+      if (item.endMs > max) max = item.endMs;
+    }
+    if (hlsTimeline.maxEndMs > max) max = hlsTimeline.maxEndMs;
+    return max;
+  }, [hlsTimeline.maxEndMs, parsedChunks]);
+
   const spanMs = Math.max(0, maxEndMs - minStartMs);
   const minSelectionMs = Math.min(MIN_CLIP_MS, Math.max(1000, spanMs));
 
@@ -388,6 +453,9 @@ export function DvrTimeline({
   const [zoom, setZoom] = useState(1);
   const [viewportWidth, setViewportWidth] = useState(720);
   const [scrollLeft, setScrollLeft] = useState(0);
+  const [playheadMs, setPlayheadMs] = useState(0);
+  const [videoPlaying, setVideoPlaying] = useState(false);
+  const [hlsError, setHlsError] = useState("");
 
   const maxZoom = useMemo(
     () => (spanMs > 0 ? clamp(Math.ceil(spanMs / (5 * 60_000)), 1, 48) : 1),
@@ -400,11 +468,132 @@ export function DvrTimeline({
 
   const initializedCabRef = useRef<string>("");
   const prevMaxEndMsRef = useRef<number>(0);
-  const lastLiveSyncSeqRef = useRef<number>(liveSyncSeq);
   const pendingScrollTargetRef = useRef<{ midMs: number; align: "center" | "end" } | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const hlsGensRef = useRef<ParsedHLSGen[]>([]);
+  const pendingSeekWallMsRef = useRef<{ wallMs: number; autoPlay: boolean } | null>(null);
+
+  useEffect(() => {
+    hlsGensRef.current = hlsTimeline.gens;
+  }, [hlsTimeline.gens]);
+
+  const seekVideoToWallMs = useCallback((wallMs: number, autoPlay = false) => {
+    const video = videoRef.current;
+    const sec = wallClockToMediaSec(wallMs, hlsGensRef.current);
+    setPlayheadMs(wallMs);
+    if (!video || sec === null) {
+      pendingSeekWallMsRef.current = { wallMs, autoPlay };
+      return;
+    }
+    if (video.readyState < 1) {
+      pendingSeekWallMsRef.current = { wallMs, autoPlay };
+      return;
+    }
+    const maxMedia = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : sec;
+    video.currentTime = clamp(sec, 0, Math.max(0, maxMedia - 0.1));
+    if (autoPlay) {
+      void video.play().catch(() => {
+        // Ignore autoplay policy rejections.
+      });
+    }
+  }, []);
+
+  // Attach hls.js (or native HLS on iOS/Safari) whenever a cab's HLS playlist becomes available.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !hlsPlaylistUrl) {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+      setHlsError("");
+      setVideoPlaying(false);
+      return;
+    }
+
+    setHlsError("");
+    let destroyed = false;
+
+    const flushPendingSeek = () => {
+      const pending = pendingSeekWallMsRef.current;
+      if (!pending || !videoRef.current) return;
+      const sec = wallClockToMediaSec(pending.wallMs, hlsGensRef.current);
+      if (sec === null) return;
+      pendingSeekWallMsRef.current = null;
+      const maxMedia =
+        Number.isFinite(videoRef.current.duration) && videoRef.current.duration > 0
+          ? videoRef.current.duration
+          : sec;
+      videoRef.current.currentTime = clamp(sec, 0, Math.max(0, maxMedia - 0.1));
+      if (pending.autoPlay) {
+        void videoRef.current.play().catch(() => {});
+      }
+    };
+
+    if (Hls.isSupported()) {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        backBufferLength: 60,
+        maxBufferLength: 30,
+        liveSyncDurationCount: 2,
+        xhrSetup: (xhr) => {
+          xhr.withCredentials = true;
+        },
+      });
+      hlsRef.current = hls;
+      hls.loadSource(hlsPlaylistUrl);
+      hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (!destroyed) {
+          setHlsError("");
+          flushPendingSeek();
+        }
+      });
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (destroyed || !data.fatal) return;
+        const status = data.response?.code;
+        if (status === 503) {
+          setHlsError("Cab stream offline — waiting for tunnel to reconnect.");
+          return;
+        }
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          setHlsError("Live preview interrupted — retrying…");
+          hls.startLoad();
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls.recoverMediaError();
+        } else {
+          setHlsError("Unable to play live preview stream.");
+        }
+      });
+      return () => {
+        destroyed = true;
+        hls.destroy();
+        if (hlsRef.current === hls) hlsRef.current = null;
+      };
+    }
+
+    if (video.canPlayType("application/vnd.apple.mpegurl")) {
+      video.src = hlsPlaylistUrl;
+      const onLoaded = () => flushPendingSeek();
+      video.addEventListener("loadedmetadata", onLoaded);
+      return () => {
+        destroyed = true;
+        video.removeEventListener("loadedmetadata", onLoaded);
+        video.removeAttribute("src");
+        video.load();
+      };
+    }
+
+    setHlsError("This browser does not support HLS video playback.");
+    return () => {
+      destroyed = true;
+    };
+  }, [cab.id, hlsPlaylistUrl]);
 
   // Observe scroll viewport width for crisp waveform canvas sizing, ruler ticks, and filmstrip tile density.
   useEffect(() => {
@@ -419,7 +608,7 @@ export function DvrTimeline({
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [parsedChunks.length]);
+  }, [hasTimelineData]);
 
   const applyPendingScroll = (behavior: ScrollBehavior) => {
     const target = pendingScrollTargetRef.current;
@@ -486,17 +675,16 @@ export function DvrTimeline({
   };
 
   // Initialize selection to the last 15 minutes (auto-zoomed so it fills ~50% of the viewport)
-  // when opening a cab or when first chunks arrive, snap the end scrubber to the latest captured
-  // frame when a live sync completes (or when already parked at the live edge), and clamp existing
-  // manual selection safely on other refreshes.
+  // when opening a cab or when first footage arrives, keep the end handle pinned to the live edge
+  // if already parked there, and clamp existing manual selection safely on other refreshes.
   useEffect(() => {
-    if (parsedChunks.length === 0) {
+    if (!hasTimelineData) {
       initializedCabRef.current = "";
       prevMaxEndMsRef.current = 0;
-      lastLiveSyncSeqRef.current = liveSyncSeq;
       pendingScrollTargetRef.current = null;
       setStartMs(0);
       setEndMs(0);
+      setPlayheadMs(0);
       setZoom(1);
       setScrollLeft(0);
       return;
@@ -505,11 +693,11 @@ export function DvrTimeline({
     if (initializedCabRef.current !== cab.id) {
       initializedCabRef.current = cab.id;
       prevMaxEndMsRef.current = maxEndMs;
-      lastLiveSyncSeqRef.current = liveSyncSeq;
       const nextEnd = maxEndMs;
       const nextStart = Math.max(minStartMs, nextEnd - DEFAULT_SELECTION_MS);
       setStartMs(nextStart);
       setEndMs(nextEnd);
+      setPlayheadMs(nextEnd);
       const initZoom = computeAutoZoom(spanMs, nextEnd - nextStart, maxZoom);
       pendingScrollTargetRef.current = { midMs: (nextStart + nextEnd) / 2, align: "center" };
       setZoom(initZoom);
@@ -523,8 +711,6 @@ export function DvrTimeline({
       return;
     }
 
-    const liveSyncTriggered = liveSyncSeq !== lastLiveSyncSeqRef.current;
-    lastLiveSyncSeqRef.current = liveSyncSeq;
     const prevMaxEnd = prevMaxEndMsRef.current;
     prevMaxEndMsRef.current = maxEndMs;
 
@@ -534,25 +720,22 @@ export function DvrTimeline({
       prev === 0 ? Math.max(minStartMs, maxEndMs - DEFAULT_SELECTION_MS) : clamp(prev, minStartMs, maxValidStart),
     );
     setEndMs((prev) => {
-      if (prev === 0 || liveSyncTriggered) {
+      if (prev === 0) {
         return maxEndMs;
       }
-      if (prevMaxEnd > 0 && maxEndMs > prevMaxEnd && prev >= prevMaxEnd - 1000) {
+      if (prevMaxEnd > 0 && maxEndMs > prevMaxEnd && prev >= prevMaxEnd - 2000) {
         return maxEndMs;
       }
       return clamp(prev, minValidEnd, maxEndMs);
     });
-    if (liveSyncTriggered) {
-      setPinnedPreview("end");
-      window.requestAnimationFrame(() => scrollToTimestamp(maxEndMs, "end"));
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cab.id, liveSyncSeq, maxEndMs, minSelectionMs, minStartMs, parsedChunks.length]);
+  }, [cab.id, hasTimelineData, maxEndMs, minSelectionMs, minStartMs]);
 
-  const effectiveStartMs =
-    parsedChunks.length > 0 ? clamp(startMs, minStartMs, maxEndMs) : 0;
-  const effectiveEndMs =
-    parsedChunks.length > 0 ? clamp(endMs, effectiveStartMs, maxEndMs) : 0;
+  const effectiveStartMs = hasTimelineData ? clamp(startMs, minStartMs, maxEndMs) : 0;
+  const effectiveEndMs = hasTimelineData ? clamp(endMs, effectiveStartMs, maxEndMs) : 0;
+  const effectivePlayheadMs = hasTimelineData
+    ? clamp(playheadMs || effectiveEndMs, minStartMs, maxEndMs)
+    : 0;
   const selectedSec = Math.max(0, (effectiveEndMs - effectiveStartMs) / 1000);
   const exceedsUnverifiedLimit = selectedSec > YOUTUBE_UNVERIFIED_LIMIT_SEC;
 
@@ -693,7 +876,7 @@ export function DvrTimeline({
 
   // Adaptive ruler ticks along the top edge of the inner zoomed track, virtualized to the viewport.
   const rulerTicks = useMemo(() => {
-    if (parsedChunks.length === 0 || spanMs <= 0) return [];
+    if (!hasTimelineData || spanMs <= 0) return [];
     const interval = pickTickIntervalMs(spanMs, innerTrackWidthPx);
     const first = Math.ceil(minStartMs / interval) * interval;
     const minPx = effectiveScrollLeft - 120;
@@ -707,7 +890,7 @@ export function DvrTimeline({
       }
     }
     return ticks;
-  }, [effectiveScrollLeft, innerTrackWidthPx, maxEndMs, minStartMs, parsedChunks.length, spanMs, viewportWidth]);
+  }, [effectiveScrollLeft, hasTimelineData, innerTrackWidthPx, maxEndMs, minStartMs, spanMs, viewportWidth]);
 
   const setZoomAnchored = (nextZoomRaw: number, anchorTsOverride?: number) => {
     const nextZoom = clamp(Math.round(nextZoomRaw * 4) / 4, 1, maxZoom);
@@ -739,15 +922,6 @@ export function DvrTimeline({
     });
   };
 
-  const canSplit =
-    cab.online && cab.obs_connected && cab.recording_active && cab.split_supported && !splitting;
-
-  let splitDisabledReason = "";
-  if (!cab.online) splitDisabledReason = "Daemon offline";
-  else if (!cab.obs_connected) splitDisabledReason = "OBS disconnected";
-  else if (!cab.recording_active) splitDisabledReason = "Recording is OFF";
-  else if (!cab.split_supported) splitDisabledReason = "Split not supported by OBS setup";
-
   const previewMode: "start" | "end" | "preview" =
     activeDrag === "start"
       ? "start"
@@ -762,7 +936,7 @@ export function DvrTimeline({
       ? effectiveStartMs
       : previewMode === "end"
         ? effectiveEndMs
-        : (hoverMs ?? effectiveEndMs);
+        : (hoverMs ?? effectivePlayheadMs);
 
   const previewLabel =
     previewMode === "start" ? "Start" : previewMode === "end" ? "End" : "Preview";
@@ -775,28 +949,7 @@ export function DvrTimeline({
     () => spriteStyleFromParsed(previewTsMs, parsedChunks),
     [parsedChunks, previewTsMs],
   );
-  const desiredHDFrameURL = useMemo(
-    () => previewFrameURLFromParsed(previewTsMs, parsedChunks),
-    [parsedChunks, previewTsMs],
-  );
-  const [activeHDFrameURL, setActiveHDFrameURL] = useState<string | null>(null);
-  const [loadedHDFrameURL, setLoadedHDFrameURL] = useState<string | null>(null);
-  const isScrubbingPreview = activeDrag !== null || hoverMs !== null;
-
-  useEffect(() => {
-    if (!desiredHDFrameURL) {
-      setActiveHDFrameURL(null);
-      return;
-    }
-    if (!isScrubbingPreview) {
-      setActiveHDFrameURL(desiredHDFrameURL);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setActiveHDFrameURL(desiredHDFrameURL);
-    }, 75);
-    return () => window.clearTimeout(timer);
-  }, [desiredHDFrameURL, isScrubbingPreview]);
+  const showScrubOverlay = activeDrag !== null || (!videoPlaying && hoverMs !== null);
 
   const startSprite = useMemo(
     () => spriteStyleFromParsed(effectiveStartMs, parsedChunks),
@@ -816,22 +969,24 @@ export function DvrTimeline({
     return Math.round(minStartMs + ratio * spanMs);
   };
 
-  const applyStart = (next: number) => {
+  const applyStart = (next: number, seekVideo = false) => {
     const clamped = clamp(next, minStartMs, Math.max(minStartMs, effectiveEndMs - minSelectionMs));
     setStartMs(clamped);
     setPinnedPreview("start");
     setValidationError("");
+    if (seekVideo) seekVideoToWallMs(clamped);
   };
 
-  const applyEnd = (next: number) => {
+  const applyEnd = (next: number, seekVideo = false) => {
     const clamped = clamp(next, Math.min(maxEndMs, effectiveStartMs + minSelectionMs), maxEndMs);
     setEndMs(clamped);
     setPinnedPreview("end");
     setValidationError("");
+    if (seekVideo) seekVideoToWallMs(clamped);
   };
 
   const handleTrackPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (parsedChunks.length === 0 || spanMs <= 0) return;
+    if (!hasTimelineData || spanMs <= 0) return;
     if (e.button !== 0 && e.pointerType === "mouse") return;
     const target = e.target as HTMLElement | null;
     const handleAttr = target?.closest("[data-handle]")?.getAttribute("data-handle");
@@ -842,24 +997,32 @@ export function DvrTimeline({
     }
 
     const ts = timeFromClientX(e.clientX);
-    let chosen: "start" | "end";
     if (handleAttr === "start" || handleAttr === "end") {
-      chosen = handleAttr;
-    } else {
-      const distStart = Math.abs(ts - effectiveStartMs);
-      const distEnd = Math.abs(ts - effectiveEndMs);
-      chosen = distStart <= distEnd ? "start" : "end";
-      if (chosen === "start") applyStart(ts);
-      else applyEnd(ts);
+      setActiveDrag(handleAttr);
+      setHoverMs(null);
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
     }
 
+    // Clicking the track itself seeks the live video player when HLS is available; otherwise snaps nearest handle.
+    if (hlsPlaylistUrl) {
+      seekVideoToWallMs(ts);
+      setHoverMs(null);
+      return;
+    }
+
+    const distStart = Math.abs(ts - effectiveStartMs);
+    const distEnd = Math.abs(ts - effectiveEndMs);
+    const chosen = distStart <= distEnd ? "start" : "end";
+    if (chosen === "start") applyStart(ts);
+    else applyEnd(ts);
     setActiveDrag(chosen);
     setHoverMs(null);
     e.currentTarget.setPointerCapture(e.pointerId);
   };
 
   const handleTrackPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (parsedChunks.length === 0 || spanMs <= 0) return;
+    if (!hasTimelineData || spanMs <= 0) return;
     const ts = timeFromClientX(e.clientX);
     if (activeDrag === "start") {
       applyStart(ts);
@@ -876,7 +1039,9 @@ export function DvrTimeline({
 
   const handleTrackPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (activeDrag) {
+      const released = activeDrag;
       setActiveDrag(null);
+      seekVideoToWallMs(released === "start" ? effectiveStartMs : effectiveEndMs);
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
       } catch {
@@ -889,12 +1054,12 @@ export function DvrTimeline({
     const step = e.shiftKey ? 30_000 : NUDGE_MS;
     if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
       e.preventDefault();
-      if (which === "start") applyStart(effectiveStartMs - step);
-      else applyEnd(effectiveEndMs - step);
+      if (which === "start") applyStart(effectiveStartMs - step, true);
+      else applyEnd(effectiveEndMs - step, true);
     } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
       e.preventDefault();
-      if (which === "start") applyStart(effectiveStartMs + step);
-      else applyEnd(effectiveEndMs + step);
+      if (which === "start") applyStart(effectiveStartMs + step, true);
+      else applyEnd(effectiveEndMs + step, true);
     }
   };
 
@@ -907,13 +1072,14 @@ export function DvrTimeline({
   };
 
   const applyPreset = (durationMs: number) => {
-    if (parsedChunks.length === 0) return;
+    if (!hasTimelineData) return;
     const nextEnd = maxEndMs;
     const nextStart = Math.max(minStartMs, nextEnd - durationMs);
     setStartMs(nextStart);
     setEndMs(nextEnd);
     setPinnedPreview("start");
     setValidationError("");
+    seekVideoToWallMs(nextStart);
     if (clampedZoom > 1) {
       window.requestAnimationFrame(() => scrollToTimestamp(nextEnd, "end"));
     }
@@ -921,7 +1087,7 @@ export function DvrTimeline({
 
   const handleSubmitExtract = async () => {
     setValidationError("");
-    if (parsedChunks.length === 0 || effectiveEndMs <= effectiveStartMs) {
+    if (!hasTimelineData || effectiveEndMs <= effectiveStartMs) {
       setValidationError("Select a valid clip range before extracting.");
       return;
     }
@@ -938,12 +1104,14 @@ export function DvrTimeline({
 
   const startPct = spanMs > 0 ? ((effectiveStartMs - minStartMs) / spanMs) * 100 : 0;
   const endPct = spanMs > 0 ? ((effectiveEndMs - minStartMs) / spanMs) * 100 : 100;
+  const playheadPct =
+    spanMs > 0 ? clamp(((effectivePlayheadMs - minStartMs) / spanMs) * 100, 0, 100) : 0;
   const hoverPct = hoverMs !== null && spanMs > 0 ? ((hoverMs - minStartMs) / spanMs) * 100 : null;
   const visibleViewSec = spanMs > 0 ? spanMs / clampedZoom / 1000 : 0;
 
   const bufferSummary =
-    cab.dvr_chunk_count > 0
-      ? `${formatSpanDuration(cab.dvr_span_sec)} · ${cab.dvr_chunk_count} ${cab.dvr_chunk_count === 1 ? "chunk" : "chunks"} · ${cab.dvr_retention_hours || 6}h retention`
+    spanMs > 0
+      ? `${formatSpanDuration(spanMs / 1000)} buffered · ${cab.dvr_retention_hours || 6}h retention${cab.low_bitrate_preview ? " · 720p preview" : ""}`
       : `${cab.dvr_retention_hours || 6}h rolling retention`;
 
   return (
@@ -951,23 +1119,30 @@ export function DvrTimeline({
       {/* Header row */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="min-w-0">
-          <h2 className="text-base font-semibold text-ink">DVR Timeline · {cab.name}</h2>
+          <h2 className="text-base font-semibold text-ink">Live DVR · {cab.name}</h2>
           <p className="mt-0.5 text-xs text-muted">{bufferSummary}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={!canSplit}
-            title={splitDisabledReason || "Split the active OBS recording so your last set appears immediately"}
-            onClick={onFlushLive}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-100 transition hover:bg-indigo-500/25 disabled:cursor-not-allowed disabled:border-border disabled:bg-elevated disabled:text-subtle"
-          >
-            {splitting ? (
-              <span className="h-2 w-2 animate-pulse rounded-full bg-indigo-300" aria-hidden="true" />
-            ) : null}
-            <span>{splitting ? "Flushing Live…" : "Flush Live Now"}</span>
-          </button>
+          {hlsPlaylistUrl ? (
+            <button
+              type="button"
+              onClick={() => {
+                const liveTarget = Math.max(minStartMs, maxEndMs - 4000);
+                seekVideoToWallMs(liveTarget, true);
+                if (clampedZoom > 1) {
+                  window.requestAnimationFrame(() => scrollToTimestamp(maxEndMs, "end"));
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${cab.online && cab.recording_active ? "bg-ok animate-pulse-dot" : "bg-subtle"}`}
+                aria-hidden="true"
+              />
+              <span>Live</span>
+            </button>
+          ) : null}
 
           <button
             type="button"
@@ -990,56 +1165,39 @@ export function DvrTimeline({
         </div>
       ) : null}
 
-      {/* Flush Live Now live status banner */}
-      {splitStatus ? (
-        <div
-          role="status"
-          className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs ${splitBannerClasses(splitStatus.kind)}`}
-        >
-          {splitStatus.kind === "pending" ? (
-            <span
-              className="h-2 w-2 shrink-0 animate-pulse-dot rounded-full bg-indigo-400"
-              aria-hidden="true"
-            />
-          ) : null}
-          <span>{splitStatus.message}</span>
-        </div>
-      ) : null}
-
-      {parsedChunks.length === 0 ? (
+      {!hasTimelineData ? (
         <div className="rounded-2xl border border-dashed border-border-strong bg-bg/60 px-5 py-10 text-center">
           <div className="text-sm font-semibold text-ink">
-            {loading ? "Loading DVR timeline…" : "No completed DVR chunks synced yet"}
+            {loading ? "Loading live DVR timeline…" : "Waiting for live DVR footage"}
           </div>
           <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-muted">
             {loading
-              ? "Fetching 5-second sprite sheets from the cabinet."
-              : "OBS splits recordings automatically on its schedule. Just finished a set? Tap Flush Live Now to finalize the active chunk right away."}
+              ? "Connecting to the cabinet timeline."
+              : "Live video preview segments appear automatically within seconds once OBS starts recording."}
           </p>
-          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-            <button
-              type="button"
-              disabled={!canSplit}
-              title={splitDisabledReason || "Split the active OBS recording immediately"}
-              onClick={onFlushLive}
-              className="inline-flex items-center gap-2 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-elevated disabled:text-subtle"
-            >
-              {splitting ? (
-                <span className="h-2 w-2 animate-pulse rounded-full bg-white" aria-hidden="true" />
-              ) : null}
-              <span>{splitting ? "Flushing Live…" : "Flush Live Now"}</span>
-            </button>
-            {splitDisabledReason && !splitting ? (
-              <span className="text-xs text-subtle">{splitDisabledReason}</span>
-            ) : null}
-          </div>
         </div>
       ) : (
         <div className="space-y-4">
-          {/* Large 16:9 sprite preview viewport */}
+          {/* Playable 16:9 Live HLS video viewport with instant filmstrip drag-scrub overlay */}
           <div className="overflow-hidden rounded-2xl border border-border-strong bg-black shadow-inner">
             <div className="relative aspect-video w-full overflow-hidden bg-black">
-              {previewSprite ? (
+              {hlsPlaylistUrl ? (
+                <video
+                  ref={videoRef}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  onPlay={() => setVideoPlaying(true)}
+                  onPause={() => setVideoPlaying(false)}
+                  onEnded={() => setVideoPlaying(false)}
+                  onTimeUpdate={(e) => {
+                    if (activeDrag) return;
+                    const wall = mediaSecToWallClock(e.currentTarget.currentTime, hlsGensRef.current);
+                    if (wall !== null) setPlayheadMs(wall);
+                  }}
+                  className="h-full w-full bg-black object-contain"
+                />
+              ) : previewSprite ? (
                 <div
                   role="img"
                   aria-label={`${previewLabel} frame at ${formatClockTime(previewTsMs, timezone, true)}`}
@@ -1048,51 +1206,76 @@ export function DvrTimeline({
                 />
               ) : (
                 <div className="flex h-full w-full items-center justify-center px-4 text-center text-xs text-muted">
-                  Sprite preview unavailable for this timestamp
+                  Live video preview warming up…
                 </div>
               )}
 
-              {activeHDFrameURL ? (
-                <img
-                  src={activeHDFrameURL}
-                  alt=""
+              {/* Instant filmstrip overlay while dragging handles or hovering paused video */}
+              {hlsPlaylistUrl && showScrubOverlay && previewSprite ? (
+                <div
                   aria-hidden="true"
-                  decoding="async"
-                  onLoad={() => setLoadedHDFrameURL(activeHDFrameURL)}
-                  onError={() => {
-                    if (loadedHDFrameURL === activeHDFrameURL) setLoadedHDFrameURL(null);
-                  }}
-                  className={`pointer-events-none absolute inset-0 h-full w-full object-contain transition-opacity duration-75 ${
-                    loadedHDFrameURL === desiredHDFrameURL && activeHDFrameURL === desiredHDFrameURL
-                      ? "opacity-100"
-                      : "opacity-0"
-                  }`}
+                  className="pointer-events-none absolute inset-0 bg-black"
+                  style={previewSprite}
                 />
               ) : null}
 
+              {hlsError ? (
+                <div className="pointer-events-none absolute inset-x-3 top-11 flex justify-center">
+                  <span className="rounded-lg border border-warn/45 bg-black/85 px-3 py-1 text-xs font-medium text-amber-200 backdrop-blur-xs">
+                    {hlsError}
+                  </span>
+                </div>
+              ) : null}
+
               <div className="pointer-events-none absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
-                <span
-                  className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold backdrop-blur-xs ${
-                    previewMode === "start"
-                      ? "border-indigo-400/50 bg-indigo-950/80 text-indigo-100"
-                      : previewMode === "end"
-                        ? "border-emerald-400/50 bg-emerald-950/80 text-emerald-100"
-                        : "border-white/20 bg-black/75 text-ink"
-                  }`}
-                >
-                  {previewLabel}
-                </span>
-                {previewMatch?.inGap ? (
+                {showScrubOverlay ? (
+                  <span
+                    className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold backdrop-blur-xs ${
+                      previewMode === "start"
+                        ? "border-indigo-400/50 bg-indigo-950/80 text-indigo-100"
+                        : previewMode === "end"
+                          ? "border-emerald-400/50 bg-emerald-950/80 text-emerald-100"
+                          : "border-white/20 bg-black/75 text-ink"
+                    }`}
+                  >
+                    {previewLabel} · {formatClockTime(previewTsMs, timezone, true)}
+                  </span>
+                ) : (
+                  <span className="rounded-md border border-white/15 bg-black/70 px-2 py-0.5 font-mono text-[11px] font-semibold text-ink backdrop-blur-xs">
+                    {formatClockTime(effectivePlayheadMs, timezone, true)}
+                  </span>
+                )}
+                {showScrubOverlay && previewMatch?.inGap ? (
                   <span className="rounded-md border border-warn/45 bg-black/80 px-2 py-0.5 text-[11px] font-medium text-amber-200 backdrop-blur-xs">
                     Nearest frame (gap)
                   </span>
                 ) : null}
               </div>
-
-              <div className="pointer-events-none absolute right-2.5 bottom-2.5 rounded-md bg-black/80 px-2.5 py-1 font-mono text-xs font-semibold text-ink backdrop-blur-xs">
-                {formatClockTime(previewTsMs, timezone, true)}
-              </div>
             </div>
+
+            {hlsPlaylistUrl ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/80 bg-surface/90 px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => applyStart(effectivePlayheadMs)}
+                    className="rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 font-semibold text-indigo-100 transition hover:bg-indigo-500/25"
+                  >
+                    Set Start Here
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyEnd(effectivePlayheadMs)}
+                    className="rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
+                  >
+                    Set End Here
+                  </button>
+                </div>
+                <span className="font-mono text-[11px] text-muted">
+                  Playhead: {formatClockTime(effectivePlayheadMs, timezone, true)}
+                </span>
+              </div>
+            ) : null}
           </div>
 
           {/* Quick Start/End thumbnail focus toggle */}
@@ -1102,6 +1285,7 @@ export function DvrTimeline({
               onClick={() => {
                 setHoverMs(null);
                 setPinnedPreview("start");
+                seekVideoToWallMs(effectiveStartMs);
               }}
               className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${
                 previewMode === "start"
@@ -1128,6 +1312,7 @@ export function DvrTimeline({
               onClick={() => {
                 setHoverMs(null);
                 setPinnedPreview("end");
+                seekVideoToWallMs(effectiveEndMs);
               }}
               className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${
                 previewMode === "end"
@@ -1182,6 +1367,7 @@ export function DvrTimeline({
                       setEndMs(nextEnd);
                       setPinnedPreview("start");
                       setValidationError("");
+                      seekVideoToWallMs(nextStart);
                       zoomToSelection(nextStart, nextEnd);
                     }}
                     className="rounded-md border border-indigo-400/50 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25"
@@ -1335,6 +1521,7 @@ export function DvrTimeline({
                                   setEndMs(nextEnd);
                                   setPinnedPreview("start");
                                   setValidationError("");
+                                  seekVideoToWallMs(nextStart);
                                   zoomToSelection(nextStart, nextEnd);
                                 }}
                                 style={{ left: `${ann.leftPct}%`, width: `${ann.widthPct}%` }}
@@ -1371,6 +1558,7 @@ export function DvrTimeline({
                                       setCustomTitle(song.clipTitle);
                                       lastAutoTitleRef.current = song.clipTitle;
                                     }
+                                    seekVideoToWallMs(nextStart);
                                     zoomToSelection(nextStart, nextEnd);
                                   }}
                                   style={{ left: `${song.leftPct}%`, width: `${song.widthPct}%` }}
@@ -1446,6 +1634,14 @@ export function DvrTimeline({
                       }}
                     />
 
+                    {/* Video playhead cursor */}
+                    {hlsPlaylistUrl ? (
+                      <div
+                        className="pointer-events-none absolute inset-y-0 z-10 w-0.5 bg-sky-300 shadow-[0_0_6px_rgba(125,211,252,0.85)]"
+                        style={{ left: `${playheadPct}%` }}
+                      />
+                    ) : null}
+
                     {/* Hover scrub cursor spanning both lanes */}
                     {hoverPct !== null && !activeDrag ? (
                       <div
@@ -1512,7 +1708,7 @@ export function DvrTimeline({
               <button
                 type="button"
                 disabled={effectiveStartMs <= minStartMs}
-                onClick={() => applyStart(effectiveStartMs - NUDGE_MS)}
+                onClick={() => applyStart(effectiveStartMs - NUDGE_MS, true)}
                 className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
               >
                 -5s
@@ -1520,7 +1716,7 @@ export function DvrTimeline({
               <button
                 type="button"
                 disabled={effectiveStartMs >= effectiveEndMs - minSelectionMs}
-                onClick={() => applyStart(effectiveStartMs + NUDGE_MS)}
+                onClick={() => applyStart(effectiveStartMs + NUDGE_MS, true)}
                 className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
               >
                 +5s
@@ -1538,7 +1734,7 @@ export function DvrTimeline({
               <button
                 type="button"
                 disabled={effectiveEndMs <= effectiveStartMs + minSelectionMs}
-                onClick={() => applyEnd(effectiveEndMs - NUDGE_MS)}
+                onClick={() => applyEnd(effectiveEndMs - NUDGE_MS, true)}
                 className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
               >
                 -5s
@@ -1546,7 +1742,7 @@ export function DvrTimeline({
               <button
                 type="button"
                 disabled={effectiveEndMs >= maxEndMs}
-                onClick={() => applyEnd(effectiveEndMs + NUDGE_MS)}
+                onClick={() => applyEnd(effectiveEndMs + NUDGE_MS, true)}
                 className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
               >
                 +5s

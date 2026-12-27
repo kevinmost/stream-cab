@@ -77,12 +77,6 @@ func newAdminTestHarness(t *testing.T, extraCfg func(*Config)) *adminTestHarness
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = blobs.Close() })
-
 	googleClient := &auth.GoogleClient{
 		ClientID:     "cid",
 		ClientSecret: "csec",
@@ -107,7 +101,7 @@ func newAdminTestHarness(t *testing.T, extraCfg func(*Config)) *adminTestHarness
 	if extraCfg != nil {
 		extraCfg(&cfg)
 	}
-	cloudSrv := New(st, blobs, googleClient, cfg)
+	cloudSrv := New(st, googleClient, cfg)
 	httpSrv := httptest.NewServer(cloudSrv)
 	t.Cleanup(httpSrv.Close)
 
@@ -553,13 +547,7 @@ func TestOAuthSetupPendingMode(t *testing.T) {
 	h := newAdminTestHarness(t, nil)
 	h.server.Close()
 
-	blobs, err := cloudstore.OpenDiskBlobStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = blobs.Close() })
-
-	srv := New(h.store, blobs, auth.NewGoogleClient("", "", "http://cloud.local/auth/google/callback"), Config{
+	srv := New(h.store, auth.NewGoogleClient("", "", "http://cloud.local/auth/google/callback"), Config{
 		PublicBaseURL: "http://cloud.local",
 		SessionTTL:    24 * time.Hour,
 		ServerVersion: "v0.6.1",
@@ -571,7 +559,7 @@ func TestOAuthSetupPendingMode(t *testing.T) {
 	var hz map[string]any
 	_ = json.NewDecoder(hzResp.Body).Decode(&hz)
 	_ = hzResp.Body.Close()
-	if hzResp.StatusCode != http.StatusOK || hz["oauth_configured"] != false || hz["r2_configured"] != false {
+	if hzResp.StatusCode != http.StatusOK || hz["oauth_configured"] != false {
 		t.Fatalf("/healthz = %d %+v", hzResp.StatusCode, hz)
 	}
 
@@ -635,12 +623,6 @@ func TestBootstrapAndSuperAdminInvites(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = blobs.Close() })
-
 	googleClient := &auth.GoogleClient{
 		ClientID:     "cid",
 		ClientSecret: "csec",
@@ -651,7 +633,7 @@ func TestBootstrapAndSuperAdminInvites(t *testing.T) {
 		UserInfoURL:  mockGoogle.URL + "/userinfo",
 	}
 
-	srv := New(st, blobs, googleClient, Config{
+	srv := New(st, googleClient, Config{
 		PublicBaseURL: "http://cloud.local",
 		SessionTTL:    24 * time.Hour,
 	})

@@ -11,15 +11,15 @@ import {
 import type {
   CabView,
   ClipItem,
-  CommandStatus,
   DVRAnnotationItem,
   DVRChunkItem,
   DVRSongItem,
   GameProfile,
+  HLSGenerationItem,
   JobItem,
 } from "../types";
 import { ClipPlayer } from "./ClipPlayer";
-import { DvrTimeline, type SplitBannerStatus } from "./DvrTimeline";
+import { DvrTimeline } from "./DvrTimeline";
 
 export interface PlayerViewProps {
   api: ArcadeAPI;
@@ -42,14 +42,8 @@ export interface PlayerViewProps {
   onAlert: (msg: string) => void;
 }
 
-const TIMELINE_POLL_INTERVAL_MS = 30_000;
-const SPLIT_POLL_INTERVAL_MS = 750;
-const SPLIT_TIMEOUT_MS = 90_000;
+const TIMELINE_POLL_INTERVAL_MS = 15_000;
 const YOUTUBE_UNVERIFIED_LIMIT_SEC = 895;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
 
 function getSelectedCabStorageKey(slug: string): string {
   return slug ? `stream_cab_selected_cab::${slug}` : "stream_cab_selected_cab";
@@ -214,13 +208,12 @@ export function PlayerView({
 
   // Timeline state
   const [chunks, setChunks] = useState<DVRChunkItem[]>([]);
+  const [hlsGenerations, setHlsGenerations] = useState<HLSGenerationItem[]>([]);
+  const [hlsPlaylistURL, setHlsPlaylistURL] = useState<string>("");
   const [annotations, setAnnotations] = useState<DVRAnnotationItem[]>([]);
   const [songs, setSongs] = useState<DVRSongItem[]>([]);
   const [loadingTimeline, setLoadingTimeline] = useState(false);
   const [extracting, setExtracting] = useState(false);
-  const [splitting, setSplitting] = useState(false);
-  const [splitStatus, setSplitStatus] = useState<SplitBannerStatus | null>(null);
-  const [liveSyncSeq, setLiveSyncSeq] = useState(0);
 
   // Clip / job action state
   const [uploadingClipIDs, setUploadingClipIDs] = useState<Set<string>>(() => new Set());
@@ -232,20 +225,15 @@ export function PlayerView({
   const [disconnectingYT, setDisconnectingYT] = useState(false);
 
   const mountedRef = useRef(true);
-  const splittingRef = useRef(false);
   const timelineReqSeqRef = useRef(0);
   const selectedCabIDRef = useRef<string>("");
   const clipsSectionRef = useRef<HTMLElement | null>(null);
   const uploadsSectionRef = useRef<HTMLElement | null>(null);
-  const splitResetTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (splitResetTimerRef.current !== null) {
-        window.clearTimeout(splitResetTimerRef.current);
-      }
     };
   }, []);
 
@@ -287,167 +275,24 @@ export function PlayerView({
     [jobs],
   );
 
-  const loadTimelineRef = useRef<
-    ((cabID: string, opts?: { silent?: boolean; autoFlush?: boolean }) => Promise<void>) | null
-  >(null);
-
-  const watchSplitCommand = useCallback(
-    async (cabID: string, command: CommandStatus, opts?: { auto?: boolean }) => {
-      const isAuto = Boolean(opts?.auto);
-      const isSameCab = () => mountedRef.current && selectedCabIDRef.current === cabID;
-      if (!command?.id) {
-        if (!isAuto && isSameCab()) {
-          setSplitStatus({ kind: "err", message: "Server did not return a command ID." });
-        }
-        return;
-      }
-      if (splittingRef.current) return;
-      splittingRef.current = true;
-      setSplitting(true);
-
-      if (splitResetTimerRef.current !== null) {
-        window.clearTimeout(splitResetTimerRef.current);
-        splitResetTimerRef.current = null;
-      }
-      if (isSameCab()) {
-        setSplitStatus({
-          kind: "pending",
-          message:
-            command.status_detail ||
-            (isAuto ? "Syncing latest live footage…" : "Queued — waiting for cab daemon…"),
-        });
-      }
-
-      try {
-        const deadline = Date.now() + SPLIT_TIMEOUT_MS;
-        let finished = false;
-        let transientErrors = 0;
-
-        while (mountedRef.current && Date.now() < deadline) {
-          await sleep(SPLIT_POLL_INTERVAL_MS);
-          if (!mountedRef.current) return;
-          let updated: CommandStatus;
-          try {
-            const res = await api.getCommand(command.id);
-            updated = res.command;
-            transientErrors = 0;
-          } catch (pollErr) {
-            const isClientError =
-              pollErr instanceof APIError && pollErr.status >= 400 && pollErr.status < 500;
-            if (!isClientError && transientErrors < 2) {
-              transientErrors += 1;
-              continue;
-            }
-            throw pollErr;
-          }
-
-          if (updated.status === "pending" || updated.status === "running") {
-            if (isSameCab()) {
-              setSplitStatus({
-                kind: "pending",
-                message:
-                  updated.status_detail ||
-                  (updated.status === "running"
-                    ? "Splitting OBS recording and generating sprite sheet…"
-                    : isAuto
-                      ? "Syncing latest live footage…"
-                      : "Queued — waiting for cab daemon…"),
-              });
-            }
-            continue;
-          }
-
-          if (updated.status === "done") {
-            finished = true;
-            if (isSameCab()) {
-              setSplitStatus({
-                kind: "ok",
-                message: isAuto
-                  ? "Timeline synced to live!"
-                  : updated.status_detail || "Live chunk flushed & synced to timeline!",
-              });
-              splitResetTimerRef.current = window.setTimeout(
-                () => {
-                  if (isSameCab()) setSplitStatus(null);
-                },
-                isAuto ? 5000 : 8000,
-              );
-              await loadTimelineRef.current?.(cabID, { silent: isAuto, autoFlush: false });
-              if (isSameCab()) {
-                setLiveSyncSeq((n) => n + 1);
-              }
-            }
-            break;
-          }
-
-          if (updated.status === "failed") {
-            finished = true;
-            if (isSameCab()) {
-              if (isAuto) {
-                setSplitStatus(null);
-              } else {
-                setSplitStatus({
-                  kind: "err",
-                  message: updated.error_message || "Failed to flush live recording chunk.",
-                });
-              }
-            }
-            break;
-          }
-        }
-
-        if (!finished && isSameCab()) {
-          if (isAuto) {
-            setSplitStatus(null);
-          } else {
-            setSplitStatus({
-              kind: "err",
-              message: "Timed out waiting for cab daemon to flush live recording.",
-            });
-          }
-        }
-      } catch (err) {
-        if (isSameCab()) {
-          if (isAuto) {
-            setSplitStatus(null);
-          } else {
-            const message =
-              err instanceof APIError && err.status === 429
-                ? err.message || "Cooldown active — please wait a moment before flushing again."
-                : err instanceof Error
-                  ? err.message
-                  : "Could not flush live recording.";
-            setSplitStatus({ kind: "err", message });
-          }
-        }
-      } finally {
-        splittingRef.current = false;
-        if (mountedRef.current) setSplitting(false);
-      }
-    },
-    [api],
-  );
-
   const loadTimeline = useCallback(
-    async (cabID: string, opts?: { silent?: boolean; autoFlush?: boolean }) => {
+    async (cabID: string, opts?: { silent?: boolean }) => {
       if (!cabID) return;
       const silent = Boolean(opts?.silent);
-      const autoFlush = Boolean(opts?.autoFlush);
       const reqID = ++timelineReqSeqRef.current;
       if (!silent) setLoadingTimeline(true);
       try {
-        const data = await api.getTimeline(cabID, { autoFlush });
+        const data = await api.getTimeline(cabID);
         if (!mountedRef.current || reqID !== timelineReqSeqRef.current) return;
         if (selectedCabIDRef.current === cabID) {
           setChunks(data.chunks || []);
+          setHlsGenerations(data.hls_generations || []);
+          setHlsPlaylistURL(data.hls_playlist_url || "");
           setAnnotations(data.annotations || []);
           setSongs(data.songs || []);
         }
         if (data.cab && onCabsUpdated) {
           onCabsUpdated((prev) => prev.map((c) => (c.id === data.cab.id ? data.cab : c)));
-        }
-        if (data.auto_flush_command?.id && selectedCabIDRef.current === cabID && !splittingRef.current) {
-          void watchSplitCommand(cabID, data.auto_flush_command, { auto: true });
         }
       } catch (err) {
         if (!mountedRef.current || reqID !== timelineReqSeqRef.current) return;
@@ -460,36 +305,29 @@ export function PlayerView({
         }
       }
     },
-    [api, onAlert, onCabsUpdated, watchSplitCommand],
+    [api, onAlert, onCabsUpdated],
   );
 
-  useEffect(() => {
-    loadTimelineRef.current = loadTimeline;
-  }, [loadTimeline]);
-
-  // Fetch timeline on cab switch (with rate-limited auto-flush), and poll silently every 30s.
+  // Fetch timeline on cab switch, and poll silently every 15s for live updates.
   useEffect(() => {
     if (!selectedCab?.id || !approvedForSelected) {
       setChunks([]);
+      setHlsGenerations([]);
+      setHlsPlaylistURL("");
       setAnnotations([]);
       setSongs([]);
       return;
     }
-    void loadTimeline(selectedCab.id, { silent: false, autoFlush: true });
+    void loadTimeline(selectedCab.id, { silent: false });
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        void loadTimeline(selectedCab.id, { silent: true, autoFlush: false });
+        void loadTimeline(selectedCab.id, { silent: true });
       }
     }, TIMELINE_POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [approvedForSelected, loadTimeline, selectedCab?.id]);
 
   const handleCabChange = (cabID: string) => {
-    if (splitResetTimerRef.current !== null) {
-      window.clearTimeout(splitResetTimerRef.current);
-      splitResetTimerRef.current = null;
-    }
-    setSplitStatus(null);
     setJoinError("");
     setSelectedCabID(cabID);
     writeStoredCabID(slug, cabID);
@@ -531,32 +369,6 @@ export function PlayerView({
       }
     } finally {
       if (mountedRef.current) setJoining(false);
-    }
-  };
-
-  const handleFlushLive = async () => {
-    if (!selectedCab || splittingRef.current) return;
-    const cabID = selectedCab.id;
-    const isSameCab = () => mountedRef.current && selectedCabIDRef.current === cabID;
-    if (splitResetTimerRef.current !== null) {
-      window.clearTimeout(splitResetTimerRef.current);
-      splitResetTimerRef.current = null;
-    }
-    setSplitStatus({ kind: "pending", message: "Requesting live recording split…" });
-    try {
-      const { command } = await api.splitDVR(cabID);
-      await watchSplitCommand(cabID, command, { auto: false });
-    } catch (err) {
-      if (isSameCab()) {
-        // Cleanly display HTTP 429 cooldown or any API error inline on the timeline card.
-        const message =
-          err instanceof APIError && err.status === 429
-            ? err.message || "Cooldown active — please wait a moment before flushing again."
-            : err instanceof Error
-              ? err.message
-              : "Could not flush live recording.";
-        setSplitStatus({ kind: "err", message });
-      }
     }
   };
 
@@ -896,20 +708,18 @@ export function PlayerView({
           </p>
         </section>
       ) : (
-        /* Approved or Admin: Interactive DVR Timeline */
+        /* Approved or Admin: Interactive Live DVR Timeline */
         <DvrTimeline
           cab={selectedCab}
           chunks={chunks}
+          hlsGenerations={hlsGenerations}
+          hlsPlaylistUrl={hlsPlaylistURL}
           annotations={annotations}
           songs={songs}
           timezone={timezone}
           loading={loadingTimeline}
           extracting={extracting}
-          splitting={splitting}
-          splitStatus={splitStatus}
-          liveSyncSeq={liveSyncSeq}
-          onFlushLive={() => void handleFlushLive()}
-          onRefresh={() => void loadTimeline(selectedCab.id, { silent: false, autoFlush: false })}
+          onRefresh={() => void loadTimeline(selectedCab.id, { silent: false })}
           onExtract={handleExtractClip}
         />
       )}

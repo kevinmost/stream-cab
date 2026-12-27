@@ -10,7 +10,7 @@ umask 077
 # Never touches DNS, Cloudflare or Cloud Run.
 #
 # Environment: HUB_VPS_HOST (required), HUB_VPS_TLS_MODE=internal|file|acme (required, no default),
-# HUB_VPS_CERT_FILE + HUB_VPS_KEY_FILE (file mode only, together), and the HUB_*/R2_* values
+# HUB_VPS_CERT_FILE + HUB_VPS_KEY_FILE (file mode only, together), and the HUB_* values
 # configured in fnox.toml.
 #
 # Exit codes: 0 installed; 1 failed here before install.sh ran (a Google key installed by this run
@@ -192,7 +192,7 @@ if [[ -n "${CERT_FILE}${KEY_FILE}" ]]; then
 fi
 
 for name in HUB_GCP_PROJECT_ID HUB_BASE_URL HUB_CONTACT_EMAIL HUB_GOOGLE_CLIENT_ID \
-  HUB_GOOGLE_CLIENT_SECRET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+  HUB_GOOGLE_CLIENT_SECRET; do
   require "${name}"
 done
 
@@ -230,10 +230,6 @@ ENV_CONTENT="$(
   env_line CONTACT_EMAIL "${HUB_CONTACT_EMAIL}"
   env_line GOOGLE_CLIENT_ID "${HUB_GOOGLE_CLIENT_ID}"
   env_line GOOGLE_CLIENT_SECRET "${HUB_GOOGLE_CLIENT_SECRET}"
-  env_line R2_ACCOUNT_ID "${R2_ACCOUNT_ID}"
-  env_line R2_BUCKET "${R2_BUCKET:-stream-cab-previews}"
-  env_line R2_ACCESS_KEY_ID "${R2_ACCESS_KEY_ID}"
-  env_line R2_SECRET_ACCESS_KEY "${R2_SECRET_ACCESS_KEY}"
 )"
 
 for tool in git ssh scp gcloud pnpm go curl; do

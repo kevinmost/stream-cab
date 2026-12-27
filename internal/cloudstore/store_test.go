@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -344,9 +343,9 @@ func seedFullCab(t *testing.T, st *SQLiteStore) Cab {
 		Name:             "Cab A1",
 		GameType:         "piu_phoenix_2",
 		OBSCaptureSource: "Capture Card",
-		AutoSaveDisabled: true,
-		TunnelEnabled:    true,
-		DaemonTokenHash:  "hash-old",
+		AutoSaveDisabled:  true,
+		LowBitratePreview: true,
+		DaemonTokenHash:   "hash-old",
 		ActiveUntil:      now.Add(time.Minute),
 		LastSplitAt:      now,
 	}); err != nil {
@@ -396,7 +395,7 @@ func TestSQLiteUpdateCabSettings(t *testing.T) {
 		{"empty game type", CabSettings{GameType: new("")}, func(c *Cab) { c.GameType = "" }},
 		{"empty capture source", CabSettings{OBSCaptureSource: new("")}, func(c *Cab) { c.OBSCaptureSource = "" }},
 		{"auto save disabled false", CabSettings{AutoSaveDisabled: new(false)}, func(c *Cab) { c.AutoSaveDisabled = false }},
-		{"tunnel enabled false", CabSettings{TunnelEnabled: new(false)}, func(c *Cab) { c.TunnelEnabled = false }},
+		{"low bitrate preview false", CabSettings{LowBitratePreview: new(false)}, func(c *Cab) { c.LowBitratePreview = false }},
 		{"nothing supplied", CabSettings{}, func(*Cab) {}},
 	}
 	for _, tt := range tests {
@@ -547,41 +546,50 @@ func TestSQLiteCabsMembersAndTimeline(t *testing.T) {
 		t.Fatalf("ListCabMembershipsByUserAndArcade = (%+v, %v)", mineA, err)
 	}
 
-	// Timeline upsert/get preserves SpriteBlobKey internally while hiding it from JSON.
+	// Timeline upsert/get preserves SpriteFile internally while hiding it from JSON.
 	tl := CabTimeline{
 		CabID:      "cab-1",
 		ArcadeSlug: "arcade-a",
 		Chunks: []DVRChunkMeta{{
-			ID:                "chunk-1",
-			Filename:          "2026-12-23.mkv",
-			StartTime:         now.Add(-5 * time.Minute),
-			EndTime:           now,
-			DurationSec:       300,
-			SizeBytes:         50_000_000,
-			SpriteBlobKey:     "arcade-a/cab-1/sprites/chunk-1.jpg",
-			SpriteCols:        10,
-			SpriteRows:        6,
-			SpriteTileW:       240,
-			SpriteTileH:       135,
+			ID:                 "chunk-1",
+			Filename:           "2026-12-23.mkv",
+			StartTime:          now.Add(-5 * time.Minute),
+			EndTime:            now,
+			DurationSec:        300,
+			SizeBytes:          50_000_000,
+			SpriteFile:         "chunk-1.jpg",
+			SpriteCols:         10,
+			SpriteRows:         6,
+			SpriteTileW:        240,
+			SpriteTileH:        136,
 			SpriteIntervalSec:  5,
 			SpriteFrames:       60,
 			WaveformPeaks:      "AP8AgA==",
 			WaveformIntervalMs: 500,
+		}},
+		HLSGenerations: []HLSGeneration{{
+			ID:          "l1700000000000",
+			StartTime:   now.Add(-5 * time.Minute),
+			FirstSeq:    0,
+			DurationsMs: []int{4000, 4000, 3960},
 		}},
 	}
 	if err := st.UpsertCabTimeline(ctx, tl); err != nil {
 		t.Fatalf("UpsertCabTimeline: %v", err)
 	}
 	gotTL, err := st.GetCabTimeline(ctx, "cab-1")
-	if err != nil || len(gotTL.Chunks) != 1 || gotTL.Chunks[0].SpriteBlobKey != "arcade-a/cab-1/sprites/chunk-1.jpg" {
+	if err != nil || len(gotTL.Chunks) != 1 || gotTL.Chunks[0].SpriteFile != "chunk-1.jpg" {
 		t.Fatalf("GetCabTimeline = (%+v, %v)", gotTL, err)
+	}
+	if len(gotTL.HLSGenerations) != 1 || gotTL.HLSGenerations[0].ID != "l1700000000000" || len(gotTL.HLSGenerations[0].DurationsMs) != 3 {
+		t.Fatalf("HLSGenerations round-trip mismatch: %+v", gotTL.HLSGenerations)
 	}
 	if gotTL.Chunks[0].WaveformPeaks != "AP8AgA==" || gotTL.Chunks[0].WaveformIntervalMs != 500 {
 		t.Fatalf("waveform round-trip mismatch: %+v", gotTL.Chunks[0])
 	}
 	rawJSON, _ := json.Marshal(gotTL)
-	if strings.Contains(string(rawJSON), "sprite_blob_key") || strings.Contains(string(rawJSON), "sprites/chunk-1.jpg") {
-		t.Fatalf("SpriteBlobKey leaked into JSON: %s", rawJSON)
+	if strings.Contains(string(rawJSON), "sprite_file") || strings.Contains(string(rawJSON), "chunk-1.jpg") {
+		t.Fatalf("SpriteFile leaked into JSON: %s", rawJSON)
 	}
 
 	// DeleteCabMember & DeleteCab cascade.
@@ -605,7 +613,7 @@ func TestSQLiteClipsJobsAndCommands(t *testing.T) {
 
 	base := time.Now().UTC().Add(-time.Hour)
 	for _, c := range []Clip{
-		{ID: "clip-1", ArcadeSlug: "arcade-a", CabID: "cab-1", CabName: "Cab 1", UserSub: "u1", Title: "Clip 1", StartTime: base, EndTime: base.Add(2 * time.Minute), DurationSec: 120, Status: ClipStatusQueued, VideoBlobKey: "arcade-a/cab-1/clips/clip-1.mp4", CreatedAt: base, ExpiresAt: base.Add(24 * time.Hour)},
+		{ID: "clip-1", ArcadeSlug: "arcade-a", CabID: "cab-1", CabName: "Cab 1", UserSub: "u1", Title: "Clip 1", StartTime: base, EndTime: base.Add(2 * time.Minute), DurationSec: 120, Status: ClipStatusQueued, CreatedAt: base, ExpiresAt: base.Add(24 * time.Hour)},
 		{ID: "clip-2", ArcadeSlug: "arcade-b", CabID: "cab-2", UserSub: "u1", Title: "Clip B", Status: ClipStatusReady, CreatedAt: base.Add(time.Minute)},
 		{ID: "clip-3", ArcadeSlug: "arcade-a", CabID: "cab-1", UserSub: "u1", Title: "Clip 3", Status: ClipStatusReady, CreatedAt: base.Add(2 * time.Minute)},
 	} {
@@ -631,12 +639,8 @@ func TestSQLiteClipsJobsAndCommands(t *testing.T) {
 		t.Fatalf("UpdateClip: %v", err)
 	}
 	c1Got, err := st.GetClip(ctx, "clip-1")
-	if err != nil || c1Got.Status != ClipStatusReady || c1Got.VideoBlobKey != "arcade-a/cab-1/clips/clip-1.mp4" {
+	if err != nil || c1Got.Status != ClipStatusReady || c1Got.SizeBytes != 123456 {
 		t.Fatalf("GetClip = (%+v, %v)", c1Got, err)
-	}
-	clipJSON, _ := json.Marshal(c1Got)
-	if strings.Contains(string(clipJSON), "video_blob_key") || strings.Contains(string(clipJSON), "clips/clip-1.mp4") {
-		t.Fatalf("VideoBlobKey leaked into JSON: %s", clipJSON)
 	}
 	if err := st.DeleteClip(ctx, "clip-3"); err != nil {
 		t.Fatalf("DeleteClip clip-3: %v", err)
@@ -785,43 +789,9 @@ func TestSQLiteArcadeProfiles(t *testing.T) {
 	}
 }
 
-func TestDiskBlobStoreOpenRangeAndPackedTimeline(t *testing.T) {
+func TestSQLiteLiveTimelineAndHLSGenerations(t *testing.T) {
 	ctx := context.Background()
 	st := openTestSQLite(t)
-	blobs, err := OpenDiskBlobStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("OpenDiskBlobStore: %v", err)
-	}
-	defer blobs.Close()
-
-	payload := "SHEET_DATA|FRAME_0_DATA|FRAME_1_LONGER"
-	if err := blobs.Put(ctx, "arc/cabs/cab1/sprites/c1.pack", "application/octet-stream", strings.NewReader(payload)); err != nil {
-		t.Fatalf("Put: %v", err)
-	}
-
-	rc, _, n, err := blobs.OpenRange(ctx, "arc/cabs/cab1/sprites/c1.pack", 0, 9)
-	if err != nil {
-		t.Fatalf("OpenRange sheet: %v", err)
-	}
-	gotSheet, _ := io.ReadAll(rc)
-	_ = rc.Close()
-	if string(gotSheet) != "SHEET_DATA" || n != 10 {
-		t.Fatalf("OpenRange sheet = (%q, %d), want (%q, 10)", string(gotSheet), n, "SHEET_DATA")
-	}
-
-	rc2, _, n2, err := blobs.OpenRange(ctx, "arc/cabs/cab1/sprites/c1.pack", 11, 22)
-	if err != nil {
-		t.Fatalf("OpenRange frame0: %v", err)
-	}
-	gotFrame0, _ := io.ReadAll(rc2)
-	_ = rc2.Close()
-	if string(gotFrame0) != "FRAME_0_DATA" || n2 != 12 {
-		t.Fatalf("OpenRange frame0 = (%q, %d), want (%q, 12)", string(gotFrame0), n2, "FRAME_0_DATA")
-	}
-
-	if _, _, _, err := blobs.OpenRange(ctx, "arc/cabs/cab1/sprites/c1.pack", 999, 1010); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("OpenRange past EOF = %v, want ErrNotFound", err)
-	}
 
 	if err := st.UpsertCab(ctx, Cab{ID: "cab1", ArcadeSlug: "arc", Name: "Cab 1", DaemonTokenHash: "h1"}); err != nil {
 		t.Fatalf("UpsertCab: %v", err)
@@ -832,14 +802,22 @@ func TestDiskBlobStoreOpenRangeAndPackedTimeline(t *testing.T) {
 		ArcadeSlug: "arc",
 		Chunks: []DVRChunkMeta{
 			{
-				ID:            "c1",
-				Filename:      "c1.mkv",
-				StartTime:     now.Add(-time.Minute),
-				EndTime:       now,
-				DurationSec:   60,
-				SpriteBlobKey: "arc/cabs/cab1/sprites/c1.pack",
-				SpriteByteLen: 10,
-				FrameSizes:    []int{12, 14},
+				ID:          "c1",
+				Filename:    "c1.mkv",
+				StartTime:   now.Add(-time.Minute),
+				EndTime:     now,
+				DurationSec: 60,
+				SpriteFile:  "c1.jpg",
+				SpriteRev:   "rev1",
+				Live:        true,
+			},
+		},
+		HLSGenerations: []HLSGeneration{
+			{
+				ID:          "g1",
+				StartTime:   now.Add(-time.Minute),
+				FirstSeq:    2,
+				DurationsMs: []int{4000, 4100},
 			},
 		},
 		UpdatedAt: now,
@@ -847,11 +825,14 @@ func TestDiskBlobStoreOpenRangeAndPackedTimeline(t *testing.T) {
 		t.Fatalf("UpsertCabTimeline: %v", err)
 	}
 	tl, err := st.GetCabTimeline(ctx, "cab1")
-	if err != nil || len(tl.Chunks) != 1 {
+	if err != nil || len(tl.Chunks) != 1 || len(tl.HLSGenerations) != 1 {
 		t.Fatalf("GetCabTimeline = (%+v, %v)", tl, err)
 	}
-	if tl.Chunks[0].SpriteByteLen != 10 || len(tl.Chunks[0].FrameSizes) != 2 || tl.Chunks[0].FrameSizes[0] != 12 || tl.Chunks[0].FrameSizes[1] != 14 {
-		t.Fatalf("packed metadata mismatch after SQLite round-trip: %+v", tl.Chunks[0])
+	if !tl.Chunks[0].Live || tl.Chunks[0].SpriteFile != "c1.jpg" || tl.Chunks[0].SpriteRev != "rev1" {
+		t.Fatalf("live chunk metadata mismatch after SQLite round-trip: %+v", tl.Chunks[0])
+	}
+	if tl.HLSGenerations[0].FirstSeq != 2 || len(tl.HLSGenerations[0].DurationsMs) != 2 {
+		t.Fatalf("HLSGenerations mismatch after SQLite round-trip: %+v", tl.HLSGenerations[0])
 	}
 }
 
@@ -996,15 +977,15 @@ func TestSQLiteAutoSaveStorage(t *testing.T) {
 		t.Fatalf("profile update wiped auto-save: (%+v, %v)", prof, err)
 	}
 
-	// Cab.AutoSaveDisabled and TunnelEnabled round-trip and preservation across heartbeats.
+	// Cab.AutoSaveDisabled and LowBitratePreview round-trip and preservation across heartbeats.
 	if err := st.UpsertCab(ctx, Cab{
-		ID:               "cab-optout",
-		ArcadeSlug:       "piu-arc",
-		Name:             "PIU 1",
-		GameType:         "piu_phoenix_2",
-		AutoSaveDisabled: true,
-		TunnelEnabled:    true,
-		DaemonTokenHash:  "hash-optout",
+		ID:                "cab-optout",
+		ArcadeSlug:        "piu-arc",
+		Name:              "PIU 1",
+		GameType:          "piu_phoenix_2",
+		AutoSaveDisabled:  true,
+		LowBitratePreview: true,
+		DaemonTokenHash:   "hash-optout",
 	}); err != nil {
 		t.Fatalf("UpsertCab: %v", err)
 	}
@@ -1012,7 +993,7 @@ func TestSQLiteAutoSaveStorage(t *testing.T) {
 		t.Fatalf("UpdateCabHeartbeat: %v", err)
 	}
 	cab, err := st.GetCab(ctx, "cab-optout")
-	if err != nil || !cab.AutoSaveDisabled || !cab.TunnelEnabled || !cab.OBSConnected {
+	if err != nil || !cab.AutoSaveDisabled || !cab.LowBitratePreview || !cab.OBSConnected {
 		t.Fatalf("unexpected cab after heartbeat: (%+v, %v)", cab, err)
 	}
 

@@ -89,7 +89,6 @@ type fsClipDoc struct {
 	BytesUploaded int64     `firestore:"bytes_uploaded"`
 	Status        string    `firestore:"status"`
 	StatusDetail  string    `firestore:"status_detail"`
-	VideoBlobKey  string    `firestore:"video_blob_key"`
 	ErrorMessage  string    `firestore:"error_message"`
 	AutoSaved     bool      `firestore:"auto_saved,omitempty"`
 	CreatedAt     time.Time `firestore:"created_at"`
@@ -931,8 +930,8 @@ func (s *FirestoreStore) UpdateCabSettings(ctx context.Context, cabID string, se
 	if settings.AutoSaveDisabled != nil {
 		updates = append(updates, firestore.Update{Path: "auto_save_disabled", Value: *settings.AutoSaveDisabled})
 	}
-	if settings.TunnelEnabled != nil {
-		updates = append(updates, firestore.Update{Path: "tunnel_enabled", Value: *settings.TunnelEnabled})
+	if settings.LowBitratePreview != nil {
+		updates = append(updates, firestore.Update{Path: "low_bitrate_preview", Value: *settings.LowBitratePreview})
 	}
 	_, err := s.client.Collection("cabs").Doc(cabID).Update(ctx, updates)
 	if isNotFoundErr(err) {
@@ -1759,7 +1758,6 @@ func toFSClip(c Clip) fsClipDoc {
 		BytesUploaded: c.BytesUploaded,
 		Status:        string(c.Status),
 		StatusDetail:  c.StatusDetail,
-		VideoBlobKey:  c.VideoBlobKey,
 		ErrorMessage:  c.ErrorMessage,
 		AutoSaved:     c.AutoSaved,
 		CreatedAt:     c.CreatedAt.UTC(),
@@ -1787,7 +1785,6 @@ func fromFSClip(d fsClipDoc) Clip {
 		BytesUploaded: d.BytesUploaded,
 		Status:        ClipStatus(d.Status),
 		StatusDetail:  d.StatusDetail,
-		VideoBlobKey:  d.VideoBlobKey,
 		ErrorMessage:  d.ErrorMessage,
 		AutoSaved:     d.AutoSaved,
 		CreatedAt:     d.CreatedAt.UTC(),

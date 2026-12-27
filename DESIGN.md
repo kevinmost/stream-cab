@@ -14,17 +14,16 @@ Player's Phone ──HTTPS──▶ Stream Cab Server — Ubuntu VPS + Caddy + s
                             │    (zero email/name/profile requested or stored)
                             │  • Serves embedded React web UI (internal/webui)
                             │  • Firestore (or SQLite locally):
-                            │      - invite_codes (arcade_create, arcade_coadmin)
+                            │      - invite_codes (super_admin, arcade_create, arcade_coadmin)
                             │      - arcades, users (opaque sub + encrypted YT refresh token)
                             │      - cabs, cabs/{id}/members (display_name, status, role)
-                            │      - cab_timelines (chunk metadata + sprite grid params)
+                            │      - cab_timelines (chunks, compact HLS generations, annotations)
                             │      - clips, jobs, commands
-                            │  • Cloudflare R2 (24h lifecycle expire-media-24h):
-                            │      - 5-second JPEG timeline sprite sheets
-                            │      - private extracted MP4 clips (multipart upload, presigned GET)
+                            │  • Bounded 4 GB LRU disk cache (DATA_DIR/cache) + singleflight:
+                            │      - relays HLS fMP4 segments, 240×136 filmstrips & private MP4 clips
                             ▲
                             │ Outbound HTTPS only (adaptive 15s idle / 2s active heartbeat
-                            │   + one persistent WebSocket tunnel for server file requests)
+                            │   + always-on WebSocket/HTTP2 tunnel for on-demand media reads)
                             │ Authenticated with one revocable per-cab Bearer token
                             │
 Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
@@ -32,13 +31,14 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    ├── OBS WebSocket v5 client (ws://127.0.0.1:4455)
    │     ├── Auto-detects GetRecordDirectory & GetRecordStatus (optional auto-start recording)
    │     ├── Watches RecordFileChanged / RecordStateChanged for closed .mkv chunks
-   │     └── Serialized SplitRecordFile on authorized Flush Live Now commands
+   │     └── Serialized SplitRecordFile for live-edge clip extraction & Admin Test DVR Split
    ├── Media & DVR Manager (internal/media)
-   │     ├── Tracks local .mkv chunks & safely prunes past retention (default 6h)
-   │     ├── Fast -skip_frame nokey 5-second JPEG sprite sheets (240×135 tiles, 10 cols, ≤180 frames)
-   │     └── Lossless multi-chunk ffmpeg concat (-c copy, AAC fallback) -> MP4 (+faststart)
-   └── Uploaders
-         ├── S3-compatible multipart R2 uploader (5s sprite sheets & private extracted MP4 clips)
+   │     ├── Live HLS tailer: tails active .mkv into ffmpeg -> ~4s fMP4 segments (6h retention)
+   │     ├── Backfills recent finalized .mkv chunks on startup; optional 720p30 low-bitrate mode
+   │     ├── Compact 240×136 filmstrip JPEGs & audio waveform peaks (refreshed near live edge)
+   │     └── Lossless multi-chunk ffmpeg concat (-c copy, HLS fallback) -> clips/<id>.mp4
+   └── Outbound Tunnel & Direct YouTube Uploader
+         ├── Serves hls/, sprites/, clips/, and dvr/ (.mkv only) on demand over HTTP/2-in-WS
          └── Direct YouTube Resumable Uploader (16 MiB chunks, 308 resume, 5xx backoff)
 ```
 
@@ -59,22 +59,21 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - One-time `invite_codes` support `super_admin` (bootstrap or minted by existing super-admins), `arcade_create` (minted by super-admins), and `arcade_coadmin` (minted by arcade owners/admins).
    - Redemption runs inside a transaction (`RunTransaction` in Firestore, SQL transaction in SQLite) to prevent double-redemption races; removing the last remaining super-admin is rejected.
 
-4. **Continuous OBS `.mkv` DVR & Safe Pruning:**
+4. **Continuous OBS `.mkv` DVR & Live fMP4/HLS Segmenting:**
    - OBS records continuously to Matroska Video (`.mkv`) with Automatic File Splitting enabled (avoiding known time-split issues in Hybrid MP4) and `(Use stream encoder)` when streaming for zero extra encoding overhead.
-   - `DVRManager` indexes closed chunks (skipping the active recording file), computes deterministic IDs, and caches probed durations.
-   - Retention pruning defaults to **6 hours** (configurable per daemon), never deletes the currently recording chunk or files modified within the last 2 minutes, and only deletes tracked files when sharing a non-dedicated directory.
-   - Authorized **Flush Live Now** commands trigger OBS `SplitRecordFile` so a just-finished set closes and appears on the timeline immediately.
+   - `HLSManager` (`internal/media/hls.go`) continuously tails the actively growing `.mkv` file into local `ffmpeg` (`-f matroska -i pipe:0`) to emit ~4s fMP4/HLS segments (`init-<gen>.mp4`, `seg-<gen>-%06d.m4s`) with `independent_segments+temp_file`. Default mode uses `-c:v copy` (with `-c:a copy` if source audio is AAC, else `-c:a aac -b:a 160k` for iOS Safari compatibility). An optional per-cab **Low-bandwidth live preview** toggle (`low_bitrate_preview`, editable by any Arcade Admin) transcodes preview segments to 720p30 (~2 Mbps) without affecting clip or YouTube quality.
+   - On startup, `HLSManager.BackfillChunks` fills in any finalized `.mkv` chunks not yet segmented; `HLSManager.Prune` and `DVRManager.PruneOldChunks` keep local SSD usage bounded to the 6-hour retention window.
+   - To stay well under Firestore's 1 MiB document limit, `CabTimeline.HLSGenerations` packs contiguous runs as `{id, start_time, first_seq, durations_ms}` (~25 KB for 6 hours of 4s segments).
 
-5. **5-Second Sprite Sheets & Lossless Multi-Chunk Extraction:**
-   - Each closed chunk produces one JPEG sprite sheet (`240×135` tiles, `10` columns, `5s` interval, capped at `180` frames per chunk) via `ffmpeg -skip_frame nokey` (falling back once without `-skip_frame nokey` if needed).
-   - Players scrub the continuous timeline, drag Start/End handles (or tap **Last 2m / 5m / 15m / 30m** presets), and queue an extraction job with no server-enforced length cap (an amber warning appears above `14:55` because unverified YouTube accounts cap uploads at 15 minutes).
-   - The daemon selects overlapping chunks, writes a concat list, remuxes losslessly (`-c copy -avoid_negative_ts make_zero -movflags +faststart`, falling back once to AAC audio re-encode), and uploads the private MP4 via S3 multipart presigned URLs to Cloudflare R2.
+5. **Live Playback, Filmstrips & Lossless Live-Edge Clip Extraction:**
+   - The web UI embeds a playable `<video>` (native HLS on iOS/Safari, `hls.js` elsewhere) synced bidirectionally with the zoomable waveform and compact `240×136` filmstrip (`EnsureStoryboard` + periodic live-edge refresh every ~25s).
+   - When a player requests a clip whose `end_time` reaches into the active `.mkv`, the daemon automatically splits OBS first so `ExtractRange` can remux lossless `.mkv` footage (`-c copy -avoid_negative_ts make_zero -movflags +faststart`), falling back to `ExtractFromHLS` if OBS splitting is unavailable.
+   - Extracted MP4s remain on the cab PC under `clips/<clipID>.mp4` and transition immediately to `ready` with zero cloud upload step.
 
-6. **Cloudflare R2 (24h Auto-Expiry) & Direct YouTube Uploads:**
-   - Cloudflare R2 stores both sprite sheets and private extracted MP4 clips with zero egress fees and a **1-day (24-hour)** object lifecycle rule (`expire-media-24h`).
-   - All R2 operations use pure-stdlib AWS SigV4 signing (`internal/cloudstore/r2.go`), including `PresignGetWithDisposition`, `CreateMultipartUpload`, `PresignUploadPart`, `CompleteMultipartUpload`, and `AbortMultipartUpload`.
-   - Clip delivery and uploads do not send raw video through the server: extraction uploads go directly daemon → R2, and optional YouTube uploads stream directly daemon → YouTube resumable API using a short-lived access token minted per job.
-   - Locally (or when R2 is unconfigured), `cmd/server` falls back to `DiskBlobStore` under `DATA_DIR/blobs`.
+6. **VPS Relay Cache (4 GB LRU) & Direct YouTube Uploads (No R2):**
+   - `TunnelCache` (`internal/cloudserver/cache.go`) caches HLS init/segment files, filmstrips, and clips up to 256 MiB in `DATA_DIR/cache` (default 4 GiB max, configurable via `CACHE_MAX_BYTES`) with per-key singleflight coalescing so multiple concurrent viewers pull each hot segment from the cab only once. Clips larger than 256 MiB stream directly with HTTP `Range` support over the tunnel.
+   - Optional YouTube uploads continue to stream directly from the cab PC (`clips/<clipID>.mp4`) to the YouTube Resumable Upload API using a short-lived access token minted per job.
+   - Zero third-party object storage (no Cloudflare R2 bucket or S3 credentials) is required.
 
 7. **Zero Custom Firestore Composite Indexes:**
    - Pending `clips`, `jobs`, and `commands` use a single indexed `cab_status_key` field (`"<cabId>:<status>"`) so queries work out of the box on a fresh Firestore database.
@@ -82,7 +81,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - Adaptive daemon polling (`15s` idle / `2s` active) minimizes server and Firestore usage.
 
 8. **Security Boundaries & Key Management:**
-   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `ENCRYPTION_KEY_HEX` (AES-256-GCM), and R2 credentials live exclusively in Secret Manager / server environment.
+   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `ENCRYPTION_KEY_HEX` (AES-256-GCM) live exclusively in Secret Manager / server environment.
    - Refresh tokens are encrypted with AES-256-GCM before storage in Firestore/SQLite.
    - The Windows daemon vault (`daemon-secrets.dpapi`) holds only `cab_token` and `obs_ws_password`, sealed with Windows DPAPI (`CryptProtectData`).
    - Automated daemon updates verify SHA-256 checksums against GitHub Releases and pin to the server's exact release tag.
@@ -91,14 +90,12 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - All browser views (`index`, `users`, `adminHome`, `superAdmin`, `privacy`, `terms`) live in `web/` (React 19, TypeScript, Vite, Tailwind CSS v4, `pnpm`) and compile into `internal/webui/dist/`, embedded directly into `cmd/server`.
    - Deployment uses only `mise` (pinned toolchain + hermetic `.gcloud/`) and `fnox` (`age`-encrypted config in `fnox.toml`). `mise run deploy` (`mise run vps:deploy`) builds a static `linux/amd64` binary and installs it atomically on the Ubuntu VPS behind Caddy (`deploy/vps/`).
 
-10. **Cab Tunnel (`internal/tunnel`):**
-    - The daemon dials `GET /daemon/v1/tunnel` as a WebSocket with its `cab_token` and reconnects with jittered backoff (1s to 60s). HTTP/2 runs over it with roles reversed: the daemon serves, the server requests. This provides multiplexing, flow control, cancellation, and keepalive pings in pure Go.
-    - The server can only read files, by flat name, from the DVR (video files only), clips, and sprites directories. Byte ranges are supported and files are streamed, never buffered whole.
-    - `Server.OpenCabFile` is the internal entry point; no player or admin route exposes it yet.
-    - Rotating a token or deleting a cab drops its tunnel. Tokens are also re-checked every 60s to catch revocations made on another instance.
-    - Each cab has a `tunnel_enabled` switch, off by default, that only super-admins can change because open tunnels add hosting cost. The heartbeat response carries it and the daemon starts or stops dialing to match; the server also refuses and drops tunnels for cabs that are switched off. Admin saves write only the submitted fields, so a slow or stale save cannot undo a switch change or restore a rotated token.
-    - Apart from that switch, the tunnel is independent of the heartbeat, which still carries status and pending work.
-    - A tunnel is registered only on the instance that accepted it, and Cloud Run ends it at the service's request timeout, after which the daemon reconnects.
+10. **Always-On Cab Tunnel (`internal/tunnel`):**
+    - Every cab daemon automatically dials `GET /daemon/v1/tunnel` as a WebSocket with its `cab_token` and reconnects with jittered backoff (1s to 60s). HTTP/2 runs over it with roles reversed: the daemon serves, the server requests. This provides multiplexing, flow control, cancellation, and keepalive pings in pure Go.
+    - The server can only read files, by flat name, from `hls/`, `sprites/`, `clips/`, and `dvr/` (video files only). Byte ranges are supported and files are streamed, never buffered whole.
+    - Player endpoints (`.../dvr/hls/files/{name}`, `.../dvr/chunks/{chunkId}/sprite`, `.../clips/{clipId}/video`) authorize the caller first, validate the requested filename against stored timeline/clip metadata, and stream via `TunnelCache` + `Server.OpenCabFile`.
+    - Rotating a token or deleting a cab drops its tunnel immediately; tokens are also re-checked every 60s to catch revocations made elsewhere.
+    - For backwards compatibility during rolling daemon updates, `/daemon/v1/heartbeat` continues returning `"tunnel_enabled": true`.
 
 11. **Remote Cab Daemon Restart (`restart` Command):**
     - Arcade admins can request `POST /api/arcades/{slug}/admin/cabs/{cabId}/restart` (no OBS requirement; 503 if the cab is offline; 45s expiry; reuses an unexpired pending restart instead of queueing duplicates).
@@ -111,21 +108,21 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 ```text
 stream-cab/
 ├── cmd/
-│   ├── server/             # Multi-tenant Go server (Firestore+R2 on VPS, or SQLite+disk locally)
+│   ├── server/             # Multi-tenant Go server (Firestore on VPS, or SQLite locally + 4 GB LRU cache)
 │   └── daemon/             # Outbound Windows Cab Daemon (stream-cab-daemon.exe)
-├── web/                    # React 19 + TypeScript + Vite + Tailwind CSS v4 web UI (pnpm)
+├── web/                    # React 19 + TypeScript + Vite + Tailwind CSS v4 + hls.js web UI (pnpm)
 ├── internal/
 │   ├── webui/              # go:embed wrapper for Vite output in internal/webui/dist/
-│   ├── cloudstore/         # Firestore + SQLite stores, DiskBlobStore, SigV4 R2 multipart store
-│   ├── cloudserver/        # HTTP, openid/youtube OAuth, invites, members, timeline, clips, daemon API
-│   ├── daemon/             # Outbound daemon sync, DVR indexing, clip extraction, R2 & YT workers
+│   ├── cloudstore/         # Firestore + SQLite stores
+│   ├── cloudserver/        # HTTP, openid/youtube OAuth, invites, HLS relay + LRU cache, clips, daemon API
+│   ├── daemon/             # Outbound daemon sync, live HLS tailer, clip extraction & YT uploader
 │   ├── auth/               # Google OAuth2 (PKCE, state, openid + youtube.upload, token refresh)
 │   ├── crypto/             # AES-256-GCM encryption & token hashing
 │   ├── logging/            # Structured Cloud Logging JSON & rolling file logger
-│   ├── media/              # DVR chunk manager, retention pruning, 5s sprite sheets, concat extractor
+│   ├── media/              # DVR chunk manager, live fMP4/HLS segmenter, 240×136 filmstrips, waveforms
 │   ├── obs/                # OBS WebSocket v5 client (GetRecordStatus, StartRecord, SplitRecordFile)
 │   ├── secrets/            # Windows DPAPI vault
-│   ├── tunnel/             # Persistent outbound cab connection: server-initiated file & byte-range reads
+│   ├── tunnel/             # Always-on outbound cab connection: server-initiated file & byte-range reads
 │   ├── updater/            # SHA-256 verified GitHub Releases tag-pinned updater
 │   └── youtube/            # YouTube Data API v3 resumable chunked uploader
 ├── Dockerfile              # Multi-stage Vite + distroless container image for cmd/server (published to GHCR)
@@ -134,11 +131,10 @@ stream-cab/
 ├── deploy/
 │   ├── cf-dmarc.sh               # Cloudflare _dmarc TXT check/apply & mise doctor checks
 │   ├── store-cloudflare-token.sh # Guided Cloudflare Zone:DNS:Edit token setup
-│   ├── store-r2-credentials.sh   # Guided Cloudflare R2 bucket (1-day lifecycle) & token setup
 │   ├── store-hub-oauth.sh        # Guided Google OAuth setup (openid + youtube.upload only)
 │   └── vps/                      # Ubuntu VPS deploy, hardened systemd unit, Caddyfile & tests
 ├── docs/
-│   └── self-hosting.md     # Self-hosting guide (VPS, Caddy, fnox, R2 24h lifecycle, OAuth, env vars)
+│   └── self-hosting.md     # Self-hosting guide (VPS, Caddy, fnox, OAuth, env vars)
 ├── scripts/
 │   └── install-daemon.ps1  # One-liner Windows Cab Daemon installer (headless Task Scheduler)
 └── .github/workflows/      # CI (Linux + Windows daemon tests) and multi-binary GitHub Releases

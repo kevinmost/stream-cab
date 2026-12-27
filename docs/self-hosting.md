@@ -1,15 +1,14 @@
 # Self-Hosting Stream Cab
 
-This guide walks through deploying your own multi-tenant Stream Cab instance on an **Ubuntu VPS (`systemd` + Caddy) + Google Cloud Firestore + Cloudflare R2** (for example at `https://example.com`).
+This guide walks through deploying your own multi-tenant Stream Cab instance on an **Ubuntu VPS (`systemd` + Caddy) + Google Cloud Firestore** (for example at `https://example.com`).
 
 ## 1. Prerequisites
 
 **`mise` is the only local tool prerequisite.** All other tooling (`go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and a hermetic `gcloud` isolated under `.gcloud/`) is pinned in [`mise.toml`](../mise.toml).
 
 You will need:
-- An Ubuntu x86_64 VPS with `systemd` and root SSH key login
+- An Ubuntu x86_64 VPS with `systemd`, root SSH key login, and at least 5+ GB free disk for the bounded 4 GB LRU media relay cache
 - A Google Cloud project with Firestore (Native mode) and Secret Manager enabled
-- A Cloudflare account (free tier) for R2 storage (24-hour auto-expiring preview packs and private clips with zero egress fees)
 - A public domain name (e.g., `https://example.com`) pointing to your VPS
 
 Install the pinned toolchain and web dependencies:
@@ -61,31 +60,11 @@ The guided script prompts for a **Zone → DNS → Edit** token scoped to your s
 
 ---
 
-## 4. Cloudflare R2 Media Storage (1-Day / 24-Hour Auto-Expiring)
-
-Cloudflare R2 stores 5-second timeline sprite sheets and private extracted MP4 clips with zero egress fees. Run:
-
-```bash
-mise run fnox:store-r2-credentials
-```
-
-The script guides you through:
-1. Creating an R2 bucket (default: `stream-cab-previews`).
-2. Adding an **Object Lifecycle Rule** (`expire-media-24h`) that **deletes uploaded objects after 1 day (24 hours)**.
-3. Creating a scoped **R2 API Token** with **Object Read & Write** permissions restricted to that bucket.
-4. Encrypting `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY` into `fnox.toml`.
-
-If you skip this step, Cloud Run still deploys, but sprite sheets and clips fall back to ephemeral `/tmp/data-server/blobs` storage (cleared whenever a container scales down or restarts).
-
----
-
-## 5. Google OAuth 2.0 Web Client (`openid` + `youtube.upload` Only)
+## 4. Google OAuth 2.0 Web Client (`openid` + `youtube.upload` Only)
 
 Stream Cab requests **zero Google PII**—only `openid` for sign-in and `https://www.googleapis.com/auth/youtube.upload` when a player opts to upload directly to YouTube. **`email` and `profile` are NOT requested.**
 
-If you are using a custom domain, set `HUB_BASE_URL` first. If you are using `*.run.app`, run `mise run deploy` once first so the Cloud Run URL exists, then come back to this step.
-
-Run:
+Set `HUB_BASE_URL` first, then run:
 
 ```bash
 mise run fnox:store-gcloud-api-credentials
@@ -108,7 +87,7 @@ Provide the downloaded `client_secret_*.json` file (or paste the ID and secret).
 
 ---
 
-## 6. GCP One-Time Setup & Super-Admin Bootstrap
+## 5. GCP One-Time Setup & Super-Admin Bootstrap
 
 Sign in to Google Cloud inside the project's hermetic `.gcloud/` directory:
 
@@ -154,14 +133,14 @@ Once redeemed, the bootstrap code (and any other unredeemed system bootstrap cod
 
 ---
 
-## 7. Google OAuth Verification Checklist
+## 6. Google OAuth Verification Checklist
 
 Publishing your app on the **Audience** screen immediately enables production sign-in for up to **100 lifetime unique users** (with a one-time "Google hasn't verified this app" screen; personal YouTube accounts work, while Brand Accounts require verification).
 
 To remove the 100-user cap, hide the warning screen, and support YouTube Brand Accounts, complete Google's free **Sensitive Scope verification** for `https://www.googleapis.com/auth/youtube.upload`:
 
 - [ ] **Homepage live** at `https://example.com` clearly describing what Stream Cab does and linking to the Privacy Policy and Terms of Service.
-- [ ] **Privacy Policy live** at `https://example.com/privacy` explaining `openid` + optional `youtube.upload` (no `email` or `profile` collected), encrypted token storage, 24-hour R2 deletion of sprite sheets and clips, and user data deletion/revocation steps.
+- [ ] **Privacy Policy live** at `https://example.com/privacy` explaining `openid` + optional `youtube.upload` (no `email` or `profile` collected), encrypted token storage, local cab media storage with temporary VPS relay caching, and user data deletion/revocation steps.
 - [ ] **Terms of Service live** at `https://example.com/terms`.
 - [ ] **Domain verified** in Google Search Console under the same Google account that owns the GCP project.
 - [ ] **Branding matches** the exact app name, logo (optional), support email, and links (`https://example.com`, `/privacy`, `/terms`).
@@ -175,7 +154,7 @@ To remove the 100-user cap, hide the warning screen, and support YouTube Brand A
 
 ---
 
-## 8. Environment Variable Reference
+## 7. Environment Variable Reference
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
@@ -187,13 +166,10 @@ To remove the 100-user cap, hide the warning screen, and support YouTube Brand A
 | `GOOGLE_CLIENT_ID` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client ID (Secret Manager in prod). |
 | `GOOGLE_CLIENT_SECRET` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client Secret (Secret Manager in prod). |
 | `ENCRYPTION_KEY_HEX` | Production | auto-generated file in `DATA_DIR` | 32-byte (64 hex chars) AES-256-GCM key for encrypting YouTube refresh tokens (`stream-cab-encryption-key` in Secret Manager). |
-| `R2_ACCOUNT_ID` | Recommended in prod | — | Cloudflare Account ID for R2 S3-compatible media storage. |
-| `R2_BUCKET` | No | `stream-cab-previews` | Cloudflare R2 bucket name for 24-hour sprite sheets and private MP4 clips. |
-| `R2_ACCESS_KEY_ID` | Recommended in prod | — | Cloudflare R2 Access Key ID (Secret Manager in prod). |
-| `R2_SECRET_ACCESS_KEY` | Recommended in prod | — | Cloudflare R2 Secret Access Key (Secret Manager in prod). |
-| `R2_ENDPOINT` | No | derived from `R2_ACCOUNT_ID` | Optional custom S3-compatible endpoint URL for R2 testing/overrides. |
+| `CACHE_DIR` | No | `<DATA_DIR>/cache` | Directory for the bounded VPS LRU media relay cache (HLS segments, filmstrips, clips). |
+| `CACHE_MAX_BYTES` | No | `4294967296` (4 GiB) | Max disk size in bytes for the VPS LRU media relay cache. |
 | `GITHUB_REPO` | No | `kevinmost/stream-cab` | GitHub repository (`owner/repo`) used for daemon installer links and release tag lookup. |
-| `DATA_DIR` | Local / fallback | `./data-server` (`/tmp/data-server` in container) | Directory for SQLite DB and ephemeral fallback blob storage. |
+| `DATA_DIR` | Local / VPS | `./data-server` | Directory for SQLite DB (local) and the bounded LRU media cache (`<DATA_DIR>/cache`). |
 | `PORT` | No | `8080` | HTTP listen port. |
 | `COOKIE_SECURE` | No | `true` when `PUBLIC_BASE_URL` is `https://` | Override `Secure` attribute on session/OAuth cookies. |
 | `DAEMON_IDLE_POLL_SEC` | No | `15` | Daemon heartbeat interval when no viewer or active work is queued. |
@@ -212,21 +188,17 @@ mise run dev               # run cmd/server locally with SQLite + fnox secrets
 
 ---
 
-## 9. Deploy to the VPS
+## 8. Deploy to the VPS
 
-`mise run vps:deploy` builds the committed code, installs it on your own Ubuntu server behind [Caddy](../deploy/vps/Caddyfile.template), and leaves DNS and Cloud Run alone.
-
-> **Shared live data:** the VPS and Cloud Run use the same Firestore database and R2 bucket. Deploy the same commit to both and compare each home page's version: `curl -sS https://example.com/ | grep -oE '"version": ?"[^"]*"'` (on Cloud Run, Google answers `/healthz` with its own 404 page). Before the DNS switch, see [Test Before Switching DNS](#test-before-switching-dns). Anything you do on the test copy changes real data.
+`mise run vps:deploy` builds the committed code, installs it on your own Ubuntu server behind [Caddy](../deploy/vps/Caddyfile.template), and leaves DNS alone.
 
 ### VPS Requirements
 
 - Ubuntu on x86_64 with systemd. The end-to-end install test targets Ubuntu 26.04; other releases are untested.
 - SSH key login for `root` that works without a prompt. Connect once by hand with `ssh root@203.0.113.10` and verify the host key fingerprint (for example, against your provider's console) so it is in `known_hosts`.
 - A firewall allowing inbound TCP **22, 80 and 443 only**. The app listens on every interface on port 8080, so the firewall **must block 8080**. No script configures or checks this.
-- A public DNS name in `HUB_BASE_URL` (`https://example.com`, lowercase, no port or path).
-- The Google Cloud setup from sections 5 and 6 (OAuth client, Firestore, Secret Manager) and `mise run gcloud:auth`.
-- R2 (section 4). It is **required** here, as is `HUB_CONTACT_EMAIL`.
-- The `stream-cab-encryption-key` secret, created by `mise run deploy`. Run that at least once first.
+- A public DNS name in `HUB_BASE_URL` (`https://example.com`, lowercase, no port or path) and `HUB_CONTACT_EMAIL`.
+- The Google Cloud setup from sections 4 and 5 (OAuth client, Firestore, Secret Manager `stream-cab-encryption-key`) and `mise run gcloud:auth`.
 
 ### VPS Service Account (One Time)
 

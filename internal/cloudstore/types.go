@@ -3,7 +3,6 @@ package cloudstore
 import (
 	"context"
 	"errors"
-	"io"
 	"slices"
 	"strings"
 	"time"
@@ -178,7 +177,7 @@ type Cab struct {
 	OBSCaptureSource  string    `json:"obs_capture_source,omitempty" firestore:"obs_capture_source,omitempty"`
 	OBSSources        []string  `json:"obs_sources,omitempty" firestore:"obs_sources,omitempty"`
 	AutoSaveDisabled  bool      `json:"auto_save_disabled,omitempty" firestore:"auto_save_disabled,omitempty"`
-	TunnelEnabled     bool      `json:"tunnel_enabled,omitempty" firestore:"tunnel_enabled,omitempty"`
+	LowBitratePreview bool      `json:"low_bitrate_preview,omitempty" firestore:"low_bitrate_preview,omitempty"`
 	DaemonTokenHash   string    `json:"-" firestore:"daemon_token_hash"`
 	OBSConnected      bool      `json:"obs_connected" firestore:"obs_connected"`
 	RecordingActive   bool      `json:"recording_active" firestore:"recording_active"`
@@ -204,14 +203,14 @@ func (c Cab) Online(now time.Time) bool {
 // CabSettings lists the admin-editable cab settings to change. A nil field leaves the stored
 // value alone; a non-nil empty string or false is stored.
 type CabSettings struct {
-	Name             *string
-	GameType         *string
-	OBSCaptureSource *string
-	AutoSaveDisabled *bool
-	TunnelEnabled    *bool
+	Name              *string
+	GameType          *string
+	OBSCaptureSource  *string
+	AutoSaveDisabled  *bool
+	LowBitratePreview *bool
 }
 
-// DVRChunkMeta describes one completed local recording chunk and its R2 sprite sheet metadata.
+// DVRChunkMeta describes one local recording chunk (or live-edge snapshot) and its filmstrip metadata.
 type DVRChunkMeta struct {
 	ID                 string    `json:"id" firestore:"id"`
 	Filename           string    `json:"filename" firestore:"filename"`
@@ -219,17 +218,26 @@ type DVRChunkMeta struct {
 	EndTime            time.Time `json:"end_time" firestore:"end_time"`
 	DurationSec        float64   `json:"duration_sec" firestore:"duration_sec"`
 	SizeBytes          int64     `json:"size_bytes" firestore:"size_bytes"`
-	SpriteBlobKey      string    `json:"-" firestore:"sprite_blob_key"`
+	SpriteFile         string    `json:"-" firestore:"sprite_file,omitempty"`
+	SpriteRev          string    `json:"sprite_rev,omitempty" firestore:"sprite_rev,omitempty"`
+	Live               bool      `json:"live,omitempty" firestore:"live,omitempty"`
 	SpriteCols         int       `json:"sprite_cols" firestore:"sprite_cols"`
 	SpriteRows         int       `json:"sprite_rows" firestore:"sprite_rows"`
 	SpriteTileW        int       `json:"sprite_tile_w" firestore:"sprite_tile_w"`
 	SpriteTileH        int       `json:"sprite_tile_h" firestore:"sprite_tile_h"`
 	SpriteIntervalSec  int       `json:"sprite_interval_sec" firestore:"sprite_interval_sec"`
 	SpriteFrames       int       `json:"sprite_frames" firestore:"sprite_frames"`
-	SpriteByteLen      int64     `json:"-" firestore:"sprite_byte_len,omitempty"`
-	FrameSizes         []int     `json:"-" firestore:"frame_sizes,omitempty"`
 	WaveformPeaks      string    `json:"waveform_peaks,omitempty" firestore:"waveform_peaks,omitempty"`
 	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty" firestore:"waveform_interval_ms,omitempty"`
+}
+
+// HLSGeneration describes a contiguous run of fMP4/HLS segments produced from one OBS recording
+// generation (init-<ID>.mp4 + seg-<ID>-<FirstSeq+i>.m4s).
+type HLSGeneration struct {
+	ID          string    `json:"id" firestore:"id"`
+	StartTime   time.Time `json:"start_time" firestore:"start_time"`
+	FirstSeq    int       `json:"first_seq" firestore:"first_seq"`
+	DurationsMs []int     `json:"durations_ms" firestore:"durations_ms"`
 }
 
 // DVRAnnotation represents a contiguous time span where one or more raw game tags were detected.
@@ -256,14 +264,15 @@ type DVRSongAnnotation struct {
 	Players   []DVRSongPlayer `json:"players,omitempty" firestore:"players,omitempty"`
 }
 
-// CabTimeline holds the latest rolling DVR chunk manifest and annotations synced by a cab daemon.
+// CabTimeline holds the latest rolling DVR chunk manifest, HLS generations, and annotations synced by a cab daemon.
 type CabTimeline struct {
-	CabID       string              `json:"cab_id" firestore:"cab_id"`
-	ArcadeSlug  string              `json:"arcade_slug" firestore:"arcade_slug"`
-	Chunks      []DVRChunkMeta      `json:"chunks" firestore:"chunks"`
-	Annotations []DVRAnnotation     `json:"annotations,omitempty" firestore:"annotations,omitempty"`
-	Songs       []DVRSongAnnotation `json:"songs,omitempty" firestore:"songs,omitempty"`
-	UpdatedAt   time.Time           `json:"updated_at" firestore:"updated_at"`
+	CabID          string              `json:"cab_id" firestore:"cab_id"`
+	ArcadeSlug     string              `json:"arcade_slug" firestore:"arcade_slug"`
+	Chunks         []DVRChunkMeta      `json:"chunks" firestore:"chunks"`
+	HLSGenerations []HLSGeneration     `json:"hls_generations,omitempty" firestore:"hls_generations,omitempty"`
+	Annotations    []DVRAnnotation     `json:"annotations,omitempty" firestore:"annotations,omitempty"`
+	Songs          []DVRSongAnnotation `json:"songs,omitempty" firestore:"songs,omitempty"`
+	UpdatedAt      time.Time           `json:"updated_at" firestore:"updated_at"`
 }
 
 // ClipStatus enumerates private extracted clip lifecycle states.
@@ -277,7 +286,7 @@ const (
 	ClipStatusFailed     ClipStatus = "failed"
 )
 
-// Clip represents a private, 24-hour player-extracted MP4 clip stored in R2.
+// Clip represents a private, 24-hour player-extracted MP4 clip stored on the cab PC and streamed over the tunnel.
 type Clip struct {
 	ID            string     `json:"id" firestore:"id"`
 	ArcadeSlug    string     `json:"arcade_slug" firestore:"arcade_slug"`
@@ -292,7 +301,6 @@ type Clip struct {
 	BytesUploaded int64      `json:"bytes_uploaded" firestore:"bytes_uploaded"`
 	Status        ClipStatus `json:"status" firestore:"status"`
 	StatusDetail  string     `json:"status_detail" firestore:"status_detail"`
-	VideoBlobKey  string     `json:"-" firestore:"video_blob_key"`
 	ErrorMessage  string     `json:"error_message,omitempty" firestore:"error_message"`
 	AutoSaved     bool       `json:"auto_saved,omitempty" firestore:"auto_saved,omitempty"`
 	CreatedAt     time.Time  `json:"created_at" firestore:"created_at"`
@@ -455,47 +463,4 @@ type Store interface {
 	GetCommand(ctx context.Context, cmdID string) (Command, error)
 	UpdateCommand(ctx context.Context, cmd Command) error
 	ListPendingCommandsByCab(ctx context.Context, cabID string, now time.Time) ([]Command, error)
-}
-
-// BlobStore stores sprite sheets and private MP4 clips in object storage (R2 in production) or local disk (dev/tests).
-type BlobStore interface {
-	Put(ctx context.Context, key, contentType string, r io.Reader) error
-	Open(ctx context.Context, key string) (io.ReadCloser, string, int64, error)
-	Close() error
-}
-
-// DeletingBlobStore extends BlobStore with object deletion for explicit clip cleanup.
-type DeletingBlobStore interface {
-	BlobStore
-	Delete(ctx context.Context, key string) error
-}
-
-// RangeBlobStore extends BlobStore with inclusive byte-range reads [start, end] for packed previews.
-type RangeBlobStore interface {
-	BlobStore
-	OpenRange(ctx context.Context, key string, start, end int64) (io.ReadCloser, string, int64, error)
-}
-
-// PresigningBlobStore extends BlobStore with presigned GET/PUT URL generation for direct object access.
-type PresigningBlobStore interface {
-	BlobStore
-	PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error)
-	PresignPut(ctx context.Context, key, contentType string, expiry time.Duration) (string, error)
-	PublicHost() string
-}
-
-// CompletedPart identifies an uploaded S3/R2 multipart upload chunk.
-type CompletedPart struct {
-	PartNumber int    `json:"part_number"`
-	ETag       string `json:"etag"`
-}
-
-// MultipartBlobStore extends PresigningBlobStore with download dispositions and S3 multipart uploads.
-type MultipartBlobStore interface {
-	PresigningBlobStore
-	PresignGetWithDisposition(ctx context.Context, key, contentDisposition string, expiry time.Duration) (string, error)
-	CreateMultipartUpload(ctx context.Context, key, contentType string) (string, error)
-	PresignUploadPart(ctx context.Context, key, uploadID string, partNumber int, expiry time.Duration) (string, error)
-	CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []CompletedPart) error
-	AbortMultipartUpload(ctx context.Context, key, uploadID string) error
 }

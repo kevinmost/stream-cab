@@ -21,9 +21,7 @@ GIT="$(command -v git)"
 
 ENC_KEY="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 CLIENT_SECRET="client secret #1 \"q\" 'a' \\b \\\\ \$HOME \`x\` é€ "
-R2_KEY_ID="r2-key-id-SECRETVALUE"
-R2_SECRET="r2-secret-SECRETVALUE"
-SECRETS=(-e "${ENC_KEY}" -e "client secret #1" -e "${R2_KEY_ID}" -e "${R2_SECRET}" -e PRIVATEKEYMATERIAL -e TLSKEYMATERIAL)
+SECRETS=(-e "${ENC_KEY}" -e "client secret #1" -e PRIVATEKEYMATERIAL -e TLSKEYMATERIAL)
 
 # ---------------------------------------------------------------------------
 # Stubs
@@ -247,7 +245,7 @@ case "\$command" in
     for file in install.sh stream-cab.service Caddyfile.template; do
       cmp -s "\$staged/\$file" "\$CASE/repo/deploy/vps/\$file" || echo "BAD uploaded \$file differs" >>"\$CASE/bad.log"
     done
-    for secret in "\$FAKE_ENC_KEY" "\$R2_SECRET_ACCESS_KEY" PRIVATEKEYMATERIAL TLSKEYMATERIAL; do
+    for secret in "\$FAKE_ENC_KEY" PRIVATEKEYMATERIAL TLSKEYMATERIAL; do
       if grep -rqF -- "\$secret" "\$CASE/tmp" "\$CASE/repo"; then echo "BAD secret on local disk" >>"\$CASE/bad.log"; fi
     done
     while [ \$# -gt 1 ]; do
@@ -396,8 +394,7 @@ deploy() { # VAR=value overrides
     GOOGLE_APPLICATION_CREDENTIALS=/nonexistent FAKE_ENC_KEY="${ENC_KEY}" \
     HUB_VPS_HOST=vps.test.invalid HUB_GCP_PROJECT_ID=test-project HUB_BASE_URL=https://cab.test.invalid/ \
     HUB_CONTACT_EMAIL=ops@test.invalid HUB_GOOGLE_CLIENT_ID=client-id \
-    HUB_GOOGLE_CLIENT_SECRET="${CLIENT_SECRET}" R2_ACCOUNT_ID=account \
-    R2_ACCESS_KEY_ID="${R2_KEY_ID}" R2_SECRET_ACCESS_KEY="${R2_SECRET}" \
+    HUB_GOOGLE_CLIENT_SECRET="${CLIENT_SECRET}" \
     ${TLS_ENV[@]+"${TLS_ENV[@]}"} \
     "$@" ${DRIVE[@]+"${DRIVE[@]}"} ${WRAP[@]+"${WRAP[@]}"} /bin/bash ${FLAGS[@]+"${FLAGS[@]}"} "${CASE}/repo/deploy/vps/deploy-vps.sh" \
     >"${CASE}/out" 2>&1 </dev/null || STATUS=$?
@@ -529,7 +526,7 @@ says_unknown() {
 # ---------------------------------------------------------------------------
 
 for var in HUB_VPS_HOST HUB_GCP_PROJECT_ID HUB_BASE_URL HUB_CONTACT_EMAIL HUB_GOOGLE_CLIENT_ID \
-  HUB_GOOGLE_CLIENT_SECRET R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+  HUB_GOOGLE_CLIENT_SECRET; do
   new_case "missing ${var}"
   deploy "${var}="
   status_is 1
@@ -576,7 +573,7 @@ bad_input "only apply to" "HUB_VPS_CERT_FILE=${WORK}/c.pem" "HUB_VPS_KEY_FILE=${
 bad_input "not a readable file" HUB_VPS_TLS_MODE=file "HUB_VPS_CERT_FILE=${WORK}/none" "HUB_VPS_KEY_FILE=${WORK}/c.pem"
 bad_input "control character" "HUB_GOOGLE_CLIENT_SECRET=a
 b"
-bad_input "control character" "R2_SECRET_ACCESS_KEY=a$(printf '\t')b"
+bad_input "control character" "HUB_GOOGLE_CLIENT_ID=a$(printf '\t')b"
 bad_input "control character" "HUB_CONTACT_EMAIL=a$(printf '\r')"
 
 for host in 192.0.2.7 2001:db8::7; do
@@ -692,12 +689,8 @@ env_is PUBLIC_BASE_URL https://cab.test.invalid
 env_is CONTACT_EMAIL ops@test.invalid
 env_is GOOGLE_CLIENT_ID client-id
 env_is GOOGLE_CLIENT_SECRET "${CLIENT_SECRET}"
-env_is R2_ACCOUNT_ID account
-env_is R2_BUCKET stream-cab-previews
-env_is R2_ACCESS_KEY_ID "${R2_KEY_ID}"
-env_is R2_SECRET_ACCESS_KEY "${R2_SECRET}"
 env_is ENCRYPTION_KEY_HEX "${ENC_KEY}"
-[[ "$(wc -l <"${CASE}/server.env.seen" | tr -d ' ')" == 12 ]] || fail "env file does not have 12 lines"
+[[ "$(wc -l <"${CASE}/server.env.seen" | tr -d ' ')" == 8 ]] || fail "env file does not have 8 lines"
 # shellcheck disable=SC2016 # the literal text expected in the env file
 grep -qF 'GOOGLE_CLIENT_SECRET="client secret #1 \"q\" '"'a'"' \\b \\\\ \$HOME \`x\` é€ "' "${CASE}/server.env.seen" ||
   fail "client secret is not escaped as systemd expects"

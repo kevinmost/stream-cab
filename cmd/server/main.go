@@ -88,37 +88,11 @@ func main() {
 	}
 	defer st.Close()
 
-	var blobs cloudstore.BlobStore
-	r2AccountID := strings.TrimSpace(os.Getenv("R2_ACCOUNT_ID"))
-	r2AccessKey := strings.TrimSpace(os.Getenv("R2_ACCESS_KEY_ID"))
-	r2SecretKey := strings.TrimSpace(os.Getenv("R2_SECRET_ACCESS_KEY"))
-	r2Endpoint := strings.TrimSpace(os.Getenv("R2_ENDPOINT"))
-	r2Bucket := envOr("R2_BUCKET", "stream-cab-previews")
-	r2Configured := false
-	if r2AccountID != "" && r2AccessKey != "" && r2SecretKey != "" {
-		blobs, err = cloudstore.OpenR2(cloudstore.R2Config{
-			AccountID:       r2AccountID,
-			Bucket:          r2Bucket,
-			AccessKeyID:     r2AccessKey,
-			SecretAccessKey: r2SecretKey,
-			Endpoint:        r2Endpoint,
-		})
-		if err != nil {
-			logger.Error("Failed to initialize R2 blob store", "bucket", r2Bucket, "err", err)
-			os.Exit(1)
-		}
-		r2Configured = true
-	} else {
-		if backend == "firestore" {
-			logger.Warn("R2 credentials not configured; falling back to local disk blob store")
-		}
-		blobs, err = cloudstore.OpenDiskBlobStore(filepath.Join(dataDir, "blobs"))
-		if err != nil {
-			logger.Error("Failed to open disk blob store", "err", err)
-			os.Exit(1)
-		}
+	cacheMaxBytes := envInt64("CACHE_MAX_BYTES", cloudserver.DefaultCacheMaxBytes)
+	cacheDir := strings.TrimSpace(os.Getenv("CACHE_DIR"))
+	if cacheDir == "" {
+		cacheDir = filepath.Join(dataDir, "cache")
 	}
-	defer blobs.Close()
 
 	secureCookies := strings.HasPrefix(strings.ToLower(publicBaseURL), "https://")
 	if v := os.Getenv("COOKIE_SECURE"); v != "" {
@@ -132,7 +106,7 @@ func main() {
 	signingSum := sha256.Sum256(key)
 
 	googleClient := auth.NewGoogleClient(googleClientID, googleClientSecret, publicBaseURL+"/auth/google/callback")
-	srv := cloudserver.New(st, blobs, googleClient, cloudserver.Config{
+	srv := cloudserver.New(st, googleClient, cloudserver.Config{
 		PublicBaseURL: publicBaseURL,
 		SigningSecret: signingSum[:],
 		SessionTTL:    90 * 24 * time.Hour,
@@ -143,6 +117,8 @@ func main() {
 		ServerVersion: version,
 		ReleaseRepo:   releaseRepo,
 		ContactEmail:  contactEmail,
+		CacheDir:      cacheDir,
+		CacheMaxBytes: cacheMaxBytes,
 	})
 
 	if _, _, err := srv.EnsureBootstrapSuperAdminInvite(ctx); err != nil {
@@ -167,7 +143,8 @@ func main() {
 		"version", version,
 		"port", port,
 		"backend", backend,
-		"r2_configured", r2Configured,
+		"cache_dir", cacheDir,
+		"cache_max_bytes", cacheMaxBytes,
 		"public_url", publicBaseURL,
 		"log_level", logLevel.String(),
 	)
@@ -188,6 +165,15 @@ func envOr(key, fallback string) string {
 func envInt(key string, fallback int) int {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return fallback
+}
+
+func envInt64(key string, fallback int64) int64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			return n
 		}
 	}

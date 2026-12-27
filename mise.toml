@@ -139,10 +139,6 @@ run = "fnox exec -- bash deploy/cf-dmarc.sh check-security-txt"
 hint = "Deploy the latest server so /.well-known/security.txt returns HTTP 200."
 timeout = "15s"
 
-[tasks."fnox:store-r2-credentials"]
-description = "Guided setup to store Cloudflare R2 preview storage credentials in fnox.toml"
-run = "fnox exec -- bash deploy/store-r2-credentials.sh"
-
 [tasks."gcloud:auth"]
 description = "Sign into Google Cloud interactively inside the hermetic .gcloud/ dir"
 run = "sh -c 'unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE; exec gcloud auth login'"
@@ -158,7 +154,7 @@ fnox exec -- sh -c '
 """
 
 [tasks.dev]
-description = "Run Stream Cab locally (SQLite + disk blobs) reading optional OAuth and R2 config from fnox"
+description = "Run Stream Cab locally (SQLite + local LRU cache) reading optional OAuth config from fnox"
 depends = ["web:build"]
 run = """
 fnox exec -- sh -c '
@@ -202,6 +198,6 @@ fnox exec -- sh -c '
 '''
 
 [tasks."server:dev"]
-description = "Run Stream Cab locally without fnox (SQLite + disk blobs fallback)"
+description = "Run Stream Cab locally without fnox (SQLite + local LRU cache)"
 depends = ["web:build"]
 run = "sh -c 'unset GCP_PROJECT_ID GOOGLE_APPLICATION_CREDENTIALS; exec go run ./cmd/server'"

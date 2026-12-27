@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,10 +36,6 @@ type tunnelEnv struct {
 func newTunnelEnv(t *testing.T) *tunnelEnv {
 	t.Helper()
 	e := &tunnelEnv{autoSaveTestEnv: newAutoSaveTestEnv(t)}
-	e.cab.TunnelEnabled = true
-	if err := e.store.UpsertCab(t.Context(), e.cab); err != nil {
-		t.Fatal(err)
-	}
 	e.srv.cfg.IdlePollSec = 1
 	e.srv.cfg.TunnelRecheck = 50 * time.Millisecond
 	inner := logging.HTTPMiddleware(slog.New(slog.DiscardHandler), e.srv)
@@ -176,106 +173,227 @@ func TestTunnelBadTokenKeepsHeartbeatPolling(t *testing.T) {
 			t.Fatalf("auth %q = %d, want 401", auth, resp.StatusCode)
 		}
 	}
-	start := e.handshakes.Load()
 	startDaemon(t, url, "wrong")
 	// The daemon polls every 10s after a refused heartbeat, so this waits for the second one.
 	eventually(t, "heartbeats with a bad token", func() bool { return e.heartbeats.Load() >= 2 })
-	// It only dials once an accepted heartbeat says the tunnel is on.
-	if e.connected() || e.handshakes.Load() != start {
-		t.Fatalf("connected=%v handshakes=%d", e.connected(), e.handshakes.Load()-start)
+	if e.connected() {
+		t.Fatal("connected with a bad token")
 	}
 }
 
-// A bare client ignores the heartbeat, so only the server's recheck can drop it.
-func TestTunnelDroppedWhenSwitchedOffElsewhere(t *testing.T) {
+func TestLowBitratePreviewSettingAndHeartbeatCompat(t *testing.T) {
 	e := newTunnelEnv(t)
+	path := "/api/arcades/club-piu/admin/cabs/piu-1"
+
+	// Any arcade admin can toggle low_bitrate_preview.
+	if code, out := e.putJSON(t, e.ownerCl, path, map[string]any{"low_bitrate_preview": true}); code != http.StatusOK {
+		t.Fatalf("enable low_bitrate_preview = %d %v", code, out)
+	}
+	cab, err := e.store.GetCab(t.Context(), e.cab.ID)
+	if err != nil || !cab.LowBitratePreview {
+		t.Fatalf("stored cab = (%+v, %v), want LowBitratePreview=true", cab, err)
+	}
+
+	// Heartbeat returns low_bitrate_preview and keeps tunnel_enabled=true for v0.6.20 compatibility.
+	req, _ := http.NewRequest(http.MethodPost, e.ts.URL+"/daemon/v1/heartbeat", bytes.NewBufferString(`{"obs_connected":true,"recording_active":true}`))
+	req.Header.Set("Authorization", "Bearer "+e.cabToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var hb map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&hb); err != nil {
+		t.Fatal(err)
+	}
+	if hb["low_bitrate_preview"] != true || hb["tunnel_enabled"] != true {
+		t.Fatalf("heartbeat = %+v, want low_bitrate_preview=true and tunnel_enabled=true", hb)
+	}
+}
+
+func TestTunnelLiveHLSAndClipStreamingEndToEnd(t *testing.T) {
+	e := newTunnelEnv(t)
+	url := e.serve(t)
+
+	hlsDir := t.TempDir()
+	spritesDir := t.TempDir()
+	clipsDir := t.TempDir()
+
+	initBytes := []byte("FTYP_MOOV_INIT_G1")
+	seg0Bytes := []byte("MOOF_MDAT_SEG_0")
+	seg1Bytes := []byte("MOOF_MDAT_SEG_1")
+	spriteBytes := []byte("FILMSTRIP_JPEG_DATA")
+	clipBytes := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+
+	if err := os.WriteFile(filepath.Join(hlsDir, "init-g1.mp4"), initBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hlsDir, "seg-g1-000000.m4s"), seg0Bytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hlsDir, "seg-g1-000001.m4s"), seg1Bytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spritesDir, "chunk-1.jpg"), spriteBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clipsDir, "clip-tun-1.mp4"), clipBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	client := tunnel.NewClient(tunnel.ClientConfig{
-		ServerURL: e.serve(t), Token: e.cabToken, Logger: slog.New(slog.DiscardHandler),
+		ServerURL: url,
+		Token:     e.cabToken,
+		Roots: map[string]tunnel.Root{
+			tunnel.RootHLS:     {Dir: func() string { return hlsDir }},
+			tunnel.RootSprites: {Dir: func() string { return spritesDir }},
+			tunnel.RootClips:   {Dir: func() string { return clipsDir }},
+		},
+		Logger: slog.New(slog.DiscardHandler),
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); client.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
-	eventually(t, "tunnel", e.connected)
+	eventually(t, "tunnel connected", e.connected)
 
-	before := e.handshakes.Load()
-	e.cab.TunnelEnabled = false
-	if err := e.store.UpsertCab(t.Context(), e.cab); err != nil {
-		t.Fatal(err)
+	// Push timeline with chunk sprite and HLS generation.
+	t0 := time.Now().UTC().Add(-20 * time.Second).Truncate(time.Second)
+	tlBody, _ := json.Marshal(map[string]any{
+		"chunks": []map[string]any{
+			{
+				"id":          "chunk-1",
+				"filename":    "chunk-1.mkv",
+				"start_time":  t0,
+				"end_time":    t0.Add(10 * time.Second),
+				"duration_sec": 10,
+				"sprite_file": "chunk-1.jpg",
+				"sprite_cols": 10,
+				"sprite_rows": 1,
+			},
+		},
+		"hls_generations": []cloudstore.HLSGeneration{
+			{ID: "g1", StartTime: t0, FirstSeq: 0, DurationsMs: []int{4000, 4050}},
+		},
+	})
+	tlReq, _ := http.NewRequest(http.MethodPost, e.ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(tlBody))
+	tlReq.Header.Set("Authorization", "Bearer "+e.cabToken)
+	tlReq.Header.Set("Content-Type", "application/json")
+	tlResp, err := http.DefaultClient.Do(tlReq)
+	if err != nil || tlResp.StatusCode != http.StatusOK {
+		t.Fatalf("post timeline = (%v, %v)", tlResp, err)
 	}
-	eventually(t, "drop", func() bool { return !e.connected() })
-	eventually(t, "refused reconnect", func() bool { return e.handshakes.Load() > before })
-	time.Sleep(100 * time.Millisecond)
-	if e.connected() {
-		t.Fatal("switched-off cab reconnected")
-	}
-}
+	_ = tlResp.Body.Close()
 
-func TestTunnelSwitch(t *testing.T) {
-	e := newTunnelEnv(t)
-	e.srv.cfg.TunnelRecheck = time.Hour // the admin action itself must drop the tunnel
-	path := "/api/arcades/club-piu/admin/cabs/piu-1"
-	e.cab.TunnelEnabled = false
-	if err := e.store.UpsertCab(t.Context(), e.cab); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.store.AddSuperAdmin(t.Context(), "sub-super"); err != nil {
-		t.Fatal(err)
-	}
-	superCl, _ := loginClient(t, e.ts.URL, "super", "return_to=/admin")
-	set := func(cl *http.Client, payload map[string]any, want int) {
-		t.Helper()
-		if code, out := e.putJSON(t, cl, path, payload); code != want {
-			t.Fatalf("update %v = %d %v, want %d", payload, code, out, want)
-		}
-	}
-
-	// Off: the daemon does not dial, and the server refuses a daemon that does.
-	url := e.serve(t)
-	startDaemon(t, url, e.cabToken)
-	e.awaitHeartbeats(t, "while off")
-	if n := e.handshakes.Load(); n != 0 || e.connected() {
-		t.Fatalf("switched off: handshakes=%d connected=%v", n, e.connected())
-	}
-	req, _ := http.NewRequest(http.MethodGet, url+tunnel.Path, nil)
-	req.Header.Set("Authorization", "Bearer "+e.cabToken)
-	resp, err := http.DefaultClient.Do(req)
+	// 1. Timeline response includes hls_playlist_url, hls_generations, and sprite_url.
+	getTL, err := e.ownerCl.Get(e.ts.URL + "/api/arcades/club-piu/cabs/piu-1/dvr/timeline")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("handshake while off = %d, want 403", resp.StatusCode)
+	var tlOut struct {
+		HLSPlaylistURL string                     `json:"hls_playlist_url"`
+		HLSGenerations []cloudstore.HLSGeneration `json:"hls_generations"`
+		Chunks         []dvrChunkView             `json:"chunks"`
+	}
+	if err := json.NewDecoder(getTL.Body).Decode(&tlOut); err != nil {
+		t.Fatal(err)
+	}
+	_ = getTL.Body.Close()
+	if tlOut.HLSPlaylistURL != "/api/arcades/club-piu/cabs/piu-1/dvr/hls/playlist.m3u8" || len(tlOut.HLSGenerations) != 1 {
+		t.Fatalf("timeline HLS fields unexpected: %+v", tlOut)
 	}
 
-	// An arcade owner cannot turn it on, and a refused update changes nothing.
-	set(e.ownerCl, map[string]any{"name": "Renamed", "tunnel_enabled": true}, http.StatusForbidden)
-	if cab, err := e.store.GetCab(t.Context(), e.cab.ID); err != nil || cab.TunnelEnabled || cab.Name != e.cab.Name {
-		t.Fatalf("cab after refused update = (%+v, %v)", cab, err)
+	// 2. Playlist renders HLS v7 with EXT-X-MAP and no ENDLIST while recording.
+	plResp, err := e.ownerCl.Get(e.ts.URL + tlOut.HLSPlaylistURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plText, _ := io.ReadAll(plResp.Body)
+	_ = plResp.Body.Close()
+	if plResp.StatusCode != http.StatusOK || !strings.Contains(string(plText), `#EXT-X-MAP:URI="files/init-g1.mp4"`) ||
+		!strings.Contains(string(plText), "files/seg-g1-000001.m4s") || strings.Contains(string(plText), "#EXT-X-ENDLIST") {
+		t.Fatalf("playlist unexpected (%d):\n%s", plResp.StatusCode, string(plText))
 	}
 
-	set(superCl, map[string]any{"tunnel_enabled": true}, http.StatusOK)
-	eventually(t, "tunnel after switching on", e.connected)
-
-	// Unrelated edits by the owner leave the switch and the connection alone.
-	before := e.handshakes.Load()
-	set(e.ownerCl, map[string]any{"name": "Renamed"}, http.StatusOK)
-	e.awaitHeartbeats(t, "after a rename")
-	if !e.connected() || e.handshakes.Load() != before {
-		t.Fatal("renaming the cab disturbed its tunnel")
+	// 3. HLS init, segment, and sprite stream over the tunnel (and unknown HLS files return 404).
+	for _, tc := range []struct {
+		path string
+		want []byte
+	}{
+		{"/api/arcades/club-piu/cabs/piu-1/dvr/hls/files/init-g1.mp4", initBytes},
+		{"/api/arcades/club-piu/cabs/piu-1/dvr/hls/files/seg-g1-000000.m4s", seg0Bytes},
+		{tlOut.Chunks[0].SpriteURL, spriteBytes},
+	} {
+		r, err := e.ownerCl.Get(e.ts.URL + tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK || !bytes.Equal(got, tc.want) {
+			t.Fatalf("GET %s = (%d, %q), want (200, %q)", tc.path, r.StatusCode, got, tc.want)
+		}
+	}
+	missResp, _ := e.ownerCl.Get(e.ts.URL + "/api/arcades/club-piu/cabs/piu-1/dvr/hls/files/seg-g1-000099.m4s")
+	_ = missResp.Body.Close()
+	if missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown HLS file status = %d, want 404", missResp.StatusCode)
 	}
 
-	set(superCl, map[string]any{"tunnel_enabled": false}, http.StatusOK)
-	eventually(t, "drop after switching off", func() bool { return !e.connected() })
-	e.awaitHeartbeats(t, "after switching off")
-	settled := e.handshakes.Load()
-	e.awaitHeartbeats(t, "while off again")
-	if e.connected() || e.handshakes.Load() != settled {
-		t.Fatal("daemon kept dialing after the tunnel was switched off")
+	// 4. Clip video streams with Range support and download disposition.
+	now := time.Now().UTC()
+	if err := e.store.CreateClip(t.Context(), cloudstore.Clip{
+		ID:         "clip-tun-1",
+		ArcadeSlug: "club-piu",
+		CabID:      "piu-1",
+		UserSub:    "sub-owner-a",
+		Title:      "Tunnel Finals",
+		Status:     cloudstore.ClipStatusReady,
+		SizeBytes:  int64(len(clipBytes)),
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		ExpiresAt:  now.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rangeReq, _ := http.NewRequest(http.MethodGet, e.ts.URL+"/api/arcades/club-piu/clips/clip-tun-1/video", nil)
+	rangeReq.Header.Set("Range", "bytes=5-14")
+	rangeResp, err := e.ownerCl.Do(rangeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRange, _ := io.ReadAll(rangeResp.Body)
+	_ = rangeResp.Body.Close()
+	if rangeResp.StatusCode != http.StatusPartialContent || !bytes.Equal(gotRange, clipBytes[5:15]) {
+		t.Fatalf("clip range GET = (%d, %q), want (206, %q)", rangeResp.StatusCode, gotRange, clipBytes[5:15])
 	}
 
-	set(superCl, map[string]any{"tunnel_enabled": true}, http.StatusOK)
-	eventually(t, "tunnel after switching on again", e.connected)
+	// 5. Uncached clip returns 503 when cab tunnel is offline.
+	cancel()
+	<-done
+	eventually(t, "tunnel offline", func() bool { return !e.connected() })
+	if err := e.store.CreateClip(t.Context(), cloudstore.Clip{
+		ID:         "clip-uncached",
+		ArcadeSlug: "club-piu",
+		CabID:      "piu-1",
+		UserSub:    "sub-owner-a",
+		Title:      "Offline Clip",
+		Status:     cloudstore.ClipStatusReady,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		ExpiresAt:  now.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	offResp, err := e.ownerCl.Get(e.ts.URL + "/api/arcades/club-piu/clips/clip-uncached/video")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = offResp.Body.Close()
+	if offResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("offline clip status = %d, want 503", offResp.StatusCode)
+	}
 }
 
 // racingStore runs hook once, after GetCab has loaded a cab and before it returns, so the caller
@@ -298,7 +416,7 @@ func TestAdminSavesDoNotRestoreStaleCab(t *testing.T) {
 	const rotatedHash = "rotated-elsewhere"
 	setSwitch := func(on bool) func(*testing.T, *autoSaveTestEnv) {
 		return func(t *testing.T, e *autoSaveTestEnv) {
-			if err := e.store.UpdateCabSettings(t.Context(), e.cab.ID, cloudstore.CabSettings{TunnelEnabled: &on}); err != nil {
+			if err := e.store.UpdateCabSettings(t.Context(), e.cab.ID, cloudstore.CabSettings{LowBitratePreview: &on}); err != nil {
 				t.Error(err)
 			}
 		}
@@ -367,8 +485,8 @@ func TestAdminSavesDoNotRestoreStaleCab(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cab.TunnelEnabled != tc.wantTunnel {
-				t.Errorf("tunnel enabled = %v, want %v", cab.TunnelEnabled, tc.wantTunnel)
+			if cab.LowBitratePreview != tc.wantTunnel {
+				t.Errorf("low_bitrate_preview = %v, want %v", cab.LowBitratePreview, tc.wantTunnel)
 			}
 
 			wantHash := e.cab.DaemonTokenHash
@@ -378,7 +496,7 @@ func TestAdminSavesDoNotRestoreStaleCab(t *testing.T) {
 				if tc.name == "rename while token rotated" {
 					wantHash = rotatedHash
 				}
-				if cab.Name != "Renamed" || out.Cab.Name != "Renamed" || out.Cab.TunnelEnabled != tc.wantTunnel {
+				if cab.Name != "Renamed" || out.Cab.Name != "Renamed" || out.Cab.LowBitratePreview != tc.wantTunnel {
 					t.Errorf("stored name %q, response %+v", cab.Name, out.Cab)
 				}
 			}

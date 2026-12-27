@@ -33,10 +33,6 @@ func (s *Server) handleDaemonTunnel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
-	if !cab.TunnelEnabled {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "The tunnel is turned off for this cab."})
-		return
-	}
 	upgrader := websocket.Upgrader{HandshakeTimeout: 10 * time.Second}
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -63,10 +59,10 @@ func (s *Server) handleDaemonTunnel(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 		}
 	}
-	s.cfg.Logger.Info("Cab tunnel dropped: token revoked or tunnel turned off", "cab_id", cab.ID)
+	s.cfg.Logger.Info("Cab tunnel dropped: token revoked or cab deleted", "cab_id", cab.ID)
 }
 
-// tunnelAllowed rechecks the cab's token and tunnel switch. Store failures count as allowed so an
+// tunnelAllowed rechecks the cab's token. Store failures count as allowed so an
 // outage does not drop working tunnels.
 func (s *Server) tunnelAllowed(ctx context.Context, cab cloudstore.Cab) bool {
 	ctx, cancel := context.WithTimeout(ctx, tunnelRecheckTimeout)
@@ -79,5 +75,5 @@ func (s *Server) tunnelAllowed(ctx context.Context, cab cloudstore.Cab) bool {
 		s.cfg.Logger.Warn("Cab tunnel recheck failed", "cab_id", cab.ID, "err", err)
 		return true
 	}
-	return current.ID == cab.ID && current.TunnelEnabled
+	return current.ID == cab.ID
 }
