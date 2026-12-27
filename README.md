@@ -33,21 +33,23 @@ Players sign in with Google (`openid` only — no email or profile info), choose
 ## How It Works
 
 ```text
-Player's Phone ──HTTPS──▶ Stream Cab Cloud Run (https://stream.cab/a/<slug>)
+Player's Phone ──HTTPS──▶ Stream Cab Server — Ubuntu VPS + Caddy + systemd (https://stream.cab/a/<slug>)
+                            │  • Automatic HTTPS via Caddy + hardened systemd service
                             │  • openid + optional youtube.upload (zero Google PII)
                             │  • Firestore: opaque sub, invites, memberships,
-                            │    timelines, clips & upload jobs
+                            │    timelines, clips & upload jobs (SQLite locally)
                             │  • Cloudflare R2 (24h auto-expire): packed 720p
                             │    preview frames, filmstrips & private MP4 clips
                             ▲
-                            │ outbound HTTPS only (adaptive polling + persistent tunnel; no port forwarding)
+                            │ outbound HTTPS only (adaptive polling + persistent WebSocket tunnel; no port forwarding)
                             │
 Windows OBS PC (stream-cab-daemon.exe)
    ├─ Windows DPAPI vault: cab_token + obs_ws_password (no OAuth secrets on disk)
    ├─ Continuous .mkv recording + automatic file splitting + 6h SSD retention
    ├─ Single-pass 720p preview frames + 240×136 filmstrip pack uploaded to R2
    ├─ Lossless multi-chunk ffmpeg concat for requested Start/End clip ranges
-   └─ Multipart R2 clip upload + optional direct resumable YouTube upload
+   ├─ Multipart R2 clip upload + optional direct resumable YouTube upload
+   └─ Lockstep GitHub Release auto-updates + safe remote admin restart
 ```
 
 ## Features
@@ -58,6 +60,7 @@ Windows OBS PC (stream-cab-daemon.exe)
 - **No length cap:** Extract and download clips of any length inside your cab's retention window; the UI shows an amber warning above `14:55` because unverified YouTube accounts cap uploads at 15 minutes.
 - **Optional direct YouTube upload:** Connect `youtube.upload` per arcade only when you want to send a clip directly to your channel as `unlisted`. Raw video streams directly from the arcade PC to YouTube using a short-lived upload token minted per job.
 - **One-time invite codes & admin approvals:** Operators create arcades and invite co-admins with single-use invite codes, and approve players by self-chosen display name.
+- **Remote cabinet management:** Monitor live daemon/OBS health and profile drift, trigger **Test DVR Split** or **Test Detection**, and safely restart the cab daemon remotely from `/admin/<slug>`.
 - **Minimal arcade PC footprint:** Only a revocable `cab_token` and local OBS WebSocket password live on the Windows PC, encrypted with Windows DPAPI (`CryptProtectData`).
 
 ---
@@ -130,47 +133,52 @@ During setup, the daemon automatically:
 
 4. Back in **`https://stream.cab/admin`**, confirm the cabinet reports healthy daemon connectivity, active OBS recording, and split support.
 
-### 4. Approve Players by Display Name
+### 3. Approve Players by Display Name
 
 When players submit a join request from `https://stream.cab/a/<slug>`, they appear in the cabinet's **Approved Cab Members** / **Pending Join Requests** list under their chosen **display name** (no email addresses are ever collected). Approve regulars, block bad actors, or promote trusted organizers to **Arcade Admin** in one click (giving them full access to every cab in the arcade automatically).
 
 ### Logs & Troubleshooting
 
-- **Server (Cloud Run):** Structured JSON logs live in **Google Cloud Console → Cloud Run → Logs** (or **Cloud Logging → Logs Explorer**). Set `LOG_LEVEL=debug` for verbose output.
+- **Server (Ubuntu VPS — `systemd` + Caddy):** Structured JSON logs are captured by `journald`, and `https://<your-domain>/healthz` reports the live version, OAuth, and R2 status. Set `LOG_LEVEL=debug` for verbose output.
+  ```bash
+  systemctl status stream-cab caddy --no-pager
+  journalctl -u stream-cab -n 100 --no-pager
+  journalctl -u caddy -n 100 --no-pager
+  ```
 - **Windows Cab Daemon:** Rotating structured logs are written to `C:\stream-cab-daemon\data-daemon\daemon.log` (backups `daemon.log.1`–`daemon.log.3`). Tail live logs in PowerShell:
   ```powershell
   Get-Content "C:\stream-cab-daemon\data-daemon\daemon.log" -Tail 50 -Wait
   ```
+  You can also restart an online cab daemon remotely using **Restart Daemon** on `/admin/<slug>` (refuses safely if clips, uploads, or commands are active).
 
 ---
 
 ## Self-Hosting Your Own Instance
 
-To deploy your own multi-tenant Stream Cab instance on Cloud Run + Firestore + Cloudflare R2, **`mise` is the only local tool prerequisite**—it manages pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and hermetic `gcloud` (under `.gcloud/`), while secrets stay `age`-encrypted in [`fnox.toml`](fnox.toml):
+Stream Cab runs on an **Ubuntu VPS (`systemd` + Caddy with automatic ACME HTTPS) + Google Cloud Firestore + Cloudflare R2**. **`mise` is the only local tool prerequisite**—it manages pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and hermetic `gcloud` (under `.gcloud/`), while deployment settings and secrets stay `age`-encrypted in [`fnox.toml`](fnox.toml):
 
 ```bash
 mise install
-mise run secrets:keygen                   # save ~/.config/fnox/stream-cab-age.txt in your password manager & GitHub secret FNOX_AGE_KEY
+mise run secrets:keygen                    # save ~/.config/fnox/stream-cab-age.txt in your password manager
 fnox set HUB_GCP_PROJECT_ID
-# Optional custom domain (omit to use *.run.app):
-# fnox set HUB_BASE_URL                   # e.g. https://example.com
-# fnox set HUB_CONTACT_EMAIL              # optional contact email for /privacy and /terms
+fnox set HUB_BASE_URL                      # e.g. https://example.com
+fnox set HUB_CONTACT_EMAIL                 # public contact email for /privacy and /terms
+fnox set HUB_VPS_HOST                      # VPS hostname or IP (root SSH key login)
+fnox set HUB_VPS_TLS_MODE                  # acme (after DNS points to VPS), file, or internal
 mise run gcloud:auth
-mise run hub:bootstrap-sa                 # enables APIs, ensures Firestore, creates deployer SA & keyless GitHub OIDC WIF
-mise run fnox:store-cloudflare-token      # optional: auto-manage Cloudflare DNS records (DNS Only / Gray Cloud)
-mise run fnox:store-r2-credentials        # Cloudflare R2 bucket + 1-day (24h) lifecycle rule + scoped API token
+mise run fnox:store-r2-credentials         # Cloudflare R2 bucket + 1-day (24h) lifecycle rule + scoped API token
 mise run fnox:store-gcloud-api-credentials # Google OAuth client (openid + youtube.upload ONLY)
-mise run deploy                           # builds Dockerfile, syncs Secret Manager secrets, deploys Cloud Run
+mise run vps:deploy                        # builds web UI + static linux/amd64 binary, installs via systemd + Caddy
 
 # First-time super-admin bootstrap (zero PII):
-# Run `mise run hub:bootstrap-code` to print the one-time SA-XXXX-XXXX bootstrap invite code,
+# On the VPS, run `journalctl -u stream-cab | grep bootstrap_invite_code` to get the one-time SA-XXXX-XXXX code,
 # visit <BASE_URL>/super-admin, sign in with Google, and claim Super-Admin access.
 # From /super-admin you can create/manage arcades, mint AR-XXXX-XXXX arcade creation codes,
 # and mint SA-XXXX-XXXX super-admin invite codes. Arcade owners mint CO-XXXX-XXXX co-admin codes
 # inside their arcade's Admin Console (redeemed at <BASE_URL>/admin).
 ```
 
-See **[docs/self-hosting.md](docs/self-hosting.md)** for the full walkthrough, custom domain DNS setup, GitHub Actions auto-deploy (`FNOX_AGE_KEY`), Google OAuth verification checklist, and environment variable reference.
+See **[docs/self-hosting.md](docs/self-hosting.md)** for the full VPS setup (Firestore + `stream-cab-vps` service account, Secret Manager encryption key, TLS modes, DNS cutover, rollback, and key rotation), Google OAuth verification checklist, environment variable reference, and the legacy Cloud Run deployment option.
 
 ---
 
