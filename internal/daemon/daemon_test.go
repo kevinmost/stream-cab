@@ -1834,3 +1834,338 @@ func TestExecuteClipPreventsSilentTruncation(t *testing.T) {
 		}
 	})
 }
+
+func TestReportProgressWithRetry(t *testing.T) {
+	t.Run("clip_retries_transient_502_503_then_succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/daemon/v1/clips/c1/progress" {
+				http.NotFound(w, r)
+				return
+			}
+			n := attempts.Add(1)
+			switch n {
+			case 1:
+				w.WriteHeader(http.StatusBadGateway)
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer srv.Close()
+
+		d := New(Config{
+			ServerURL:  srv.URL,
+			CabToken:   "tok",
+			HTTPClient: srv.Client(),
+		}, nil, nil, nil)
+		d.progressRetryBase = time.Millisecond
+
+		err := d.reportClipProgressWithRetry(context.Background(), "c1", map[string]any{
+			"status": cloudstore.ClipStatusReady,
+		})
+		if err != nil {
+			t.Fatalf("expected success after retries, got %v", err)
+		}
+		if got := attempts.Load(); got != 3 {
+			t.Fatalf("attempts = %d, want 3", got)
+		}
+	})
+
+	t.Run("job_retries_transient_502_503_429_then_succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/daemon/v1/jobs/j1/progress" {
+				http.NotFound(w, r)
+				return
+			}
+			switch attempts.Add(1) {
+			case 1:
+				w.WriteHeader(http.StatusBadGateway)
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 3:
+				w.WriteHeader(http.StatusTooManyRequests)
+			default:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer srv.Close()
+
+		d := New(Config{
+			ServerURL:  srv.URL,
+			CabToken:   "tok",
+			HTTPClient: srv.Client(),
+		}, nil, nil, nil)
+		d.progressRetryBase = time.Millisecond
+
+		err := d.reportJobProgressWithRetry(context.Background(), "j1", map[string]any{
+			"status": cloudstore.JobStatusDone,
+		})
+		if err != nil {
+			t.Fatalf("expected success after retries, got %v", err)
+		}
+		if got := attempts.Load(); got != 4 {
+			t.Fatalf("attempts = %d, want 4", got)
+		}
+	})
+
+	t.Run("stops_immediately_on_non_retryable_4xx", func(t *testing.T) {
+		for _, code := range []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict} {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				w.WriteHeader(code)
+			}))
+			d := New(Config{
+				ServerURL:  srv.URL,
+				CabToken:   "tok",
+				HTTPClient: srv.Client(),
+			}, nil, nil, nil)
+			d.progressRetryBase = time.Millisecond
+
+			err := d.reportClipProgressWithRetry(context.Background(), "c1", map[string]any{
+				"status": cloudstore.ClipStatusReady,
+			})
+			srv.Close()
+			if err == nil {
+				t.Fatalf("status %d: expected error", code)
+			}
+			if got := attempts.Load(); got != 1 {
+				t.Fatalf("status %d: attempts = %d, want 1 (no retries on 4xx)", code, got)
+			}
+		}
+	})
+
+	t.Run("retries_exhaust_after_5_retries_and_honors_cancel", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		d := New(Config{
+			ServerURL:  srv.URL,
+			CabToken:   "tok",
+			HTTPClient: srv.Client(),
+		}, nil, nil, nil)
+		d.progressRetryBase = time.Millisecond
+
+		err := d.reportJobProgressWithRetry(context.Background(), "j1", map[string]any{
+			"status": cloudstore.JobStatusFailed,
+		})
+		if err == nil {
+			t.Fatal("expected error when all retries fail")
+		}
+		if got := attempts.Load(); got != maxProgressReportRetries+1 {
+			t.Fatalf("attempts = %d, want %d (1 initial + %d retries)", got, maxProgressReportRetries+1, maxProgressReportRetries)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		attempts.Store(0)
+		err = d.reportClipProgressWithRetry(ctx, "c1", map[string]any{
+			"status": cloudstore.ClipStatusReady,
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if attempts.Load() != 0 {
+			t.Fatalf("expected 0 attempts on canceled context, got %d", attempts.Load())
+		}
+	})
+}
+
+func TestRecoverInflightWork(t *testing.T) {
+	t.Run("requeues_clips_and_fails_jobs_then_clears_file", func(t *testing.T) {
+		dataDir := t.TempDir()
+		var (
+			mu          sync.Mutex
+			clipReports = map[string]map[string]any{}
+			jobReports  = map[string]map[string]any{}
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode %s: %v", r.URL.Path, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/daemon/v1/clips/clip-a/progress":
+				clipReports["clip-a"] = body
+				w.WriteHeader(http.StatusOK)
+			case "/daemon/v1/clips/clip-gone/progress":
+				// 404 should still remove from inflight-work.json
+				w.WriteHeader(http.StatusNotFound)
+			case "/daemon/v1/jobs/job-a/progress":
+				jobReports["job-a"] = body
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		d := New(Config{
+			ServerURL:  srv.URL,
+			CabToken:   "tok",
+			DataDir:    dataDir,
+			HTTPClient: srv.Client(),
+		}, nil, nil, nil)
+		d.progressRetryBase = time.Millisecond
+
+		d.recordInflightClip("clip-a")
+		d.recordInflightClip("clip-gone")
+		d.recordInflightJob("job-a")
+
+		d.recoverInflightWork(context.Background())
+
+		mu.Lock()
+		defer mu.Unlock()
+		cr := clipReports["clip-a"]
+		if cr["status"] != string(cloudstore.ClipStatusQueued) {
+			t.Fatalf("clip-a recovery report = %+v, want status=queued", cr)
+		}
+		jr := jobReports["job-a"]
+		if jr["status"] != string(cloudstore.JobStatusFailed) || jr["error_code"] != "daemon_restarted" {
+			t.Fatalf("job-a recovery report = %+v, want failed/daemon_restarted", jr)
+		}
+		if _, err := os.Stat(filepath.Join(dataDir, inflightWorkFilename)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s removed once all items recovered, stat err=%v", inflightWorkFilename, err)
+		}
+	})
+
+	t.Run("retains_id_when_retries_exhaust_on_503", func(t *testing.T) {
+		dataDir := t.TempDir()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		d := New(Config{
+			ServerURL:  srv.URL,
+			CabToken:   "tok",
+			DataDir:    dataDir,
+			HTTPClient: srv.Client(),
+		}, nil, nil, nil)
+		d.progressRetryBase = time.Millisecond
+
+		d.recordInflightClip("clip-stuck")
+		d.recoverInflightWork(context.Background())
+
+		raw, err := os.ReadFile(filepath.Join(dataDir, inflightWorkFilename))
+		if err != nil {
+			t.Fatalf("expected inflight file retained after 503s: %v", err)
+		}
+		var state inflightWorkState
+		if err := json.Unmarshal(raw, &state); err != nil {
+			t.Fatalf("unmarshal inflight state: %v", err)
+		}
+		if len(state.Clips) != 1 || state.Clips[0] != "clip-stuck" {
+			t.Fatalf("state = %+v, want clips=[clip-stuck]", state)
+		}
+	})
+}
+
+func TestHLSSegmentsCoverRange(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	seg := func(startOffsetSec, durSec float64) media.HLSSegment {
+		return media.HLSSegment{
+			StartTime:   t0.Add(time.Duration(startOffsetSec * float64(time.Second))),
+			DurationSec: durSec,
+		}
+	}
+
+	cases := []struct {
+		name string
+		segs []media.HLSSegment
+		from time.Time
+		to   time.Time
+		tol  time.Duration
+		want bool
+	}{
+		{
+			name: "contiguous_unsorted",
+			segs: []media.HLSSegment{seg(8, 4), seg(0, 4), seg(4, 4)},
+			from: t0,
+			to:   t0.Add(12 * time.Second),
+			tol:  2 * time.Second,
+			want: true,
+		},
+		{
+			name: "within_start_and_end_tolerance",
+			segs: []media.HLSSegment{seg(2, 4), seg(6, 4)},
+			from: t0,
+			to:   t0.Add(12 * time.Second),
+			tol:  2 * time.Second,
+			want: true,
+		},
+		{
+			name: "missing_start",
+			segs: []media.HLSSegment{seg(5, 4), seg(9, 4)},
+			from: t0,
+			to:   t0.Add(12 * time.Second),
+			tol:  2 * time.Second,
+			want: false,
+		},
+		{
+			name: "missing_end",
+			segs: []media.HLSSegment{seg(0, 4), seg(4, 4)},
+			from: t0,
+			to:   t0.Add(12 * time.Second),
+			tol:  2 * time.Second,
+			want: false,
+		},
+		{
+			name: "internal_gap_exactly_6s_allowed",
+			segs: []media.HLSSegment{seg(0, 4), seg(10, 4)},
+			from: t0,
+			to:   t0.Add(14 * time.Second),
+			tol:  2 * time.Second,
+			want: true,
+		},
+		{
+			name: "internal_gap_over_6s_rejected",
+			segs: []media.HLSSegment{seg(0, 4), seg(11, 4)},
+			from: t0,
+			to:   t0.Add(15 * time.Second),
+			tol:  2 * time.Second,
+			want: false,
+		},
+		{
+			name: "nested_overlapping_segment_no_false_gap",
+			segs: []media.HLSSegment{seg(0, 20), seg(4, 4), seg(20, 4)},
+			from: t0,
+			to:   t0.Add(24 * time.Second),
+			tol:  2 * time.Second,
+			want: true,
+		},
+		{
+			name: "empty_segments",
+			segs: nil,
+			from: t0,
+			to:   t0.Add(10 * time.Second),
+			tol:  2 * time.Second,
+			want: false,
+		},
+		{
+			name: "inverted_range",
+			segs: []media.HLSSegment{seg(0, 10)},
+			from: t0.Add(10 * time.Second),
+			to:   t0,
+			tol:  2 * time.Second,
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hlsSegmentsCoverRange(tc.segs, tc.from, tc.to, tc.tol); got != tc.want {
+				t.Fatalf("hlsSegmentsCoverRange() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

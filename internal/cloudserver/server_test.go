@@ -1997,3 +1997,326 @@ func TestTimelineCacheTTLAndInvalidation(t *testing.T) {
 		t.Fatalf("GetCabTimeline calls after TTL expiry = %d, want 4", got)
 	}
 }
+
+type staleJobUpdatedAtStore struct {
+	cloudstore.Store
+	mu        sync.Mutex
+	overrides map[string]time.Time
+}
+
+func (s *staleJobUpdatedAtStore) GetJob(ctx context.Context, jobID string) (cloudstore.Job, error) {
+	j, err := s.Store.GetJob(ctx, jobID)
+	if err != nil {
+		return j, err
+	}
+	s.mu.Lock()
+	ts, ok := s.overrides[jobID]
+	s.mu.Unlock()
+	if ok {
+		j.UpdatedAt = ts
+	}
+	return j, nil
+}
+
+func TestClipAndJobRecovery(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	mockGoogle := newMockGoogleServer(t)
+
+	box, err := crypto.NewBox(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseStore, err := cloudstore.OpenSQLite(filepath.Join(tmp, "test.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer baseStore.Close()
+
+	st := &staleJobUpdatedAtStore{
+		Store:     baseStore,
+		overrides: map[string]time.Time{},
+	}
+
+	googleClient := &auth.GoogleClient{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RedirectURL:  "http://cloud.local/auth/google/callback",
+		HTTPClient:   mockGoogle.Client(),
+		AuthURL:      mockGoogle.URL + "/auth",
+		TokenURL:     mockGoogle.URL + "/token",
+		UserInfoURL:  mockGoogle.URL + "/userinfo",
+	}
+
+	srv := New(st, googleClient, Config{PublicBaseURL: "https://example.test", ActiveWindow: time.Minute})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	daemonTok := "daemon-tok-recovery"
+	now := time.Now().UTC()
+	if err := st.CreateArcade(ctx, cloudstore.Arcade{Slug: "arc", Name: "Arc", OwnerSub: "sub-owner-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertUser(ctx, cloudstore.User{GoogleSub: "sub-owner-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCab(ctx, cloudstore.Cab{
+		ID:              "cab-1",
+		ArcadeSlug:      "arc",
+		Name:            "Cab 1",
+		DaemonTokenHash: crypto.HashToken(daemonTok),
+		LastSeenAt:      now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{
+		ArcadeSlug:  "arc",
+		UserSub:     "sub-owner-a",
+		DisplayName: "Owner A",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "arc", "sub-owner-a", "tok-yt", "ref-yt", now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	ownerTok, err := st.CreateSession(ctx, "sub-owner-a", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []cloudstore.Clip{
+		{ID: "clip-extracting", ArcadeSlug: "arc", CabID: "cab-1", UserSub: "sub-owner-a", Title: "Extracting", Status: cloudstore.ClipStatusExtracting, BytesUploaded: 42, ErrorMessage: "old", CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
+		{ID: "clip-ready", ArcadeSlug: "arc", CabID: "cab-1", UserSub: "sub-owner-a", Title: "Ready", Status: cloudstore.ClipStatusReady, CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
+		{ID: "clip-failed", ArcadeSlug: "arc", CabID: "cab-1", UserSub: "sub-owner-a", Title: "Failed", Status: cloudstore.ClipStatusFailed, ErrorMessage: "boom", CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
+	} {
+		if err := st.CreateClip(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	postDaemon := func(path, body string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+daemonTok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Daemon can requeue a stranded extracting clip back to queued.
+	if code := postDaemon("/daemon/v1/clips/clip-extracting/progress", `{"status":"queued","status_detail":"Requeued after cab daemon restart."}`); code != http.StatusOK {
+		t.Fatalf("requeue extracting clip status = %d, want 200", code)
+	}
+	requeued, err := st.GetClip(ctx, "clip-extracting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requeued.Status != cloudstore.ClipStatusQueued || requeued.BytesUploaded != 0 || requeued.ErrorMessage != "" {
+		t.Fatalf("requeued clip = %+v, want status=queued bytes_uploaded=0 error_message=\"\"", requeued)
+	}
+
+	// Daemon cannot requeue already ready or failed clips.
+	for _, id := range []string{"clip-ready", "clip-failed"} {
+		if code := postDaemon("/daemon/v1/clips/"+id+"/progress", `{"status":"queued"}`); code != http.StatusConflict {
+			t.Fatalf("requeue %s status = %d, want 409", id, code)
+		}
+	}
+
+	// Daemon job progress accepts uploading -> failed with daemon_restarted error code.
+	for _, j := range []cloudstore.Job{
+		{ID: "job-restart", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "clip-ready", UserSub: "sub-owner-a", Title: "Restart", Status: cloudstore.JobStatusUploading, BytesUploaded: 100, CreatedAt: now},
+		{ID: "job-fresh-up", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "clip-ready", UserSub: "sub-owner-a", Title: "Fresh", Status: cloudstore.JobStatusUploading, BytesUploaded: 100, CreatedAt: now},
+		{ID: "job-stale-up", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "clip-ready", UserSub: "sub-owner-a", Title: "Stale", Status: cloudstore.JobStatusUploading, BytesUploaded: 500, ErrorCode: "old", ErrorMessage: "old", CreatedAt: now.Add(-20 * time.Minute)},
+	} {
+		if err := st.CreateJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if code := postDaemon("/daemon/v1/jobs/job-restart/progress", `{"status":"failed","error_code":"daemon_restarted","error_message":"Cab restarted during upload."}`); code != http.StatusOK {
+		t.Fatalf("job uploading->failed status = %d, want 200", code)
+	}
+	failedJob, err := st.GetJob(ctx, "job-restart")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failedJob.Status != cloudstore.JobStatusFailed || failedJob.ErrorCode != "daemon_restarted" || !failedJob.CanRetry {
+		t.Fatalf("failed job = %+v, want status=failed error_code=daemon_restarted can_retry=true", failedJob)
+	}
+
+	postRetry := func(jobID string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/arcades/arc/jobs/"+jobID+"/retry", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: ownerTok})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Fresh uploading job cannot be retried.
+	if code := postRetry("job-fresh-up"); code != http.StatusBadRequest {
+		t.Fatalf("retry fresh uploading job status = %d, want 400", code)
+	}
+
+	// Stale uploading job (>15m since UpdatedAt) can be retried.
+	st.mu.Lock()
+	st.overrides["job-stale-up"] = now.Add(-16 * time.Minute)
+	st.mu.Unlock()
+	if code := postRetry("job-stale-up"); code != http.StatusAccepted {
+		t.Fatalf("retry stale uploading job status = %d, want 202", code)
+	}
+	st.mu.Lock()
+	delete(st.overrides, "job-stale-up")
+	st.mu.Unlock()
+	retried, err := st.GetJob(ctx, "job-stale-up")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retried.Status != cloudstore.JobStatusQueued || retried.BytesUploaded != 0 || retried.ErrorCode != "" || retried.ErrorMessage != "" {
+		t.Fatalf("retried stale job = %+v, want queued with cleared progress/errors", retried)
+	}
+}
+
+func TestClipAndUploadTitleValidation(t *testing.T) {
+	if _, err := validateClipTitle("   "); err == nil {
+		t.Fatal("expected empty title to fail")
+	}
+	if _, err := validateClipTitle("bad <title"); err == nil {
+		t.Fatal("expected '<' title to fail")
+	}
+	if _, err := validateClipTitle("bad title>"); err == nil {
+		t.Fatal("expected '>' title to fail")
+	}
+	if _, err := validateClipTitle(strings.Repeat("a", 101)); err == nil {
+		t.Fatal("expected 101-char ASCII title to fail")
+	}
+	if _, err := validateClipTitle(strings.Repeat("♪", 101)); err == nil {
+		t.Fatal("expected 101-rune title to fail")
+	}
+	if got, err := validateClipTitle(" " + strings.Repeat("♪", 100) + " "); err != nil || len([]rune(got)) != 100 {
+		t.Fatalf("validateClipTitle(100 runes) = (%q, %v), want 100 runes and nil err", got, err)
+	}
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	mockGoogle := newMockGoogleServer(t)
+
+	box, err := crypto.NewBox(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := cloudstore.OpenSQLite(filepath.Join(tmp, "test.db"), box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	googleClient := &auth.GoogleClient{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		RedirectURL:  "http://cloud.local/auth/google/callback",
+		HTTPClient:   mockGoogle.Client(),
+		AuthURL:      mockGoogle.URL + "/auth",
+		TokenURL:     mockGoogle.URL + "/token",
+		UserInfoURL:  mockGoogle.URL + "/userinfo",
+	}
+
+	srv := New(st, googleClient, Config{PublicBaseURL: "https://example.test", ActiveWindow: time.Minute})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	now := time.Now().UTC()
+	if err := st.CreateArcade(ctx, cloudstore.Arcade{Slug: "arc", Name: "Arc", OwnerSub: "sub-owner-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertUser(ctx, cloudstore.User{GoogleSub: "sub-owner-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCab(ctx, cloudstore.Cab{ID: "cab-1", ArcadeSlug: "arc", Name: "Cab 1", LastSeenAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{ArcadeSlug: "arc", UserSub: "sub-owner-a", DisplayName: "Owner A"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "arc", "sub-owner-a", "tok-yt", "ref-yt", now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	ownerTok, err := st.CreateSession(ctx, "sub-owner-a", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []cloudstore.Clip{
+		{ID: "clip-ok", ArcadeSlug: "arc", CabID: "cab-1", UserSub: "sub-owner-a", Title: "Valid Title", Status: cloudstore.ClipStatusReady, CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
+		{ID: "clip-angle", ArcadeSlug: "arc", CabID: "cab-1", UserSub: "sub-owner-a", Title: "Bad <Title>", Status: cloudstore.ClipStatusReady, CreatedAt: now, ExpiresAt: now.Add(time.Hour)},
+	} {
+		if err := st.CreateClip(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	postJSON := func(path string, payload map[string]any) int {
+		t.Helper()
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: ownerTok})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	startStr := now.Add(-2 * time.Minute).Format(time.RFC3339)
+	endStr := now.Add(-time.Minute).Format(time.RFC3339)
+	for _, tc := range []struct {
+		name  string
+		title string
+		want  int
+	}{
+		{"lt", "A < B", http.StatusBadRequest},
+		{"gt", "A > B", http.StatusBadRequest},
+		{"101 ascii", strings.Repeat("x", 101), http.StatusBadRequest},
+		{"101 runes", strings.Repeat("♪", 101), http.StatusBadRequest},
+		{"100 runes", strings.Repeat("♪", 100), http.StatusAccepted},
+	} {
+		if code := postJSON("/api/arcades/arc/cabs/cab-1/clips", map[string]any{
+			"start_time": startStr,
+			"end_time":   endStr,
+			"title":      tc.title,
+		}); code != tc.want {
+			t.Fatalf("create clip %s: status = %d, want %d", tc.name, code, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		clipID string
+		title  string
+		want   int
+	}{
+		{"override lt", "clip-ok", "Bad < Title", http.StatusBadRequest},
+		{"override gt", "clip-ok", "Bad > Title", http.StatusBadRequest},
+		{"override 101 runes", "clip-ok", strings.Repeat("♪", 101), http.StatusBadRequest},
+		{"stored angle", "clip-angle", "", http.StatusBadRequest},
+		{"override 100 runes", "clip-ok", strings.Repeat("♪", 100), http.StatusAccepted},
+	} {
+		if code := postJSON("/api/arcades/arc/clips/"+tc.clipID+"/upload", map[string]any{
+			"title": tc.title,
+		}); code != tc.want {
+			t.Fatalf("upload clip %s: status = %d, want %d", tc.name, code, tc.want)
+		}
+	}
+}

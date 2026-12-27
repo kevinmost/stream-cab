@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +45,10 @@ const (
 	bgWorkPollInterval         = 20 * time.Second
 	thumbBackfillBatch         = 4
 	clipEndTolerance           = 2 * time.Second
+	maxHLSInternalGap          = 6 * time.Second
+	defaultProgressRetryBase   = 500 * time.Millisecond
+	maxProgressReportRetries   = 5
+	inflightWorkFilename       = "inflight-work.json"
 	progressReportInterval     = 1500 * time.Millisecond
 	gameDetectInterval         = 3 * time.Second
 	gameDetectSyncCooldown     = 15 * time.Second
@@ -108,7 +114,10 @@ type Daemon struct {
 	ocr         gamedetect.OCREngine
 	annotations *gamedetect.AnnotationTracker
 
-	syncMu sync.Mutex
+	syncMu     sync.Mutex
+	inflightMu sync.Mutex
+
+	progressRetryBase time.Duration
 
 	mu                 sync.Mutex
 	spriteCache        map[string]localSprite
@@ -211,6 +220,7 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		activeJobs:        make(map[string]struct{}),
 		activeCmds:        make(map[string]struct{}),
 		splitSupported:    true,
+		progressRetryBase: defaultProgressRetryBase,
 		uploadSem:         make(chan struct{}, cfg.UploadWorkers),
 		syncTrigger:       make(chan struct{}, 1),
 		bgWorkTrigger:     make(chan struct{}, 1),
@@ -236,6 +246,10 @@ func (d *Daemon) triggerBGWork() {
 // worker, auto-split loop, game detection loop, cache pruning, and adaptive heartbeat loop until
 // ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) {
+	if d.dvr != nil {
+		d.dvr.PruneCaches(defaultClipCacheMaxAge)
+	}
+	go d.recoverInflightWork(ctx)
 	go d.newTunnelClient().Run(ctx)
 	go d.liveHLSLoop(ctx)
 	go d.dvrSyncLoop(ctx)
@@ -317,7 +331,7 @@ func (b *hlsTailBackoff) ready(activePath string, now time.Time) bool {
 		b.reset()
 		return false
 	}
-	if activePath != b.lastPath {
+	if !media.SamePath(activePath, b.lastPath) {
 		b.lastPath = activePath
 		b.delay = 0
 		b.retryAt = time.Time{}
@@ -375,7 +389,7 @@ func (d *Daemon) liveHLSLoop(ctx context.Context) {
 				return true
 			}
 			curPath := strings.TrimSpace(cur.CurrentRecordPath)
-			return curPath != "" && curPath != activePath
+			return curPath != "" && !media.SamePath(curPath, activePath)
 		}, func() {
 			d.mu.Lock()
 			due := d.lastHLSSyncTrigger.IsZero() || time.Since(d.lastHLSSyncTrigger) >= hlsSyncDebounceInterval
@@ -755,7 +769,7 @@ func (d *Daemon) runDVRBackfillAndThumbsOnce(ctx context.Context) bool {
 	if recordingActive && activePath != "" && ctx.Err() == nil {
 		liveStart := time.Time{}
 		if d.hls != nil {
-			if lp, ls := d.hls.LiveRecordingInfo(); lp == activePath && !ls.IsZero() {
+			if lp, ls := d.hls.LiveRecordingInfo(); media.SamePath(lp, activePath) && !ls.IsZero() {
 				liveStart = ls
 			}
 		}
@@ -764,7 +778,7 @@ func (d *Daemon) runDVRBackfillAndThumbsOnce(ctx context.Context) bool {
 		}
 		if liveChunk, ok := d.dvr.ActiveChunk(activePath, liveStart); ok {
 			d.mu.Lock()
-			pathChanged := d.livePreviewPath != activePath
+			pathChanged := !media.SamePath(d.livePreviewPath, activePath)
 			refreshDue := pathChanged || d.lastLivePreviewAt.IsZero() || time.Since(d.lastLivePreviewAt) >= livePreviewRefreshInterval
 			liveSp := d.liveSprite
 			liveWf := d.liveWaveform
@@ -796,7 +810,7 @@ func (d *Daemon) runDVRBackfillAndThumbsOnce(ctx context.Context) bool {
 					changed = true
 				}
 				d.mu.Lock()
-				if d.livePreviewPath == activePath {
+				if media.SamePath(d.livePreviewPath, activePath) {
 					d.liveSprite = liveSp
 					d.liveWaveform = liveWf
 					d.lastLivePreviewAt = time.Now()
@@ -1001,7 +1015,7 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 	if recordingActive && activePath != "" {
 		liveStart := time.Time{}
 		if d.hls != nil {
-			if lp, ls := d.hls.LiveRecordingInfo(); lp == activePath && !ls.IsZero() {
+			if lp, ls := d.hls.LiveRecordingInfo(); media.SamePath(lp, activePath) && !ls.IsZero() {
 				liveStart = ls
 			}
 		}
@@ -1010,7 +1024,7 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 		}
 		if liveChunk, ok := d.dvr.ActiveChunk(activePath, liveStart); ok {
 			d.mu.Lock()
-			pathChanged := d.livePreviewPath != activePath
+			pathChanged := !media.SamePath(d.livePreviewPath, activePath)
 			refreshDue := pathChanged || d.lastLivePreviewAt.IsZero() || now.Sub(d.lastLivePreviewAt) >= livePreviewRefreshInterval
 			if pathChanged {
 				d.livePreviewPath = activePath
@@ -1647,18 +1661,322 @@ func latestFinalizedChunkEnd(chunks []media.DVRChunk) time.Time {
 	return latest
 }
 
-func hlsSegmentsCoverEnd(segs []media.HLSSegment, wantEnd time.Time) bool {
-	if wantEnd.IsZero() {
+type httpStatusError struct {
+	op         string
+	statusCode int
+	body       string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("%s HTTP %d: %s", e.op, e.statusCode, e.body)
+}
+
+func isRetryableProgressError(err error) bool {
+	if err == nil {
 		return false
 	}
-	minEnd := wantEnd.Add(-clipEndTolerance)
-	for _, seg := range segs {
-		segEnd := seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second)))
-		if !segEnd.Before(minEnd) {
-			return true
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		if statusErr.statusCode >= 400 && statusErr.statusCode < 500 {
+			return statusErr.statusCode == http.StatusRequestTimeout || statusErr.statusCode == http.StatusTooManyRequests
 		}
+		return statusErr.statusCode >= 500
+	}
+	return true
+}
+
+func shouldRemoveInflight(err error) bool {
+	if err == nil {
+		return true
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.statusCode == http.StatusNotFound || statusErr.statusCode == http.StatusConflict
 	}
 	return false
+}
+
+func (d *Daemon) reportWithRetry(ctx context.Context, kind, id string, fields map[string]any, send func(context.Context, string, map[string]any) error) error {
+	base := d.progressRetryBase
+	if base <= 0 {
+		base = defaultProgressRetryBase
+	}
+	var lastErr error
+	for attempt := 0; attempt <= maxProgressReportRetries; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := send(ctx, id, fields)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !isRetryableProgressError(err) || attempt == maxProgressReportRetries {
+			break
+		}
+		t := time.NewTimer(base << attempt)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	d.logger.Warn("Giving up on terminal "+kind+" progress report",
+		kind+"_id", id,
+		"status", fields["status"],
+		"err", lastErr,
+	)
+	return lastErr
+}
+
+func (d *Daemon) reportClipProgressWithRetry(ctx context.Context, clipID string, fields map[string]any) error {
+	return d.reportWithRetry(ctx, "clip", clipID, fields, d.reportClipProgress)
+}
+
+func (d *Daemon) reportJobProgressWithRetry(ctx context.Context, jobID string, fields map[string]any) error {
+	return d.reportWithRetry(ctx, "job", jobID, fields, d.reportProgress)
+}
+
+type inflightWorkState struct {
+	Clips []string `json:"clips,omitempty"`
+	Jobs  []string `json:"jobs,omitempty"`
+}
+
+func (d *Daemon) inflightPath() string {
+	dir := strings.TrimSpace(d.cfg.DataDir)
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, inflightWorkFilename)
+}
+
+func (d *Daemon) loadInflightWorkLocked() inflightWorkState {
+	path := d.inflightPath()
+	if path == "" {
+		return inflightWorkState{}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			d.logger.Warn("Failed to read inflight work file", "path", path, "err", err)
+		}
+		return inflightWorkState{}
+	}
+	var state inflightWorkState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		d.logger.Warn("Failed to parse inflight work file", "path", path, "err", err)
+		return inflightWorkState{}
+	}
+	return state
+}
+
+func (d *Daemon) saveInflightWorkLocked(state inflightWorkState) {
+	path := d.inflightPath()
+	if path == "" {
+		return
+	}
+	if len(state.Clips) == 0 && len(state.Jobs) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			d.logger.Warn("Failed to remove empty inflight work file", "path", path, "err", err)
+		}
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		d.logger.Warn("Failed to create data dir for inflight work file", "dir", dir, "err", err)
+		return
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		d.logger.Warn("Failed to marshal inflight work state", "path", path, "err", err)
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".inflight-work-*.tmp")
+	if err != nil {
+		d.logger.Warn("Failed to create temp inflight work file", "dir", dir, "err", err)
+		return
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = os.Remove(tmpPath)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		d.logger.Warn("Failed to write temp inflight work file", "path", tmpPath, "err", err)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		d.logger.Warn("Failed to sync temp inflight work file", "path", tmpPath, "err", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		d.logger.Warn("Failed to close temp inflight work file", "path", tmpPath, "err", err)
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		d.logger.Warn("Failed to replace inflight work file", "path", path, "err", err)
+	}
+}
+
+func (d *Daemon) recordInflightClip(clipID string) {
+	if clipID == "" || d.inflightPath() == "" {
+		return
+	}
+	d.inflightMu.Lock()
+	defer d.inflightMu.Unlock()
+	state := d.loadInflightWorkLocked()
+	if slices.Contains(state.Clips, clipID) {
+		return
+	}
+	state.Clips = append(state.Clips, clipID)
+	slices.Sort(state.Clips)
+	d.saveInflightWorkLocked(state)
+}
+
+func (d *Daemon) removeInflightClip(clipID string) {
+	if clipID == "" || d.inflightPath() == "" {
+		return
+	}
+	d.inflightMu.Lock()
+	defer d.inflightMu.Unlock()
+	state := d.loadInflightWorkLocked()
+	next := slices.DeleteFunc(state.Clips, func(id string) bool { return id == clipID })
+	if len(next) == len(state.Clips) {
+		return
+	}
+	state.Clips = next
+	d.saveInflightWorkLocked(state)
+}
+
+func (d *Daemon) recordInflightJob(jobID string) {
+	if jobID == "" || d.inflightPath() == "" {
+		return
+	}
+	d.inflightMu.Lock()
+	defer d.inflightMu.Unlock()
+	state := d.loadInflightWorkLocked()
+	if slices.Contains(state.Jobs, jobID) {
+		return
+	}
+	state.Jobs = append(state.Jobs, jobID)
+	slices.Sort(state.Jobs)
+	d.saveInflightWorkLocked(state)
+}
+
+func (d *Daemon) removeInflightJob(jobID string) {
+	if jobID == "" || d.inflightPath() == "" {
+		return
+	}
+	d.inflightMu.Lock()
+	defer d.inflightMu.Unlock()
+	state := d.loadInflightWorkLocked()
+	next := slices.DeleteFunc(state.Jobs, func(id string) bool { return id == jobID })
+	if len(next) == len(state.Jobs) {
+		return
+	}
+	state.Jobs = next
+	d.saveInflightWorkLocked(state)
+}
+
+func (d *Daemon) recoverInflightWork(ctx context.Context) {
+	if d.inflightPath() == "" {
+		return
+	}
+	d.inflightMu.Lock()
+	state := d.loadInflightWorkLocked()
+	d.inflightMu.Unlock()
+
+	clips := slices.Clone(state.Clips)
+	jobs := slices.Clone(state.Jobs)
+	if len(clips) == 0 && len(jobs) == 0 {
+		return
+	}
+	d.logger.Info("Recovering in-flight work from previous daemon run", "clips", len(clips), "jobs", len(jobs))
+
+	for _, clipID := range clips {
+		if ctx.Err() != nil {
+			return
+		}
+		d.mu.Lock()
+		_, active := d.activeClips[clipID]
+		d.mu.Unlock()
+		if active {
+			continue
+		}
+		err := d.reportClipProgressWithRetry(ctx, clipID, map[string]any{
+			"status":        cloudstore.ClipStatusQueued,
+			"status_detail": "Re-queued after cab daemon restart",
+		})
+		if shouldRemoveInflight(err) {
+			d.removeInflightClip(clipID)
+		}
+	}
+
+	for _, jobID := range jobs {
+		if ctx.Err() != nil {
+			return
+		}
+		d.mu.Lock()
+		_, active := d.activeJobs[jobID]
+		d.mu.Unlock()
+		if active {
+			continue
+		}
+		err := d.reportJobProgressWithRetry(ctx, jobID, map[string]any{
+			"status":        cloudstore.JobStatusFailed,
+			"status_detail": "Upload interrupted by cab restart",
+			"error_code":    "daemon_restarted",
+			"error_message": "Cab daemon restarted during YouTube upload; check YouTube before retrying.",
+		})
+		if shouldRemoveInflight(err) {
+			d.removeInflightJob(jobID)
+		}
+	}
+}
+
+func hlsSegmentEnd(seg media.HLSSegment) time.Time {
+	return seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second)))
+}
+
+func hlsSegmentsCoverRange(segs []media.HLSSegment, startTime, endTime time.Time, tolerance time.Duration) bool {
+	if startTime.IsZero() || endTime.IsZero() || !endTime.After(startTime) {
+		return false
+	}
+	var overlapping []media.HLSSegment
+	for _, seg := range segs {
+		if seg.DurationSec <= 0 {
+			continue
+		}
+		segEnd := hlsSegmentEnd(seg)
+		if segEnd.After(startTime) && seg.StartTime.Before(endTime) {
+			overlapping = append(overlapping, seg)
+		}
+	}
+	if len(overlapping) == 0 {
+		return false
+	}
+	sort.Slice(overlapping, func(i, j int) bool {
+		return overlapping[i].StartTime.Before(overlapping[j].StartTime)
+	})
+	if overlapping[0].StartTime.After(startTime.Add(tolerance)) {
+		return false
+	}
+	maxEnd := hlsSegmentEnd(overlapping[0])
+	for _, seg := range overlapping[1:] {
+		if seg.StartTime.Sub(maxEnd) > maxHLSInternalGap {
+			return false
+		}
+		if segEnd := hlsSegmentEnd(seg); segEnd.After(maxEnd) {
+			maxEnd = segEnd
+		}
+	}
+	return !maxEnd.Before(endTime.Add(-tolerance))
 }
 
 func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
@@ -1668,15 +1986,19 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 		d.logger.Warn("Could not claim clip", "clip_id", clipID, "err", err)
 		return
 	}
+	d.recordInflightClip(clipID)
 	d.logger.Info("Claimed clip extraction", "clip_id", clipID, "start", claim.StartTime, "end", claim.EndTime, "title", claim.Title)
 
 	fail := func(msg string) {
 		d.logger.Warn("Clip extraction failed", "clip_id", clipID, "err", msg)
-		_ = d.reportClipProgress(ctx, clipID, map[string]any{
+		err := d.reportClipProgressWithRetry(ctx, clipID, map[string]any{
 			"status":        cloudstore.ClipStatusFailed,
 			"status_detail": "Clip failed",
 			"error_message": msg,
 		})
+		if shouldRemoveInflight(err) {
+			d.removeInflightClip(clipID)
+		}
 	}
 
 	if d.dvr == nil {
@@ -1739,8 +2061,9 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 
 	if err != nil && d.hls != nil {
 		segs := d.hls.Segments()
-		if !hlsSegmentsCoverEnd(segs, claim.EndTime) {
-			err = fmt.Errorf("MKV unavailable (%v); HLS segments do not cover through clip end %s", err, claim.EndTime.UTC().Format(time.RFC3339))
+		if !hlsSegmentsCoverRange(segs, claim.StartTime, claim.EndTime, clipEndTolerance) {
+			err = fmt.Errorf("MKV unavailable (%v); HLS segments do not fully cover clip range %s–%s",
+				err, claim.StartTime.UTC().Format(time.RFC3339), claim.EndTime.UTC().Format(time.RFC3339))
 		} else {
 			d.logger.Info("Falling back to HLS segments for clip extraction", "clip_id", clipID, "mkv_err", err)
 			if hlsRes, hlsErr := d.dvr.ExtractFromHLS(ctx, segs, claim.StartTime, claim.EndTime, claim.ClipID); hlsErr == nil {
@@ -1756,13 +2079,16 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 		return
 	}
 
-	_ = d.reportClipProgress(ctx, clipID, map[string]any{
+	reportErr := d.reportClipProgressWithRetry(ctx, clipID, map[string]any{
 		"status":         cloudstore.ClipStatusReady,
 		"status_detail":  "Ready to preview & download",
 		"size_bytes":     res.SizeBytes,
 		"bytes_uploaded": res.SizeBytes,
 		"duration_sec":   res.DurationSec,
 	})
+	if shouldRemoveInflight(reportErr) {
+		d.removeInflightClip(clipID)
+	}
 	d.logger.Info("Clip ready (served via cab tunnel)", "clip_id", clipID, "size_bytes", res.SizeBytes, "duration_sec", res.DurationSec, "chunks", res.ChunkCount)
 }
 
@@ -1816,7 +2142,7 @@ func (d *Daemon) reportClipProgress(ctx context.Context, clipID string, payload 
 			"http_status", resp.StatusCode,
 			"body", bodyStr,
 		)
-		return fmt.Errorf("report clip progress HTTP %d: %s", resp.StatusCode, bodyStr)
+		return &httpStatusError{op: "report clip progress", statusCode: resp.StatusCode, body: bodyStr}
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
@@ -1862,16 +2188,20 @@ func (d *Daemon) executeJob(ctx context.Context, job cloudstore.Job) {
 		d.logger.Warn("Could not claim job", "job_id", jobID, "err", err)
 		return
 	}
+	d.recordInflightJob(jobID)
 	d.logger.Info("Claimed upload job", "job_id", jobID, "clip_id", claim.ClipID, "title", claim.Title)
 
 	fail := func(code, msg string) {
 		d.logger.Warn("Upload job failed on daemon", "job_id", jobID, "clip_id", claim.ClipID, "code", code, "err", msg)
-		_ = d.reportProgress(ctx, jobID, map[string]any{
+		err := d.reportJobProgressWithRetry(ctx, jobID, map[string]any{
 			"status":        cloudstore.JobStatusFailed,
 			"status_detail": "Upload failed",
 			"error_code":    code,
 			"error_message": msg,
 		})
+		if shouldRemoveInflight(err) {
+			d.removeInflightJob(jobID)
+		}
 	}
 
 	clipPath := ""
@@ -1938,7 +2268,7 @@ func (d *Daemon) executeJob(ctx context.Context, job cloudstore.Job) {
 		return
 	}
 
-	_ = d.reportProgress(ctx, jobID, map[string]any{
+	reportErr := d.reportJobProgressWithRetry(ctx, jobID, map[string]any{
 		"status":           cloudstore.JobStatusDone,
 		"status_detail":    "Uploaded as unlisted",
 		"bytes_uploaded":   info.Size(),
@@ -1946,6 +2276,9 @@ func (d *Daemon) executeJob(ctx context.Context, job cloudstore.Job) {
 		"duration_sec":     durSec,
 		"youtube_video_id": videoID,
 	})
+	if shouldRemoveInflight(reportErr) {
+		d.removeInflightJob(jobID)
+	}
 	d.logger.Info("Direct YouTube upload completed",
 		"job_id", jobID,
 		"clip_id", claim.ClipID,
@@ -2005,7 +2338,7 @@ func (d *Daemon) reportProgress(ctx context.Context, jobID string, payload map[s
 			"http_status", resp.StatusCode,
 			"body", bodyStr,
 		)
-		return fmt.Errorf("report progress HTTP %d: %s", resp.StatusCode, bodyStr)
+		return &httpStatusError{op: "report progress", statusCode: resp.StatusCode, body: bodyStr}
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil

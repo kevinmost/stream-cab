@@ -271,9 +271,13 @@ func TestPruneCachesAndClipPathSafety(t *testing.T) {
 	freshSprite := filepath.Join(spritesDir, "fresh.jpg")
 	staleConcat := filepath.Join(tempDir, "concat-stale.txt")
 	freshConcat := filepath.Join(tempDir, "concat-fresh.txt")
+	staleConcatHLS := filepath.Join(tempDir, "concat-hls-stale.txt")
+	freshConcatHLS := filepath.Join(tempDir, "concat-hls-fresh.txt")
+	staleHLSPart := filepath.Join(tempDir, "hls-part-stale-0.mp4")
+	freshHLSPart := filepath.Join(tempDir, "hls-part-fresh-0.mp4")
 	otherTemp := filepath.Join(tempDir, "other.txt")
 
-	for _, f := range []string{oldClip, freshClip, otherClipFile, oldSprite, freshSprite, staleConcat, freshConcat, otherTemp} {
+	for _, f := range []string{oldClip, freshClip, otherClipFile, oldSprite, freshSprite, staleConcat, freshConcat, staleConcatHLS, freshConcatHLS, staleHLSPart, freshHLSPart, otherTemp} {
 		_ = os.WriteFile(f, []byte("x"), 0o644)
 	}
 
@@ -282,17 +286,19 @@ func TestPruneCachesAndClipPathSafety(t *testing.T) {
 	_ = os.Chtimes(otherClipFile, now.Add(-27*time.Hour), now.Add(-27*time.Hour))
 	_ = os.Chtimes(oldSprite, now.Add(-9*time.Hour), now.Add(-9*time.Hour))
 	_ = os.Chtimes(staleConcat, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+	_ = os.Chtimes(staleConcatHLS, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+	_ = os.Chtimes(staleHLSPart, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
 	_ = os.Chtimes(otherTemp, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
 
 	mgr := NewDVRManager("", 6*time.Hour, clipsDir, spritesDir, tempDir, "", "", "", nil)
 	mgr.PruneCaches(0) // default 26h
 
-	for _, removed := range []string{oldClip, oldSprite, staleConcat} {
+	for _, removed := range []string{oldClip, oldSprite, staleConcat, staleConcatHLS, staleHLSPart} {
 		if _, err := os.Stat(removed); !os.IsNotExist(err) {
 			t.Fatalf("expected %s to be pruned, err=%v", removed, err)
 		}
 	}
-	for _, kept := range []string{freshClip, otherClipFile, freshSprite, freshConcat, otherTemp} {
+	for _, kept := range []string{freshClip, otherClipFile, freshSprite, freshConcat, freshConcatHLS, freshHLSPart, otherTemp} {
 		if _, err := os.Stat(kept); err != nil {
 			t.Fatalf("expected %s to be kept, err=%v", kept, err)
 		}
@@ -340,5 +346,23 @@ func TestGuessActiveRecordingUsesLiveFileStat(t *testing.T) {
 	_ = os.Chtimes(activeFile, now.Add(-5*time.Minute), now.Add(-5*time.Minute))
 	if got := mgr.GuessActiveRecording(context.Background()); got != "" {
 		t.Fatalf("expected empty for stale files, got %q", got)
+	}
+}
+
+func TestSamePath(t *testing.T) {
+	if SamePath("", "") || SamePath("   ", "/a/b.mkv") || SamePath("/a/b.mkv", "") {
+		t.Fatal("empty or whitespace paths must return false")
+	}
+	if !SamePath(`C:/obs/file.mkv`, `C:\obs\file.mkv`) {
+		t.Fatal("expected Windows slash/backslash paths to match")
+	}
+	if !SamePath(`  c:\obs\sub\..\File.mkv  `, `C:/OBS/file.mkv`) {
+		t.Fatal("expected cleaned, trimmed, case-insensitive Windows paths to match")
+	}
+	if !SamePath("/tmp/obs/sub/../File.mkv", "/tmp/obs/file.mkv") {
+		t.Fatal("expected cleaned POSIX paths to match")
+	}
+	if SamePath(`C:/obs/a.mkv`, `C:\obs\b.mkv`) {
+		t.Fatal("distinct paths must return false")
 	}
 }

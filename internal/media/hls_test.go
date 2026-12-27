@@ -553,9 +553,10 @@ func TestPlaylistSnapshotMonotonicSeqAndUnlockBackfillWindow(t *testing.T) {
 	})
 	hls.mu.Unlock()
 
+	beforeEpoch := time.Now().UTC().Unix()
 	vis, mseq, dseq, epoch := hls.PlaylistSnapshot()
-	if len(vis) != 3 || mseq != 0 || dseq != 0 || epoch != 1 {
-		t.Fatalf("initial snapshot: len=%d mseq=%d dseq=%d epoch=%d", len(vis), mseq, dseq, epoch)
+	if len(vis) != 3 || mseq != 0 || dseq != 0 || epoch < beforeEpoch {
+		t.Fatalf("initial snapshot: len=%d mseq=%d dseq=%d epoch=%d (want >=%d)", len(vis), mseq, dseq, epoch, beforeEpoch)
 	}
 	if vis[0].Discontinuity || vis[1].Discontinuity || !vis[2].Discontinuity {
 		t.Fatalf("unexpected initial discontinuities: %v %v %v", vis[0].Discontinuity, vis[1].Discontinuity, vis[2].Discontinuity)
@@ -569,15 +570,15 @@ func TestPlaylistSnapshotMonotonicSeqAndUnlockBackfillWindow(t *testing.T) {
 	hls.saveStateLocked()
 	hls.mu.Unlock()
 
-	vis2, _, _, _ := hls.PlaylistSnapshot()
-	if len(vis2) != 3 || vis2[0].ID != "g1-0" {
-		t.Fatalf("backfill should be hidden before unlock, got: %+v", vis2)
+	vis2, mseq2, dseq2, epoch2 := hls.PlaylistSnapshot()
+	if len(vis2) != 3 || vis2[0].ID != "g1-0" || mseq2 != 0 || dseq2 != 0 || epoch2 != epoch {
+		t.Fatalf("backfill should be hidden before unlock: len=%d first=%s mseq=%d dseq=%d epoch=%d", len(vis2), vis2[0].ID, mseq2, dseq2, epoch2)
 	}
 	if len(hls.Segments()) != 4 {
 		t.Fatalf("Segments() should still expose all 4 retained segments")
 	}
 
-	// UnlockBackfillWindow exposes bf0, increments epoch, resets seq bases.
+	// UnlockBackfillWindow exposes bf0, increments epoch, and keeps seq bases strictly increasing (prev had 3 segs, 1 disc).
 	if !hls.UnlockBackfillWindow() {
 		t.Fatal("expected UnlockBackfillWindow to return true")
 	}
@@ -585,11 +586,12 @@ func TestPlaylistSnapshotMonotonicSeqAndUnlockBackfillWindow(t *testing.T) {
 		t.Fatal("expected second UnlockBackfillWindow to return false")
 	}
 	vis3, mseq3, dseq3, epoch3 := hls.PlaylistSnapshot()
-	if len(vis3) != 4 || vis3[0].ID != "bf0-0" || mseq3 != 0 || dseq3 != 0 || epoch3 != 2 {
-		t.Fatalf("post-unlock snapshot: len=%d first=%s mseq=%d dseq=%d epoch=%d", len(vis3), vis3[0].ID, mseq3, dseq3, epoch3)
+	if len(vis3) != 4 || vis3[0].ID != "bf0-0" || mseq3 != 4 || dseq3 != 2 || epoch3 != epoch+1 {
+		t.Fatalf("post-unlock snapshot: len=%d first=%s mseq=%d dseq=%d epoch=%d (want 4 bf0-0 4 2 %d)", len(vis3), vis3[0].ID, mseq3, dseq3, epoch3, epoch+1)
 	}
 
-	// Expiring bf0-0 and g1-0 during Prune drops 2 segments and 1 discontinuity (bf0 -> g1).
+	// Expiring bf0-0 and g1-0 advances seq inside PlaylistSnapshot even BEFORE Prune runs (Finding 1):
+	// drops 2 segments and 1 discontinuity (bf0 -> g1).
 	hls.mu.Lock()
 	hls.segments[0].StartTime = now.Add(-2 * time.Hour)
 	hls.segments[1].StartTime = now.Add(-2*time.Hour + 4*time.Second)
@@ -597,16 +599,21 @@ func TestPlaylistSnapshotMonotonicSeqAndUnlockBackfillWindow(t *testing.T) {
 	hls.saveStateLocked()
 	hls.mu.Unlock()
 
-	hls.Prune()
 	vis4, mseq4, dseq4, epoch4 := hls.PlaylistSnapshot()
-	if len(vis4) != 2 || vis4[0].ID != "g1-1" || mseq4 != 2 || dseq4 != 1 || epoch4 != 2 {
-		t.Fatalf("post-prune snapshot: len=%d first=%s mseq=%d dseq=%d epoch=%d", len(vis4), vis4[0].ID, mseq4, dseq4, epoch4)
+	if len(vis4) != 2 || vis4[0].ID != "g1-1" || mseq4 != 6 || dseq4 != 3 || epoch4 != epoch+1 {
+		t.Fatalf("post-expiry snapshot (before Prune): len=%d first=%s mseq=%d dseq=%d epoch=%d (want 2 g1-1 6 3 %d)", len(vis4), vis4[0].ID, mseq4, dseq4, epoch4, epoch+1)
 	}
 	if vis4[0].Discontinuity || !vis4[1].Discontinuity {
 		t.Fatalf("expected discontinuity only at g1-1 -> g2-0, got %v %v", vis4[0].Discontinuity, vis4[1].Discontinuity)
 	}
+	// Running Prune afterwards must not double-advance sequence bases.
+	hls.Prune()
+	vis4b, mseq4b, dseq4b, epoch4b := hls.PlaylistSnapshot()
+	if len(vis4b) != 2 || mseq4b != 6 || dseq4b != 3 || epoch4b != epoch+1 {
+		t.Fatalf("post-prune snapshot double-advanced: len=%d mseq=%d dseq=%d epoch=%d", len(vis4b), mseq4b, dseq4b, epoch4b)
+	}
 
-	// Verify loadState also advances seq bases when an expired published segment rolls off.
+	// Verify loadState + PlaylistSnapshot also advances seq bases when an expired published segment rolls off.
 	hls.mu.Lock()
 	hls.segments[0].StartTime = now.Add(-2 * time.Hour)
 	hls.publishedHead = hls.segments[0].StartTime
@@ -615,8 +622,8 @@ func TestPlaylistSnapshotMonotonicSeqAndUnlockBackfillWindow(t *testing.T) {
 
 	hlsReload := NewHLSManager(dvr)
 	vis5, mseq5, dseq5, epoch5 := hlsReload.PlaylistSnapshot()
-	if len(vis5) != 1 || vis5[0].ID != "g2-0" || mseq5 != 3 || dseq5 != 2 || epoch5 != 2 {
-		t.Fatalf("post-reload snapshot: len=%d first=%s mseq=%d dseq=%d epoch=%d", len(vis5), vis5[0].ID, mseq5, dseq5, epoch5)
+	if len(vis5) != 1 || vis5[0].ID != "g2-0" || mseq5 != 7 || dseq5 != 4 || epoch5 != epoch+1 {
+		t.Fatalf("post-reload snapshot: len=%d first=%s mseq=%d dseq=%d epoch=%d (want 1 g2-0 7 4 %d)", len(vis5), vis5[0].ID, mseq5, dseq5, epoch5, epoch+1)
 	}
 }
 
@@ -708,7 +715,7 @@ func TestRangeCoveredLockedIntervalCoverage(t *testing.T) {
 	dir := t.TempDir()
 	dvr := NewDVRManager(dir, time.Hour, "", "", "", "", "", "", nil)
 	hls := NewHLSManager(dvr)
-	base := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	base := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
 	end := base.Add(100 * time.Second)
 
 	// Midpoint-only coverage (40s..60s = 20%) must NOT count as covered.
@@ -744,6 +751,22 @@ func TestRangeCoveredLockedIntervalCoverage(t *testing.T) {
 	if !hls.rangeCoveredLocked(base, end) {
 		t.Fatal("85% merged coverage should be true")
 	}
+
+	// Chunk wholly past retention cutoff counts as covered (already expired).
+	hls.segments = nil
+	oldStart := time.Now().UTC().Add(-2 * time.Hour)
+	if !hls.rangeCoveredLocked(oldStart, oldStart.Add(100*time.Second)) {
+		t.Fatal("fully expired chunk should be treated as covered")
+	}
+
+	// Chunk straddling retention cutoff measures 85% only over the unexpired tail.
+	cutoffApprox := time.Now().UTC().Add(-time.Hour)
+	hls.segments = []HLSSegment{
+		{ID: "tail", StartTime: cutoffApprox.Add(1 * time.Second), DurationSec: 18},
+	}
+	if !hls.rangeCoveredLocked(cutoffApprox.Add(-80*time.Second), cutoffApprox.Add(20*time.Second)) {
+		t.Fatal("straddling chunk with unexpired tail covered should be true")
+	}
 }
 
 func TestHLSConcatTrimWindowAcrossGaps(t *testing.T) {
@@ -771,5 +794,259 @@ func TestHLSConcatTrimWindowAcrossGaps(t *testing.T) {
 	}
 	if trimStart3 != 2 || dur3 != 8 {
 		t.Fatalf("3-seg got trimStart=%.2f dur=%.2f, want 2.00 8.00", trimStart3, dur3)
+	}
+}
+
+func TestHLSReconcileTailRestartAndMidWindowInsert(t *testing.T) {
+	dir := t.TempDir()
+	hlsDir := filepath.Join(dir, "hls")
+	if err := os.MkdirAll(hlsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
+	dvr.SetHLSDir(hlsDir)
+	hls := NewHLSManager(dvr)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	srcTail := filepath.Join(dir, "tail.mkv")
+
+	// Initial window: [g1-0, g1-1, l1-0] (3 segments, 1 discontinuity).
+	hls.mu.Lock()
+	hls.mergeSegmentsLocked([]HLSSegment{
+		{ID: "g1-0", Generation: "g1", StartTime: now.Add(-10 * time.Minute), DurationSec: 4},
+		{ID: "g1-1", Generation: "g1", StartTime: now.Add(-9*time.Minute - 56*time.Second), DurationSec: 4},
+		{ID: "l1-0", Generation: "l1", SourcePath: srcTail, StartTime: now.Add(-9*time.Minute - 52*time.Second), DurationSec: 4},
+	})
+	hls.mu.Unlock()
+
+	vis0, mseq0, dseq0, epoch0 := hls.PlaylistSnapshot()
+	if len(vis0) != 3 || mseq0 != 0 || dseq0 != 0 {
+		t.Fatalf("initial: len=%d mseq=%d dseq=%d epoch=%d", len(vis0), mseq0, dseq0, epoch0)
+	}
+
+	// Append at end must NOT bump epoch or advance seq bases.
+	hls.mu.Lock()
+	hls.mergeSegmentsLocked([]HLSSegment{
+		{ID: "l1-1", Generation: "l1", SourcePath: srcTail, StartTime: now.Add(-9*time.Minute - 48*time.Second), DurationSec: 4},
+	})
+	hls.mu.Unlock()
+	visA, mseqA, dseqA, epochA := hls.PlaylistSnapshot()
+	if len(visA) != 4 || mseqA != 0 || dseqA != 0 || epochA != epoch0 {
+		t.Fatalf("append: len=%d mseq=%d dseq=%d epoch=%d (want 4 0 0 %d)", len(visA), mseqA, dseqA, epochA, epoch0)
+	}
+
+	// Tail restart removes tail segments [l1-0, l1-1]: must bump epoch and keep seq strictly increasing (prev: 4 segs, 1 disc).
+	hls.mu.Lock()
+	removed := hls.removeLiveSegmentsForSourceLocked(srcTail)
+	hls.mu.Unlock()
+	if removed != 2 {
+		t.Fatalf("removed=%d, want 2", removed)
+	}
+	vis1, mseq1, dseq1, epoch1 := hls.PlaylistSnapshot()
+	if len(vis1) != 2 || mseq1 != 5 || dseq1 != 2 || epoch1 != epoch0+1 {
+		t.Fatalf("tail restart: len=%d mseq=%d dseq=%d epoch=%d (want 2 5 2 %d)", len(vis1), mseq1, dseq1, epoch1, epoch0+1)
+	}
+
+	// Mid-window insert [g1-0, bf-mid, g1-1]: must bump epoch and keep seq strictly increasing (prev: 2 segs, 0 disc).
+	hls.mu.Lock()
+	hls.mergeSegmentsLocked([]HLSSegment{
+		{ID: "bf-mid", Generation: "bfm", StartTime: now.Add(-9*time.Minute - 58*time.Second), DurationSec: 2},
+	})
+	hls.mu.Unlock()
+	vis2, mseq2, dseq2, epoch2 := hls.PlaylistSnapshot()
+	if len(vis2) != 3 || vis2[1].ID != "bf-mid" || mseq2 != 8 || dseq2 != 3 || epoch2 != epoch0+2 {
+		t.Fatalf("mid-window insert: len=%d mseq=%d dseq=%d epoch=%d (want 3 8 3 %d)", len(vis2), mseq2, dseq2, epoch2, epoch0+2)
+	}
+
+	// Full disjoint replacement (prev: 3 segs, 2 disc g1->bfm->g1): must bump epoch and advance seq monotonically.
+	hls.mu.Lock()
+	hls.segments = []HLSSegment{
+		{ID: "rep-0", Generation: "bfrep", StartTime: now.Add(-9 * time.Minute), DurationSec: 4},
+	}
+	hls.publishedHead = hls.segments[0].StartTime
+	hls.mu.Unlock()
+	vis3, mseq3, dseq3, epoch3 := hls.PlaylistSnapshot()
+	if len(vis3) != 1 || mseq3 != 12 || dseq3 != 6 || epoch3 != epoch0+3 {
+		t.Fatalf("disjoint replace: len=%d mseq=%d dseq=%d epoch=%d (want 1 12 6 %d)", len(vis3), mseq3, dseq3, epoch3, epoch0+3)
+	}
+
+	// Expiring the only remaining segment drains to empty without bumping epoch.
+	hls.mu.Lock()
+	hls.segments[0].StartTime = now.Add(-2 * time.Hour)
+	hls.mu.Unlock()
+	vis4, mseq4, dseq4, epoch4 := hls.PlaylistSnapshot()
+	if len(vis4) != 0 || mseq4 != 13 || dseq4 != 6 || epoch4 != epoch0+3 {
+		t.Fatalf("drain empty: len=%d mseq=%d dseq=%d epoch=%d (want 0 13 6 %d)", len(vis4), mseq4, dseq4, epoch4, epoch0+3)
+	}
+}
+
+func TestBackfillChunksSkipsExpiredAndReplacesPartialLive(t *testing.T) {
+	dir := t.TempDir()
+	hlsDir := filepath.Join(dir, "hls")
+	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "ffmpeg", "ffprobe", nil)
+	dvr.SetHLSDir(hlsDir)
+	hls := NewHLSManager(dvr)
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Expired chunk (StartTime before 1h cutoff) must be skipped without invoking backfill.
+	expiredPath := filepath.Join(dir, "expired.mkv")
+	makeTestMKV(t, expiredPath)
+	expiredChunk := DVRChunk{
+		ID:          "exp1",
+		Path:        expiredPath,
+		Filename:    "expired.mkv",
+		StartTime:   now.Add(-65 * time.Minute),
+		EndTime:     now.Add(-65*time.Minute + 5*time.Second),
+		DurationSec: 5,
+	}
+	straddlingChunk := DVRChunk{
+		ID:          "strad1",
+		Path:        expiredPath,
+		Filename:    "expired.mkv",
+		StartTime:   now.Add(-62 * time.Minute),
+		EndTime:     now.Add(-58 * time.Minute),
+		DurationSec: 240,
+	}
+	addedExp, remExp := hls.BackfillChunks(context.Background(), []DVRChunk{expiredChunk, straddlingChunk}, false, 0)
+	if addedExp != 0 || remExp {
+		t.Fatalf("expired/straddling chunks should be skipped: added=%d rem=%v", addedExp, remExp)
+	}
+
+	// 2. Partly recorded chunk: existing l* segments matching SourcePath or overlapping [start, end] must be replaced.
+	liveChunkPath := filepath.Join(dir, "partial.mkv")
+	makeTestMKV(t, liveChunkPath)
+	otherPath := filepath.Join(dir, "other.mkv")
+	cStart := now.Add(-10 * time.Minute)
+	cEnd := cStart.Add(5 * time.Second)
+
+	hls.mu.Lock()
+	hls.mergeSegmentsLocked([]HLSSegment{
+		// Matches by SourcePath (even outside [cStart, cEnd]).
+		{ID: "lpart-src", Generation: "lpart", SourcePath: liveChunkPath, InitFile: "init-lpart.mp4", MediaFile: "seg-lpart-0.m4s", StartTime: cStart.Add(-30 * time.Second), DurationSec: 2},
+		// Matches by time overlap (different SourcePath).
+		{ID: "lpart-ov", Generation: "lpart2", SourcePath: otherPath, InitFile: "init-lpart2.mp4", MediaFile: "seg-lpart2-0.m4s", StartTime: cStart.Add(2 * time.Second), DurationSec: 2},
+		// Unrelated live segment outside overlap and different source; must survive.
+		{ID: "lkeep-0", Generation: "lkeep", SourcePath: otherPath, InitFile: "init-lkeep.mp4", MediaFile: "seg-lkeep-0.m4s", StartTime: now.Add(-2 * time.Minute), DurationSec: 4},
+	})
+	hls.mu.Unlock()
+
+	_, mseq0, dseq0, epoch0 := hls.PlaylistSnapshot()
+	added, rem := hls.BackfillChunks(context.Background(), []DVRChunk{{
+		ID:          "partchunk1",
+		Path:        liveChunkPath,
+		Filename:    "partial.mkv",
+		StartTime:   cStart,
+		EndTime:     cEnd,
+		DurationSec: 5,
+	}}, false, 0)
+	if added != 1 || rem {
+		t.Fatalf("partial chunk backfill: added=%d rem=%v, want 1 false", added, rem)
+	}
+
+	// Next snapshot must see the replacement (bf* replaces l*), bump epoch, and keep seq strictly increasing.
+	vis1, mseq1, dseq1, epoch1 := hls.PlaylistSnapshot()
+	if epoch1 != epoch0+1 || mseq1 <= mseq0 || dseq1 <= dseq0 {
+		t.Fatalf("expected epoch bump with strictly increasing seq: before=(%d,%d,%d) after=(%d,%d,%d)", mseq0, dseq0, epoch0, mseq1, dseq1, epoch1)
+	}
+	foundKeep := false
+	foundBF := false
+	for _, s := range vis1 {
+		if s.ID == "lpart-src" || s.ID == "lpart-ov" {
+			t.Fatalf("partial live segment %s should have been replaced by backfill", s.ID)
+		}
+		if s.ID == "lkeep-0" {
+			foundKeep = true
+		}
+		if strings.HasPrefix(s.Generation, "bfpartchunk1") {
+			foundBF = true
+		}
+	}
+	if !foundKeep || !foundBF {
+		t.Fatalf("expected lkeep-0 and bfpartchunk1 segments, got %+v", vis1)
+	}
+}
+
+func TestHLSStateMissingAndCorruptUsesTimeEpochAndSavesDurably(t *testing.T) {
+	dir := t.TempDir()
+	hlsDir := filepath.Join(dir, "hls")
+	if err := os.MkdirAll(hlsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
+	dvr.SetHLSDir(hlsDir)
+
+	before := time.Now().UTC().Unix()
+	hMissing := NewHLSManager(dvr)
+	_, _, _, ep1 := hMissing.PlaylistSnapshot()
+	if ep1 < before {
+		t.Fatalf("missing state epoch=%d, want time-based >= %d", ep1, before)
+	}
+
+	statePath := filepath.Join(hlsDir, "hls-state.json")
+	if err := os.WriteFile(statePath, []byte("{not-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hCorrupt := NewHLSManager(dvr)
+	_, _, _, ep2 := hCorrupt.PlaylistSnapshot()
+	if ep2 < before {
+		t.Fatalf("corrupt state epoch=%d, want time-based >= %d", ep2, before)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	hCorrupt.mu.Lock()
+	hCorrupt.mergeSegmentsLocked([]HLSSegment{
+		{ID: "g1-0", Generation: "g1", InitFile: "init-g1.mp4", MediaFile: "seg-g1-0.m4s", StartTime: now.Add(-1 * time.Minute), DurationSec: 4},
+	})
+	hCorrupt.mu.Unlock()
+	hCorrupt.PlaylistSnapshot()
+
+	if _, err := os.Stat(statePath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("expected temp state file to be renamed away, stat err=%v", err)
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st hlsPersistedState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.LastPublishedIDs) != 1 || st.LastPublishedIDs[0] != "g1-0" || len(st.LastPublishedGens) != 1 || st.LastPublishedGens[0] != "g1" {
+		t.Fatalf("unexpected persisted published tracking: ids=%v gens=%v", st.LastPublishedIDs, st.LastPublishedGens)
+	}
+	if st.PlaylistEpoch < before {
+		t.Fatalf("persisted epoch=%d, want >= %d", st.PlaylistEpoch, before)
+	}
+}
+
+func TestDisambiguateOBSStartTimeAutumnDST(t *testing.T) {
+	// Simulate autumn fallback: parser picked first 01:30 EDT (05:30 UTC), OS birth time is 01:30 EST (06:30 UTC).
+	parsed := time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC)
+	birthPlus60 := parsed.Add(60 * time.Minute)
+	if got := disambiguateOBSStartTime(parsed, birthPlus60); !got.Equal(birthPlus60) {
+		t.Fatalf("+60m: got %v, want birth %v", got, birthPlus60)
+	}
+	birthMinus60 := parsed.Add(-60 * time.Minute)
+	if got := disambiguateOBSStartTime(parsed, birthMinus60); !got.Equal(birthMinus60) {
+		t.Fatalf("-60m: got %v, want birth %v", got, birthMinus60)
+	}
+	for _, d := range []time.Duration{55 * time.Minute, 65 * time.Minute} {
+		b := parsed.Add(d)
+		if got := disambiguateOBSStartTime(parsed, b); !got.Equal(b) {
+			t.Fatalf("diff=%v: got %v, want birth %v", d, got, b)
+		}
+	}
+	for _, d := range []time.Duration{54 * time.Minute, 66 * time.Minute} {
+		b := parsed.Add(d)
+		if got := disambiguateOBSStartTime(parsed, b); !got.Equal(parsed) {
+			t.Fatalf("diff=%v: got %v, want parsed %v", d, got, parsed)
+		}
+	}
+	if got := disambiguateOBSStartTime(parsed, time.Time{}); !got.Equal(parsed) {
+		t.Fatalf("zero birth: got %v, want parsed %v", got, parsed)
+	}
+	if got := disambiguateOBSStartTime(parsed, time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)); !got.Equal(parsed) {
+		t.Fatalf("pre-2000 birth: got %v, want parsed %v", got, parsed)
 	}
 }

@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	stdpath "path"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -634,7 +636,7 @@ func (m *DVRManager) PruneOldChunks(activePath string) int {
 	return deleted
 }
 
-// PruneCaches removes expired extracted clips, cached storyboard sprite sheets, and stale concat lists.
+// PruneCaches removes expired extracted clips, cached storyboard sprite sheets, stale concat lists, and stale HLS temp parts.
 func (m *DVRManager) PruneCaches(maxClipAge time.Duration) {
 	if maxClipAge <= 0 {
 		maxClipAge = 26 * time.Hour
@@ -653,7 +655,8 @@ func (m *DVRManager) PruneCaches(maxClipAge time.Duration) {
 	})
 	pruneMatchingFiles(m.tempDir, now.Add(-1*time.Hour), func(name string) bool {
 		lower := strings.ToLower(name)
-		return strings.HasPrefix(lower, "concat-") && strings.HasSuffix(lower, ".txt")
+		return (strings.HasPrefix(lower, "concat-") && strings.HasSuffix(lower, ".txt")) ||
+			(strings.HasPrefix(lower, "hls-part-") && strings.HasSuffix(lower, ".mp4"))
 	})
 }
 
@@ -809,10 +812,40 @@ func isOBSRecordingChunkName(name string) bool {
 	return obsTimestampChunkRe.MatchString(strings.TrimSpace(name))
 }
 
+// SamePath reports whether a and b refer to the same path after trimming whitespace,
+// normalizing path separators, cleaning, and lowercasing. Returns false if either is empty.
+func SamePath(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	return normalizeTrackKey(a) == normalizeTrackKey(b)
+}
+
+func isWindowsAbsPath(p string) bool {
+	if len(p) < 3 {
+		return false
+	}
+	c := p[0]
+	isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	return isLetter && p[1] == ':' && (p[2] == '/' || p[2] == '\\')
+}
+
 func normalizeTrackKey(path string) string {
 	p := strings.TrimSpace(path)
 	if p == "" {
 		return ""
+	}
+	if isWindowsAbsPath(p) {
+		p = strings.ReplaceAll(p, `\`, `/`)
+		if runtime.GOOS == "windows" {
+			if abs, err := filepath.Abs(filepath.FromSlash(p)); err == nil {
+				p = abs
+			}
+			p = filepath.Clean(p)
+		} else {
+			p = stdpath.Clean(p)
+		}
+		return strings.ToLower(p)
 	}
 	if abs, err := filepath.Abs(p); err == nil {
 		p = abs
