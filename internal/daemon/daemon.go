@@ -276,6 +276,19 @@ func (d *Daemon) getLowBitratePreview() bool {
 	return d.lowBitratePreview
 }
 
+func (d *Daemon) resolveActiveRecordPath(ctx context.Context, st obs.Status) string {
+	if !st.Connected || !st.RecordingActive {
+		return ""
+	}
+	if p := strings.TrimSpace(st.CurrentRecordPath); p != "" {
+		return p
+	}
+	if d.dvr != nil {
+		return d.dvr.GuessActiveRecording(ctx)
+	}
+	return ""
+}
+
 // liveHLSLoop tails the active OBS .mkv recording continuously into ~4s fMP4/HLS segments.
 func (d *Daemon) liveHLSLoop(ctx context.Context) {
 	if d.hls == nil || d.obs == nil {
@@ -290,14 +303,18 @@ func (d *Daemon) liveHLSLoop(ctx context.Context) {
 		case <-ticker.C:
 		}
 		st := d.obs.Status()
-		if !st.Connected || !st.RecordingActive || strings.TrimSpace(st.CurrentRecordPath) == "" {
+		activePath := d.resolveActiveRecordPath(ctx, st)
+		if activePath == "" {
 			continue
 		}
-		activePath := st.CurrentRecordPath
 		lowBitrate := d.getLowBitratePreview()
 		err := d.hls.TailActiveFile(ctx, activePath, lowBitrate, func() bool {
 			cur := d.obs.Status()
-			return !cur.Connected || !cur.RecordingActive || cur.CurrentRecordPath != activePath || d.getLowBitratePreview() != lowBitrate
+			if !cur.Connected || !cur.RecordingActive || d.getLowBitratePreview() != lowBitrate {
+				return true
+			}
+			curPath := strings.TrimSpace(cur.CurrentRecordPath)
+			return curPath != "" && curPath != activePath
 		}, func() {
 			d.mu.Lock()
 			due := d.lastHLSSyncTrigger.IsZero() || time.Since(d.lastHLSSyncTrigger) >= hlsSyncDebounceInterval
@@ -365,7 +382,7 @@ func (d *Daemon) pruneDVRChunks() {
 	}
 	activePath := ""
 	if d.obs != nil {
-		activePath = d.obs.Status().CurrentRecordPath
+		activePath = d.resolveActiveRecordPath(context.Background(), d.obs.Status())
 	}
 	if deleted := d.dvr.PruneOldChunks(activePath); deleted > 0 {
 		d.logger.Info("Pruned expired local DVR chunks", "deleted", deleted)
@@ -600,8 +617,8 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 	recordingActive := false
 	if d.obs != nil {
 		st := d.obs.Status()
-		activePath = st.CurrentRecordPath
 		recordingActive = st.Connected && st.RecordingActive
+		activePath = d.resolveActiveRecordPath(ctx, st)
 	}
 	chunks, err := d.dvr.ListChunks(ctx, activePath)
 	if err != nil {
@@ -904,7 +921,7 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	var dvrStats media.DVRStats
 	var retentionHours int
 	if d.dvr != nil {
-		dvrStats = d.dvr.Stats(ctx, obsSt.CurrentRecordPath)
+		dvrStats = d.dvr.Stats(ctx, d.resolveActiveRecordPath(ctx, obsSt))
 		retentionHours = int(d.dvr.Retention() / time.Hour)
 		if retentionHours < 1 && d.dvr.Retention() > 0 {
 			retentionHours = 1
@@ -1364,8 +1381,8 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 	recordingActive := false
 	if d.obs != nil {
 		st := d.obs.Status()
-		activePath = st.CurrentRecordPath
 		recordingActive = st.Connected && st.RecordingActive
+		activePath = d.resolveActiveRecordPath(ctx, st)
 	}
 
 	// If the requested clip end extends past the latest finalized MKV chunk into the active

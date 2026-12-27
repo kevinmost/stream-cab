@@ -320,3 +320,54 @@ func TestTailActiveFileWritesInitAndSegmentsInHLSDir(t *testing.T) {
 		}
 	}
 }
+
+func TestHLSBackfillSkipsZeroDurationAndLoadStateDeduplicatesOverlap(t *testing.T) {
+	dir := t.TempDir()
+	hlsDir := filepath.Join(dir, "hls")
+	if err := os.MkdirAll(hlsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. BackfillChunks must skip chunks with DurationSec <= 0 (unfinalized active recordings).
+	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "ffmpeg", "ffprobe", nil)
+	dvr.SetHLSDir(hlsDir)
+	hls := NewHLSManager(dvr)
+	added, rem := hls.BackfillChunks(context.Background(), []DVRChunk{{
+		ID:          "growing1",
+		Path:        filepath.Join(dir, "growing.mkv"),
+		Filename:    "growing.mkv",
+		StartTime:   now,
+		EndTime:     now,
+		DurationSec: 0,
+	}}, false, 2)
+	if added != 0 || rem {
+		t.Fatalf("zero-duration chunk should be skipped: added=%d rem=%v", added, rem)
+	}
+
+	// 2. loadState must deduplicate overlapping bf* generations, keeping the larger one.
+	for _, f := range []string{"init-bfdup1.mp4", "seg-bfdup1-000000.m4s", "init-bfdup2.mp4", "seg-bfdup2-000000.m4s", "seg-bfdup2-000001.m4s"} {
+		if err := os.WriteFile(filepath.Join(hlsDir, f), []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := json.Marshal(hlsPersistedState{
+		Segments: []HLSSegment{
+			{ID: "bfdup1-000000", Generation: "bfdup1", InitFile: "init-bfdup1.mp4", MediaFile: "seg-bfdup1-000000.m4s", StartTime: now.Add(-10 * time.Second), DurationSec: 4},
+			{ID: "bfdup2-000000", Generation: "bfdup2", InitFile: "init-bfdup2.mp4", MediaFile: "seg-bfdup2-000000.m4s", StartTime: now.Add(-10 * time.Second), DurationSec: 4},
+			{ID: "bfdup2-000001", Generation: "bfdup2", InitFile: "init-bfdup2.mp4", MediaFile: "seg-bfdup2-000001.m4s", StartTime: now.Add(-6 * time.Second), DurationSec: 4},
+		},
+		BackfilledChunks: []string{"dup1", "dup2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hlsDir, "hls-state.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hls2 := NewHLSManager(dvr)
+	segs := hls2.Segments()
+	if len(segs) != 2 || segs[0].Generation != "bfdup2" || segs[1].Generation != "bfdup2" {
+		t.Fatalf("expected deduplicated bfdup2 segments, got %+v", segs)
+	}
+}

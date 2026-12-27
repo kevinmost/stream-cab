@@ -109,18 +109,119 @@ func (h *HLSManager) loadState() {
 		kept = append(kept, seg)
 		keptGens[seg.Generation] = true
 	}
+	kept, deduped := dedupeOverlappingBackfillSegments(kept)
 	sort.Slice(kept, func(i, j int) bool {
 		if !kept[i].StartTime.Equal(kept[j].StartTime) {
 			return kept[i].StartTime.Before(kept[j].StartTime)
 		}
 		return kept[i].ID < kept[j].ID
 	})
+	for i := range kept {
+		kept[i].Discontinuity = i > 0 && kept[i].Generation != kept[i-1].Generation
+	}
+	keptGens = make(map[string]bool, len(kept))
+	for _, seg := range kept {
+		keptGens[seg.Generation] = true
+	}
 	h.segments = kept
 	for _, cid := range st.BackfilledChunks {
 		if cid != "" && keptGens[backfillGenID(cid)] {
 			h.backfilledChunks[cid] = true
 		}
 	}
+	if deduped {
+		h.saveStateLocked()
+	}
+}
+
+// dedupeOverlappingBackfillSegments removes redundant overlapping bf* generations (e.g., if an
+// unfinalized file was previously backfilled multiple times as its ID changed), keeping the
+// generation with more segments on overlap.
+func dedupeOverlappingBackfillSegments(segs []HLSSegment) ([]HLSSegment, bool) {
+	type genSpan struct {
+		id    string
+		start time.Time
+		end   time.Time
+		count int
+	}
+	byGen := make(map[string]*genSpan)
+	for _, s := range segs {
+		if !strings.HasPrefix(s.Generation, "bf") {
+			continue
+		}
+		end := s.StartTime.Add(time.Duration(s.DurationSec * float64(time.Second)))
+		gs, ok := byGen[s.Generation]
+		if !ok {
+			byGen[s.Generation] = &genSpan{id: s.Generation, start: s.StartTime, end: end, count: 1}
+		} else {
+			if s.StartTime.Before(gs.start) {
+				gs.start = s.StartTime
+			}
+			if end.After(gs.end) {
+				gs.end = end
+			}
+			gs.count++
+		}
+	}
+	if len(byGen) <= 1 {
+		return segs, false
+	}
+	spans := make([]*genSpan, 0, len(byGen))
+	for _, gs := range byGen {
+		spans = append(spans, gs)
+	}
+	// Prefer generations with more segments (then later end time, then lexicographical ID).
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].count != spans[j].count {
+			return spans[i].count > spans[j].count
+		}
+		if !spans[i].end.Equal(spans[j].end) {
+			return spans[i].end.After(spans[j].end)
+		}
+		return spans[i].id > spans[j].id
+	})
+	var accepted []*genSpan
+	dropped := make(map[string]bool)
+	for _, cand := range spans {
+		candDur := cand.end.Sub(cand.start).Seconds()
+		conflict := false
+		for _, acc := range accepted {
+			ovStart := cand.start
+			if acc.start.After(ovStart) {
+				ovStart = acc.start
+			}
+			ovEnd := cand.end
+			if acc.end.Before(ovEnd) {
+				ovEnd = acc.end
+			}
+			overlap := ovEnd.Sub(ovStart).Seconds()
+			if overlap > 0 {
+				minDur := candDur
+				if accDur := acc.end.Sub(acc.start).Seconds(); accDur < minDur {
+					minDur = accDur
+				}
+				if minDur <= 0 || overlap >= minDur*0.5 {
+					conflict = true
+					break
+				}
+			}
+		}
+		if conflict {
+			dropped[cand.id] = true
+		} else {
+			accepted = append(accepted, cand)
+		}
+	}
+	if len(dropped) == 0 {
+		return segs, false
+	}
+	out := make([]HLSSegment, 0, len(segs))
+	for _, s := range segs {
+		if !dropped[s.Generation] {
+			out = append(out, s)
+		}
+	}
+	return out, true
 }
 
 func (h *HLSManager) saveStateLocked() {
@@ -253,6 +354,10 @@ func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowB
 		ch := chunks[i]
 		if ctx.Err() != nil {
 			break
+		}
+		// Never backfill an unfinalized recording whose duration header has not been written yet.
+		if ch.DurationSec <= 0 || ch.StartTime.IsZero() || !ch.EndTime.After(ch.StartTime) {
+			continue
 		}
 		h.mu.Lock()
 		already := h.backfilledChunks[ch.ID] || h.rangeCoveredLocked(ch.StartTime, ch.EndTime)
