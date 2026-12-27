@@ -184,6 +184,57 @@ func (m *DVRManager) ActiveChunk(activePath string, startTime time.Time) (DVRChu
 	}, true
 }
 
+// GuessActiveRecording infers the actively written recording file in Dir() when OBS reports
+// RecordingActive=true but has not yet emitted a RecordFileChanged event with CurrentRecordPath
+// (e.g., immediately after daemon restart mid-recording).
+func (m *DVRManager) GuessActiveRecording(ctx context.Context) string {
+	dir := m.Dir()
+	if dir == "" {
+		return ""
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var newestPath string
+	var newestMod time.Time
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || !isVideoExt(filepath.Ext(name)) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			continue
+		}
+		if newestPath == "" || info.ModTime().After(newestMod) {
+			newestPath = filepath.Join(dir, name)
+			newestMod = info.ModTime()
+		}
+	}
+	if newestPath == "" || time.Since(newestMod) > 2*time.Minute {
+		return ""
+	}
+	if m.ffprobePath == "" {
+		return ""
+	}
+	ffprobeBin, err := exec.LookPath(m.ffprobePath)
+	if err != nil {
+		return ""
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	dur, pErr := probeDuration(pCtx, ffprobeBin, newestPath)
+	cancel()
+	if pErr == nil && dur > 0 {
+		// Finalized Matroska file with a written duration header; not actively recording.
+		return ""
+	}
+	return newestPath
+}
+
 // TrackChunk records path as a daemon-observed recording chunk eligible for retention pruning
 // when operating in an auto-detected (non-dedicated) OBS recording directory.
 func (m *DVRManager) TrackChunk(path string) {
