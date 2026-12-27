@@ -820,7 +820,10 @@ func TestSQLiteLiveTimelineAndHLSGenerations(t *testing.T) {
 				DurationsMs: []int{4000, 4100},
 			},
 		},
-		UpdatedAt: now,
+		HLSMediaSequence:         42,
+		HLSDiscontinuitySequence: 3,
+		HLSPlaylistEpoch:         2,
+		UpdatedAt:                now,
 	}); err != nil {
 		t.Fatalf("UpsertCabTimeline: %v", err)
 	}
@@ -833,6 +836,45 @@ func TestSQLiteLiveTimelineAndHLSGenerations(t *testing.T) {
 	}
 	if tl.HLSGenerations[0].FirstSeq != 2 || len(tl.HLSGenerations[0].DurationsMs) != 2 {
 		t.Fatalf("HLSGenerations mismatch after SQLite round-trip: %+v", tl.HLSGenerations[0])
+	}
+	if tl.HLSMediaSequence != 42 || tl.HLSDiscontinuitySequence != 3 || tl.HLSPlaylistEpoch != 2 {
+		t.Fatalf("HLS sequence fields mismatch after SQLite round-trip: media=%d disc=%d epoch=%d",
+			tl.HLSMediaSequence, tl.HLSDiscontinuitySequence, tl.HLSPlaylistEpoch)
+	}
+
+	// Updating back to zero resets all three sequence fields cleanly.
+	if err := st.UpsertCabTimeline(ctx, CabTimeline{
+		CabID:      "cab1",
+		ArcadeSlug: "arc",
+		Chunks:     tl.Chunks,
+		UpdatedAt:  now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("UpsertCabTimeline reset: %v", err)
+	}
+	tl, err = st.GetCabTimeline(ctx, "cab1")
+	if err != nil {
+		t.Fatalf("GetCabTimeline after reset: %v", err)
+	}
+	if tl.HLSMediaSequence != 0 || tl.HLSDiscontinuitySequence != 0 || tl.HLSPlaylistEpoch != 0 {
+		t.Fatalf("expected zeroed HLS sequence fields after reset, got media=%d disc=%d epoch=%d",
+			tl.HLSMediaSequence, tl.HLSDiscontinuitySequence, tl.HLSPlaylistEpoch)
+	}
+
+	// Guard Firestore struct tags used directly by FirestoreStore.Set / DataTo.
+	rt := reflect.TypeOf(CabTimeline{})
+	wantTags := map[string]string{
+		"HLSMediaSequence":         "hls_media_sequence,omitempty",
+		"HLSDiscontinuitySequence": "hls_discontinuity_sequence,omitempty",
+		"HLSPlaylistEpoch":         "hls_playlist_epoch,omitempty",
+	}
+	for field, want := range wantTags {
+		sf, ok := rt.FieldByName(field)
+		if !ok {
+			t.Fatalf("CabTimeline missing field %s", field)
+		}
+		if got := sf.Tag.Get("firestore"); got != want {
+			t.Fatalf("CabTimeline.%s firestore tag = %q, want %q", field, got, want)
+		}
 	}
 }
 

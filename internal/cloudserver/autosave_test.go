@@ -127,6 +127,7 @@ func (e *autoSaveTestEnv) postTimeline(t *testing.T, chunks []cloudstore.DVRChun
 			DurationSec: ch.DurationSec,
 			SizeBytes:   ch.SizeBytes,
 			SpriteFile:  sf,
+			Live:        ch.Live,
 		})
 	}
 	body, _ := json.Marshal(map[string]any{
@@ -280,10 +281,14 @@ func TestAutoSaveWaitForChunkRolloverSettleAndStopClamp(t *testing.T) {
 		t.Fatalf("expected unsettled song to wait, got %+v", clips)
 	}
 
-	// 2. Song settled >= 45s ago, recording active, chunk ends before songEnd+5s -> wait.
+	// 2. Song settled >= 45s ago, recording active, finalized chunk ends before songEnd+5s
+	//    (even when a live-edge chunk extends past songEnd+5s) -> wait for natural rollover.
 	songStart := now.Add(-4 * time.Minute)
 	songEnd := now.Add(-2 * time.Minute)
-	chunkWait := []cloudstore.DVRChunkMeta{{ID: "c2", Filename: "c2.mkv", StartTime: now.Add(-10 * time.Minute), EndTime: songEnd.Add(2 * time.Second)}}
+	chunkWait := []cloudstore.DVRChunkMeta{
+		{ID: "c2", Filename: "c2.mkv", StartTime: now.Add(-10 * time.Minute), EndTime: songEnd.Add(2 * time.Second)},
+		{ID: "live-c3", Filename: "c3.mkv", StartTime: songEnd.Add(2 * time.Second), EndTime: now, Live: true},
+	}
 	song := cloudstore.DVRSongAnnotation{
 		StartTime: songStart,
 		EndTime:   songEnd,

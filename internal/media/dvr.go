@@ -206,12 +206,18 @@ func (m *DVRManager) GuessActiveRecording(ctx context.Context) string {
 		if strings.HasPrefix(name, ".") || !isVideoExt(filepath.Ext(name)) {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+		fullPath := filepath.Join(dir, name)
+		f, err := os.Open(fullPath)
+		if err != nil {
+			continue
+		}
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
 			continue
 		}
 		if newestPath == "" || info.ModTime().After(newestMod) {
-			newestPath = filepath.Join(dir, name)
+			newestPath = fullPath
 			newestMod = info.ModTime()
 		}
 	}

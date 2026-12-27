@@ -266,13 +266,16 @@ type DVRSongAnnotation struct {
 
 // CabTimeline holds the latest rolling DVR chunk manifest, HLS generations, and annotations synced by a cab daemon.
 type CabTimeline struct {
-	CabID          string              `json:"cab_id" firestore:"cab_id"`
-	ArcadeSlug     string              `json:"arcade_slug" firestore:"arcade_slug"`
-	Chunks         []DVRChunkMeta      `json:"chunks" firestore:"chunks"`
-	HLSGenerations []HLSGeneration     `json:"hls_generations,omitempty" firestore:"hls_generations,omitempty"`
-	Annotations    []DVRAnnotation     `json:"annotations,omitempty" firestore:"annotations,omitempty"`
-	Songs          []DVRSongAnnotation `json:"songs,omitempty" firestore:"songs,omitempty"`
-	UpdatedAt      time.Time           `json:"updated_at" firestore:"updated_at"`
+	CabID                    string              `json:"cab_id" firestore:"cab_id"`
+	ArcadeSlug               string              `json:"arcade_slug" firestore:"arcade_slug"`
+	Chunks                   []DVRChunkMeta      `json:"chunks" firestore:"chunks"`
+	HLSGenerations           []HLSGeneration     `json:"hls_generations,omitempty" firestore:"hls_generations,omitempty"`
+	HLSMediaSequence         int64               `json:"hls_media_sequence,omitempty" firestore:"hls_media_sequence,omitempty"`
+	HLSDiscontinuitySequence int64               `json:"hls_discontinuity_sequence,omitempty" firestore:"hls_discontinuity_sequence,omitempty"`
+	HLSPlaylistEpoch         int64               `json:"hls_playlist_epoch,omitempty" firestore:"hls_playlist_epoch,omitempty"`
+	Annotations              []DVRAnnotation     `json:"annotations,omitempty" firestore:"annotations,omitempty"`
+	Songs                    []DVRSongAnnotation `json:"songs,omitempty" firestore:"songs,omitempty"`
+	UpdatedAt                time.Time           `json:"updated_at" firestore:"updated_at"`
 }
 
 // ClipStatus enumerates private extracted clip lifecycle states.

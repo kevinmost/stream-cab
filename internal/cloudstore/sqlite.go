@@ -155,6 +155,9 @@ CREATE TABLE IF NOT EXISTS cab_timelines (
 	arcade_slug TEXT NOT NULL DEFAULT '',
 	chunks_json TEXT NOT NULL DEFAULT '[]',
 	hls_generations_json TEXT NOT NULL DEFAULT '[]',
+	hls_media_sequence INTEGER NOT NULL DEFAULT 0,
+	hls_discontinuity_sequence INTEGER NOT NULL DEFAULT 0,
+	hls_playlist_epoch INTEGER NOT NULL DEFAULT 0,
 	annotations_json TEXT NOT NULL DEFAULT '[]',
 	songs_json TEXT NOT NULL DEFAULT '[]',
 	updated_at INTEGER NOT NULL
@@ -245,6 +248,9 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE cabs ADD COLUMN auto_save_disabled INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN low_bitrate_preview INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cab_timelines ADD COLUMN hls_generations_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE cab_timelines ADD COLUMN hls_media_sequence INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE cab_timelines ADD COLUMN hls_discontinuity_sequence INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE cab_timelines ADD COLUMN hls_playlist_epoch INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cab_timelines ADD COLUMN annotations_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE cab_timelines ADD COLUMN songs_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE clips ADD COLUMN auto_saved INTEGER NOT NULL DEFAULT 0`,
@@ -1388,11 +1394,13 @@ func (s *SQLiteStore) UpsertCabTimeline(ctx context.Context, tl CabTimeline) err
 	}
 	now := time.Now().UTC()
 	_, err = s.db.ExecContext(ctx, `
-INSERT INTO cab_timelines (cab_id, arcade_slug, chunks_json, hls_generations_json, annotations_json, songs_json, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO cab_timelines (cab_id, arcade_slug, chunks_json, hls_generations_json, hls_media_sequence, hls_discontinuity_sequence, hls_playlist_epoch, annotations_json, songs_json, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(cab_id) DO UPDATE SET
-	arcade_slug=excluded.arcade_slug, chunks_json=excluded.chunks_json, hls_generations_json=excluded.hls_generations_json, annotations_json=excluded.annotations_json, songs_json=excluded.songs_json, updated_at=excluded.updated_at`,
-		tl.CabID, tl.ArcadeSlug, string(chunksJSON), hlsJSON, annJSON, songsJSON, unixNanoOrZero(now))
+	arcade_slug=excluded.arcade_slug, chunks_json=excluded.chunks_json, hls_generations_json=excluded.hls_generations_json,
+	hls_media_sequence=excluded.hls_media_sequence, hls_discontinuity_sequence=excluded.hls_discontinuity_sequence, hls_playlist_epoch=excluded.hls_playlist_epoch,
+	annotations_json=excluded.annotations_json, songs_json=excluded.songs_json, updated_at=excluded.updated_at`,
+		tl.CabID, tl.ArcadeSlug, string(chunksJSON), hlsJSON, tl.HLSMediaSequence, tl.HLSDiscontinuitySequence, tl.HLSPlaylistEpoch, annJSON, songsJSON, unixNanoOrZero(now))
 	return err
 }
 
@@ -1410,8 +1418,8 @@ func (s *SQLiteStore) GetCabTimeline(ctx context.Context, cabID string) (CabTime
 		updated    int64
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT cab_id, arcade_slug, chunks_json, hls_generations_json, annotations_json, songs_json, updated_at
-FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &chunksJSON, &hlsJSON, &annJSON, &songsJSON, &updated)
+SELECT cab_id, arcade_slug, chunks_json, hls_generations_json, hls_media_sequence, hls_discontinuity_sequence, hls_playlist_epoch, annotations_json, songs_json, updated_at
+FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &chunksJSON, &hlsJSON, &tl.HLSMediaSequence, &tl.HLSDiscontinuitySequence, &tl.HLSPlaylistEpoch, &annJSON, &songsJSON, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CabTimeline{}, ErrNotFound
 	}
