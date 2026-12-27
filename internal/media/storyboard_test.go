@@ -38,82 +38,40 @@ func TestComputeStoryboardGrid(t *testing.T) {
 	}
 }
 
-func TestBuildStoryboardFilterAndEvenDims(t *testing.T) {
+func TestBuildFilmstripFilterAndEvenDims(t *testing.T) {
 	if SpriteTileWidth%2 != 0 || SpriteTileHeight%2 != 0 {
 		t.Fatalf("sprite tile dimensions must be even for yuv420p, got %dx%d", SpriteTileWidth, SpriteTileHeight)
 	}
-	if PreviewFrameWidth%2 != 0 || PreviewFrameHeight%2 != 0 {
-		t.Fatalf("preview frame dimensions must be even for yuv420p, got %dx%d", PreviewFrameWidth, PreviewFrameHeight)
-	}
-	fc := buildPackedStoryboardFilter(10, 6)
+	filter := buildFilmstripFilter(10, 6)
 	for _, want := range []string{
 		"fps=1/5",
-		"scale=w=1280:h=720:force_original_aspect_ratio=decrease:force_divisible_by=2",
-		"pad=w=1280:h=720",
-		"split=2[hd][sd_in]",
 		"scale=w=240:h=136:force_original_aspect_ratio=decrease:force_divisible_by=2",
 		"pad=w=240:h=136",
-		"tile=10x6[sheet]",
+		"tile=10x6",
 		"setsar=1",
 	} {
-		if !strings.Contains(fc, want) {
-			t.Fatalf("buildPackedStoryboardFilter(10, 6) missing %q in %q", want, fc)
+		if !strings.Contains(filter, want) {
+			t.Fatalf("buildFilmstripFilter(10, 6) missing %q in %q", want, filter)
 		}
 	}
 }
 
-func TestAssemblePreviewPackAndReadCache(t *testing.T) {
+func TestReadCachedSprite(t *testing.T) {
 	dir := t.TempDir()
-	workDir := filepath.Join(dir, "work")
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
+	spritePath := filepath.Join(dir, "chunk1.jpg")
+	metaPath := spritePath + ".json"
+	if err := os.WriteFile(spritePath, []byte("FAKE-JPEG"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sheetBytes := []byte("FAKE-FILMSTRIP-SHEET")
-	frame1Bytes := []byte("FAKE-720P-FRAME-1")
-	frame2Bytes := []byte("FAKE-720P-FRAME-2222")
-
-	sheetPath := filepath.Join(workDir, "sheet.jpg")
-	if err := os.WriteFile(sheetPath, sheetBytes, 0o644); err != nil {
+	if err := os.WriteFile(metaPath, []byte(`{"cols":10,"rows":2,"tile_w":240,"tile_h":136,"interval_sec":5,"frames":12}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(workDir, "frame_0001.jpg"), frame1Bytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(workDir, "frame_0002.jpg"), frame2Bytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	packPath := filepath.Join(dir, "chunk1.pack")
-	metaPath := packPath + ".json"
-	res, err := assemblePreviewPack(workDir, sheetPath, packPath, metaPath, 10, 1)
-	if err != nil {
-		t.Fatalf("assemblePreviewPack: %v", err)
-	}
-	if res.SpriteByteLen != int64(len(sheetBytes)) {
-		t.Fatalf("SpriteByteLen = %d, want %d", res.SpriteByteLen, len(sheetBytes))
-	}
-	if len(res.FrameSizes) != 2 || res.FrameSizes[0] != len(frame1Bytes) || res.FrameSizes[1] != len(frame2Bytes) {
-		t.Fatalf("FrameSizes = %v, want [%d %d]", res.FrameSizes, len(frame1Bytes), len(frame2Bytes))
-	}
-	if res.Frames != 2 {
-		t.Fatalf("Frames = %d, want 2", res.Frames)
-	}
-
-	raw, err := os.ReadFile(packPath)
-	if err != nil {
-		t.Fatalf("read pack file: %v", err)
-	}
-	wantRaw := string(sheetBytes) + string(frame1Bytes) + string(frame2Bytes)
-	if string(raw) != wantRaw {
-		t.Fatalf("pack bytes = %q, want %q", string(raw), wantRaw)
-	}
-
-	cached, ok := readCachedPack(packPath, metaPath)
+	cached, ok := readCachedSprite(spritePath, metaPath, 1, 10, 1)
 	if !ok {
-		t.Fatal("readCachedPack returned ok=false, want true")
+		t.Fatal("readCachedSprite returned ok=false, want true")
 	}
-	if cached.SpriteByteLen != res.SpriteByteLen || len(cached.FrameSizes) != 2 || cached.FrameSizes[1] != len(frame2Bytes) {
-		t.Fatalf("readCachedPack mismatch: %+v", cached)
+	if cached.Filename != "chunk1.jpg" || cached.Frames != 12 || cached.Rows != 2 {
+		t.Fatalf("unexpected cached sprite: %+v", cached)
 	}
 }
 
@@ -150,7 +108,7 @@ func TestEnsureStoryboardYUV420P(t *testing.T) {
 	if err != nil || info.Size() == 0 {
 		t.Fatalf("storyboard output missing or empty: (%v, %v)", info, err)
 	}
-	if res.TileW != SpriteTileWidth || res.TileH != SpriteTileHeight {
-		t.Fatalf("tile size = %dx%d, want %dx%d", res.TileW, res.TileH, SpriteTileWidth, SpriteTileHeight)
+	if res.Filename != "sample1234.jpg" || res.TileW != SpriteTileWidth || res.TileH != SpriteTileHeight {
+		t.Fatalf("unexpected storyboard result: %+v", res)
 	}
 }

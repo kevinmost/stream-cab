@@ -33,6 +33,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
 	"github.com/kevinmost/stream-cab/internal/media"
+	"github.com/kevinmost/stream-cab/internal/tunnel"
 )
 
 type songTheme struct {
@@ -132,18 +133,20 @@ func main() {
 	}
 	defer st.Close()
 
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(tmpDir, "blobs"))
-	if err != nil {
-		panic(err)
+	spritesDir := filepath.Join(tmpDir, "sprites")
+	clipsDir := filepath.Join(tmpDir, "clips")
+	for _, d := range []string{spritesDir, clipsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			panic(err)
+		}
 	}
-	defer blobs.Close()
 
 	sampleMP4, err := buildSampleMP4(ctx, tmpDir)
 	if err != nil {
 		panic(err)
 	}
 
-	if err := seedDemoData(ctx, st, blobs, sampleMP4); err != nil {
+	if err := seedDemoData(ctx, st, spritesDir, clipsDir, sampleMP4); err != nil {
 		panic(err)
 	}
 
@@ -164,13 +167,14 @@ func main() {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	srv := cloudserver.New(st, blobs, googleClient, cloudserver.Config{
+	srv := cloudserver.New(st, googleClient, cloudserver.Config{
 		PublicBaseURL: publicURL,
 		SessionTTL:    24 * time.Hour,
 		Logger:        logger,
-		ServerVersion: "v0.6.8",
+		ServerVersion: "v0.6.21",
 		ReleaseRepo:   "kevinmost/stream-cab",
 		ContactEmail:  "admin@example.com",
+		CacheDir:      filepath.Join(tmpDir, "cache"),
 	})
 
 	// Expose /demo/set-user on the same host via a lightweight wrapper mux.
@@ -188,11 +192,21 @@ func main() {
 	})
 	rootMux.Handle("/", srv)
 
-	go runSimulatedDaemon(ctx, st, blobs, sampleMP4)
+	go runSimulatedDaemon(ctx, st, clipsDir, sampleMP4)
+	go tunnel.NewClient(tunnel.ClientConfig{
+		ServerURL: publicURL,
+		Token:     "demo-cab-token",
+		Roots: map[string]tunnel.Root{
+			tunnel.RootSprites: {Dir: func() string { return spritesDir }},
+			tunnel.RootClips:   {Dir: func() string { return clipsDir }},
+		},
+		Logger: logger,
+	}).Run(ctx)
 
 	httpSrv := &http.Server{Handler: rootMux}
 	go func() {
 		<-ctx.Done()
+		srv.CloseTunnels()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)
@@ -204,7 +218,7 @@ func main() {
 	}
 }
 
-func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, blobs *cloudstore.DiskBlobStore, sampleMP4 []byte) error {
+func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, spritesDir, clipsDir string, sampleMP4 []byte) error {
 	now := time.Now().UTC().Truncate(time.Second)
 
 	if err := st.AddSuperAdmin(ctx, "sub-owner-demo"); err != nil {
@@ -292,12 +306,12 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, blobs *clouds
 		end := start.Add(chunkDur)
 		theme := songThemes[i%len(songThemes)]
 
-		packData, spriteLen, frameSizes, cols, rows, err := buildPackedPreview(theme, i, 60)
+		sheetData, cols, rows, err := buildFilmstripSheet(theme, i, 60)
 		if err != nil {
 			return err
 		}
-		blobKey := fmt.Sprintf("neon-arcade/cabs/%s/sprites/%s.pack", cab.ID, chunkID)
-		if err := blobs.Put(ctx, blobKey, "application/octet-stream", bytes.NewReader(packData)); err != nil {
+		spriteFile := chunkID + ".jpg"
+		if err := os.WriteFile(filepath.Join(spritesDir, spriteFile), sheetData, 0o644); err != nil {
 			return err
 		}
 		chunks = append(chunks, cloudstore.DVRChunkMeta{
@@ -307,15 +321,13 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, blobs *clouds
 			EndTime:            end,
 			DurationSec:        300,
 			SizeBytes:          420 << 20,
-			SpriteBlobKey:      blobKey,
+			SpriteFile:         spriteFile,
 			SpriteCols:         cols,
 			SpriteRows:         rows,
 			SpriteTileW:        media.SpriteTileWidth,
 			SpriteTileH:        media.SpriteTileHeight,
 			SpriteIntervalSec:  media.SpriteIntervalSec,
-			SpriteFrames:       len(frameSizes),
-			SpriteByteLen:      spriteLen,
-			FrameSizes:         frameSizes,
+			SpriteFrames:       60,
 			WaveformPeaks:      buildSyntheticWaveform(300, theme.energy, i),
 			WaveformIntervalMs: 500,
 		})
@@ -330,8 +342,7 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, blobs *clouds
 	}
 
 	// Seed 1 ready clip and 2 completed unlisted YouTube uploads for the upload+archive flow.
-	readyClipKey := fmt.Sprintf("neon-arcade/cabs/%s/clips/clip-ready-demo.mp4", cab.ID)
-	if err := blobs.Put(ctx, readyClipKey, "video/mp4", bytes.NewReader(sampleMP4)); err != nil {
+	if err := os.WriteFile(filepath.Join(clipsDir, "clip-ready-demo.mp4"), sampleMP4, 0o644); err != nil {
 		return err
 	}
 	if err := st.CreateClip(ctx, cloudstore.Clip{
@@ -348,7 +359,6 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, blobs *clouds
 		BytesUploaded: int64(len(sampleMP4)),
 		Status:        cloudstore.ClipStatusReady,
 		StatusDetail:  "Ready to preview or upload",
-		VideoBlobKey:  readyClipKey,
 		CreatedAt:     now.Add(-4 * time.Minute),
 		UpdatedAt:     now.Add(-4 * time.Minute),
 		ExpiresAt:     now.Add(23 * time.Hour),
@@ -400,7 +410,7 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, blobs *clouds
 	return nil
 }
 
-func runSimulatedDaemon(ctx context.Context, st *cloudstore.SQLiteStore, blobs *cloudstore.DiskBlobStore, sampleMP4 []byte) {
+func runSimulatedDaemon(ctx context.Context, st *cloudstore.SQLiteStore, clipsDir string, sampleMP4 []byte) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -422,7 +432,7 @@ func runSimulatedDaemon(ctx context.Context, st *cloudstore.SQLiteStore, blobs *
 				DVRChunkCount:     4,
 				DVRSpanSec:        1200,
 				OBSVersion:        "31.0.2",
-				DaemonVersion:     "v0.6.8",
+				DaemonVersion:     "v0.6.21",
 				SeenAt:            time.Now().UTC(),
 			})
 
@@ -437,8 +447,7 @@ func runSimulatedDaemon(ctx context.Context, st *cloudstore.SQLiteStore, blobs *
 				mu.Unlock()
 
 				go func(c cloudstore.Clip) {
-					key := fmt.Sprintf("neon-arcade/cabs/%s/clips/%s.mp4", c.CabID, c.ID)
-					_ = blobs.Put(ctx, key, "video/mp4", bytes.NewReader(sampleMP4))
+					_ = os.WriteFile(filepath.Join(clipsDir, c.ID+".mp4"), sampleMP4, 0o644)
 					total := int64(len(sampleMP4))
 
 					c.Status = cloudstore.ClipStatusExtracting
@@ -446,16 +455,9 @@ func runSimulatedDaemon(ctx context.Context, st *cloudstore.SQLiteStore, blobs *
 					_ = st.UpdateClip(ctx, c)
 					time.Sleep(650 * time.Millisecond)
 
-					c.Status = cloudstore.ClipStatusUploading
-					c.SizeBytes = total
-					c.BytesUploaded = total * 45 / 100
-					c.StatusDetail = "Uploading private clip to R2…"
-					_ = st.UpdateClip(ctx, c)
-					time.Sleep(650 * time.Millisecond)
-
 					c.Status = cloudstore.ClipStatusReady
+					c.SizeBytes = total
 					c.BytesUploaded = total
-					c.VideoBlobKey = key
 					c.StatusDetail = "Ready to preview or upload"
 					_ = st.UpdateClip(ctx, c)
 				}(cl)
@@ -499,25 +501,13 @@ func runSimulatedDaemon(ctx context.Context, st *cloudstore.SQLiteStore, blobs *
 	}
 }
 
-func buildPackedPreview(theme songTheme, chunkIdx, frames int) ([]byte, int64, []int, int, int, error) {
+func buildFilmstripSheet(theme songTheme, chunkIdx, frames int) ([]byte, int, int, error) {
 	cols := media.SpriteCols
 	rows := (frames + cols - 1) / cols
 	sheet := image.NewRGBA(image.Rect(0, 0, cols*media.SpriteTileWidth, rows*media.SpriteTileHeight))
 	draw.Draw(sheet, sheet.Bounds(), &image.Uniform{color.RGBA{8, 10, 18, 255}}, image.Point{}, draw.Src)
 
-	frameBufs := make([][]byte, 0, frames)
-	frameSizes := make([]int, 0, frames)
-
 	for f := 0; f < frames; f++ {
-		hd := renderRhythmFrame(media.PreviewFrameWidth, media.PreviewFrameHeight, theme, chunkIdx, f, frames)
-		var jb bytes.Buffer
-		if err := jpeg.Encode(&jb, hd, &jpeg.Options{Quality: 78}); err != nil {
-			return nil, 0, nil, 0, 0, err
-		}
-		frameBufs = append(frameBufs, jb.Bytes())
-		frameSizes = append(frameSizes, jb.Len())
-
-		// Downscale fast into filmstrip tile cell.
 		col := f % cols
 		row := f / cols
 		tile := renderRhythmFrame(media.SpriteTileWidth, media.SpriteTileHeight, theme, chunkIdx, f, frames)
@@ -532,15 +522,9 @@ func buildPackedPreview(theme songTheme, chunkIdx, frames int) ([]byte, int64, [
 
 	var sheetBuf bytes.Buffer
 	if err := jpeg.Encode(&sheetBuf, sheet, &jpeg.Options{Quality: 72}); err != nil {
-		return nil, 0, nil, 0, 0, err
+		return nil, 0, 0, err
 	}
-
-	var pack bytes.Buffer
-	pack.Write(sheetBuf.Bytes())
-	for _, fb := range frameBufs {
-		pack.Write(fb)
-	}
-	return pack.Bytes(), int64(sheetBuf.Len()), frameSizes, cols, rows, nil
+	return sheetBuf.Bytes(), cols, rows, nil
 }
 
 func renderRhythmFrame(w, h int, theme songTheme, chunkIdx, frameIdx, totalFrames int) *image.RGBA {

@@ -11,6 +11,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/auth"
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/tunnel"
 )
 
 var (
@@ -135,11 +137,6 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blobs.Close()
 
 	googleClient := &auth.GoogleClient{
 		ClientID:     "central-cid",
@@ -154,13 +151,15 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	if err := st.AddSuperAdmin(context.Background(), "sub-super"); err != nil {
 		t.Fatalf("AddSuperAdmin: %v", err)
 	}
-	cloudSrv := New(st, blobs, googleClient, Config{
+	cloudSrv := New(st, googleClient, Config{
 		PublicBaseURL: "http://cloud.local",
 		SessionTTL:    24 * time.Hour,
 		IdlePollSec:   15,
 		ActivePollSec: 2,
 		Logger:        logger,
+		CacheDir:      filepath.Join(dir, "cache"),
 	})
+	t.Cleanup(cloudSrv.CloseTunnels)
 	ts := httptest.NewServer(cloudSrv)
 	defer ts.Close()
 
@@ -361,40 +360,44 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 		t.Fatalf("heartbeat = %d, want 200", hbResp.StatusCode)
 	}
 
-	// Sprite presign returns direct_upload=false on disk store.
-	spPresign := daemonDo(http.MethodPost, "/daemon/v1/dvr/chunks/chunk123/presign", nil, "application/json")
-	var spPresignBody struct {
-		DirectUpload  bool   `json:"direct_upload"`
-		SpriteBlobKey string `json:"sprite_blob_key"`
+	// Start a tunnel client for club-cab-1 exposing local sprites and clips directories.
+	cabSpritesDir := filepath.Join(dir, "cab-sprites")
+	cabClipsDir := filepath.Join(dir, "cab-clips")
+	if err := os.MkdirAll(cabSpritesDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	_ = json.NewDecoder(spPresign.Body).Decode(&spPresignBody)
-	_ = spPresign.Body.Close()
-	if spPresign.StatusCode != http.StatusOK || spPresignBody.DirectUpload || spPresignBody.SpriteBlobKey != "club-arcade/club-cab-1/sprites/chunk123.jpg" {
-		t.Fatalf("sprite presign unexpected: %d %+v", spPresign.StatusCode, spPresignBody)
+	if err := os.MkdirAll(cabClipsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cabSpritesDir, "chunk123.jpg"), []byte("fake-jpeg-sprite"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tunClient := tunnel.NewClient(tunnel.ClientConfig{
+		ServerURL: ts.URL,
+		Token:     createdCab.CabToken,
+		Roots: map[string]tunnel.Root{
+			tunnel.RootSprites: {Dir: func() string { return cabSpritesDir }},
+			tunnel.RootClips:   {Dir: func() string { return cabClipsDir }},
+		},
+		Logger: slog.New(slog.DiscardHandler),
+	})
+	tunCtx, tunCancel := context.WithCancel(context.Background())
+	tunDone := make(chan struct{})
+	go func() { defer close(tunDone); tunClient.Run(tunCtx) }()
+	t.Cleanup(func() { tunCancel(); <-tunDone })
+	for deadline := time.Now().Add(10 * time.Second); !cloudSrv.tunnels.Connected("club-cab-1"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for cab tunnel in lifecycle test")
+		}
 	}
 
-	// Oversized sprite (>5 MiB) rejected with 413.
-	bigSprite := bytes.Repeat([]byte{0xff}, maxSpriteBytes+1)
-	bigResp := daemonDo(http.MethodPut, "/daemon/v1/dvr/chunks/chunk123/sprite", bytes.NewReader(bigSprite), "image/jpeg")
-	_ = bigResp.Body.Close()
-	if bigResp.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized sprite = %d, want 413", bigResp.StatusCode)
-	}
-
-	// Valid sprite upload succeeds.
-	spPut := daemonDo(http.MethodPut, "/daemon/v1/dvr/chunks/chunk123/sprite", bytes.NewBufferString("fake-jpeg-sprite"), "image/jpeg")
-	_ = spPut.Body.Close()
-	if spPut.StatusCode != http.StatusOK {
-		t.Fatalf("sprite PUT = %d, want 200", spPut.StatusCode)
-	}
-
-	// Cross-tenant sprite_blob_key rejected on timeline push.
+	// Path-traversal sprite_file rejected on timeline push.
 	badTL := daemonDo(http.MethodPost, "/daemon/v1/dvr/timeline", bytes.NewBufferString(`{
-		"chunks":[{"id":"chunk123","filename":"c.mkv","sprite_blob_key":"other-arcade/other-cab/sprites/chunk123.jpg"}]
+		"chunks":[{"id":"chunk123","filename":"c.mkv","sprite_file":"../secret.jpg"}]
 	}`), "application/json")
 	_ = badTL.Body.Close()
 	if badTL.StatusCode != http.StatusBadRequest {
-		t.Fatalf("cross-tenant timeline = %d, want 400", badTL.StatusCode)
+		t.Fatalf("path-traversal timeline = %d, want 400", badTL.StatusCode)
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -407,11 +410,11 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 				"end_time":            now.Format(time.RFC3339),
 				"duration_sec":        300,
 				"size_bytes":          100000,
-				"sprite_blob_key":     spPresignBody.SpriteBlobKey,
+				"sprite_file":         "chunk123.jpg",
 				"sprite_cols":         10,
 				"sprite_rows":         6,
-				"sprite_tile_w":       160,
-				"sprite_tile_h":       90,
+				"sprite_tile_w":       240,
+				"sprite_tile_h":       136,
 				"sprite_interval_sec": 5,
 				"sprite_frames":       60,
 			},
@@ -423,7 +426,7 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 		t.Fatalf("timeline push = %d, want 200", tlPush.StatusCode)
 	}
 
-	// Alice reads timeline and fetches proxied sprite.
+	// Alice reads timeline and fetches sprite over the cab tunnel.
 	tlResp, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/cabs/club-cab-1/dvr/timeline")
 	var tlData struct {
 		Cab    cabView        `json:"cab"`
@@ -506,7 +509,7 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 		t.Fatalf("create clip unexpected: %d %+v", clipResp.StatusCode, clipOut)
 	}
 
-	// Daemon claims clip, streams blob, rejects cross-tenant key, marks ready.
+	// Daemon claims clip, writes local clip file on cab PC, and marks ready (zero cloud upload).
 	claimResp := daemonDo(http.MethodPost, "/daemon/v1/clips/"+clipOut.Clip.ID+"/claim", nil, "application/json")
 	var claimBody struct {
 		ClipID string `json:"clip_id"`
@@ -517,19 +520,8 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	if claimResp.StatusCode != http.StatusOK || claimBody.ClipID != clipOut.Clip.ID {
 		t.Fatalf("claim clip unexpected: %d %+v", claimResp.StatusCode, claimBody)
 	}
-	blobPut := daemonDo(http.MethodPut, "/daemon/v1/clips/"+clipOut.Clip.ID+"/blob", bytes.NewBufferString("private-mp4-data"), "video/mp4")
-	var blobPutBody struct {
-		VideoBlobKey string `json:"video_blob_key"`
-	}
-	_ = json.NewDecoder(blobPut.Body).Decode(&blobPutBody)
-	_ = blobPut.Body.Close()
-	if blobPut.StatusCode != http.StatusOK || blobPutBody.VideoBlobKey != "club-arcade/club-cab-1/clips/"+clipOut.Clip.ID+".mp4" {
-		t.Fatalf("clip blob PUT unexpected: %d %+v", blobPut.StatusCode, blobPutBody)
-	}
-	badProg := daemonDo(http.MethodPost, "/daemon/v1/clips/"+clipOut.Clip.ID+"/progress", bytes.NewBufferString(`{"video_blob_key":"other/cab/clips/x.mp4"}`), "application/json")
-	_ = badProg.Body.Close()
-	if badProg.StatusCode != http.StatusBadRequest {
-		t.Fatalf("cross-tenant video_blob_key = %d, want 400", badProg.StatusCode)
+	if err := os.WriteFile(filepath.Join(cabClipsDir, clipOut.Clip.ID+".mp4"), []byte("private-mp4-data"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	okProgBody, _ := json.Marshal(map[string]any{
 		"status":         "ready",
@@ -537,7 +529,6 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 		"size_bytes":     len("private-mp4-data"),
 		"bytes_uploaded": len("private-mp4-data"),
 		"duration_sec":   1500,
-		"video_blob_key": blobPutBody.VideoBlobKey,
 	})
 	okProg := daemonDo(http.MethodPost, "/daemon/v1/clips/"+clipOut.Clip.ID+"/progress", bytes.NewReader(okProgBody), "application/json")
 	_ = okProg.Body.Close()
@@ -592,14 +583,13 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 
 	// Expired clip returns 404 and is omitted from /me.
 	expired := cloudstore.Clip{
-		ID:           "expired-clip-1",
-		ArcadeSlug:   "club-arcade",
-		CabID:        "club-cab-1",
-		UserSub:      "sub-alice",
-		Title:        "Expired",
-		Status:       cloudstore.ClipStatusReady,
-		VideoBlobKey: blobPutBody.VideoBlobKey,
-		ExpiresAt:    now.Add(-time.Minute),
+		ID:         "expired-clip-1",
+		ArcadeSlug: "club-arcade",
+		CabID:      "club-cab-1",
+		UserSub:    "sub-alice",
+		Title:      "Expired",
+		Status:     cloudstore.ClipStatusReady,
+		ExpiresAt:  now.Add(-time.Minute),
 	}
 	if err := st.CreateClip(context.Background(), expired); err != nil {
 		t.Fatal(err)
@@ -746,277 +736,12 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	assertNoPII(t, "server logs", logBuf.String())
 }
 
-func TestPresignedR2SpriteClipSingleMultipartAndDisposition(t *testing.T) {
-	dir := t.TempDir()
-	mockGoogle := newMockGoogleServer(t)
-
-	var (
-		objMu     sync.Mutex
-		objects   = map[string][]byte{}
-		completed int
-		aborted   int
-	)
-	fakeR2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		switch {
-		case r.Method == http.MethodPost && q.Has("uploads"):
-			w.Header().Set("Content-Type", "application/xml")
-			_, _ = w.Write([]byte(`<InitiateMultipartUploadResult><UploadId>up-123</UploadId></InitiateMultipartUploadResult>`))
-		case r.Method == http.MethodPost && q.Get("uploadId") == "up-123":
-			objMu.Lock()
-			completed++
-			objMu.Unlock()
-			w.Header().Set("Content-Type", "application/xml")
-			_, _ = w.Write([]byte(`<CompleteMultipartUploadResult></CompleteMultipartUploadResult>`))
-		case r.Method == http.MethodDelete && q.Get("uploadId") == "up-123":
-			objMu.Lock()
-			aborted++
-			objMu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodPut:
-			data, _ := io.ReadAll(r.Body)
-			objMu.Lock()
-			objects[r.URL.Path] = data
-			objMu.Unlock()
-			w.Header().Set("ETag", `"etag-1"`)
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodGet:
-			objMu.Lock()
-			data, ok := objects[r.URL.Path]
-			objMu.Unlock()
-			if !ok {
-				http.NotFound(w, r)
-				return
-			}
-			_, _ = w.Write(data)
-		default:
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		}
-	}))
-	defer fakeR2.Close()
-
-	r2, err := cloudstore.OpenR2(cloudstore.R2Config{
-		Bucket:          "test-bucket",
-		AccessKeyID:     "AKIA",
-		SecretAccessKey: "SECRET",
-		Endpoint:        fakeR2.URL,
-		HTTPClient:      fakeR2.Client(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
-	box, _ := crypto.NewBox(key)
-	st, _ := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
-	defer st.Close()
-
-	googleClient := &auth.GoogleClient{
-		ClientID:     "central-cid",
-		ClientSecret: "central-csec",
-		RedirectURL:  "http://cloud.local/auth/google/callback",
-		HTTPClient:   mockGoogle.Client(),
-		AuthURL:      mockGoogle.URL + "/auth",
-		TokenURL:     mockGoogle.URL + "/token",
-		UserInfoURL:  mockGoogle.URL + "/userinfo",
-	}
-
-	if err := st.AddSuperAdmin(context.Background(), "sub-super"); err != nil {
-		t.Fatalf("AddSuperAdmin: %v", err)
-	}
-	srv := New(st, r2, googleClient, Config{
-		PublicBaseURL: "http://cloud.local",
-	})
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
-
-	// Verify /healthz and CSP (R2 origin included, lh3.googleusercontent.com removed).
-	hzResp, err := ts.Client().Get(ts.URL + "/healthz")
-	if err != nil {
-		t.Fatal(err)
-	}
-	csp := hzResp.Header.Get("Content-Security-Policy")
-	var hz map[string]any
-	_ = json.NewDecoder(hzResp.Body).Decode(&hz)
-	_ = hzResp.Body.Close()
-	if hz["r2_configured"] != true {
-		t.Fatalf("/healthz r2_configured = %v, want true", hz["r2_configured"])
-	}
-	if strings.Contains(csp, "lh3.googleusercontent.com") {
-		t.Fatalf("CSP should not include lh3.googleusercontent.com: %q", csp)
-	}
-	if !strings.Contains(csp, "img-src 'self' data: "+fakeR2.URL) ||
-		!strings.Contains(csp, "media-src 'self' blob: "+fakeR2.URL) {
-		t.Fatalf("CSP missing R2 host: %q", csp)
-	}
-
-	superCl, _ := loginClient(t, ts.URL, "super", "")
-	r1, _ := superCl.Post(ts.URL+"/api/platform/arcades", "application/json", bytes.NewBufferString(`{"name":"R2 Arc","slug":"r2-arc"}`))
-	_ = r1.Body.Close()
-	cabResp, _ := superCl.Post(ts.URL+"/api/arcades/r2-arc/admin/cabs", "application/json",
-		bytes.NewBufferString(`{"id":"r2-cab","name":"R2 Cab"}`))
-	var created struct {
-		CabToken string `json:"cab_token"`
-	}
-	_ = json.NewDecoder(cabResp.Body).Decode(&created)
-	_ = cabResp.Body.Close()
-
-	// Heartbeat cab online.
-	daemonDo := func(method, path string, body io.Reader) *http.Response {
-		req, _ := http.NewRequest(method, ts.URL+path, body)
-		req.Header.Set("Authorization", "Bearer "+created.CabToken)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := ts.Client().Do(req)
-		if err != nil {
-			t.Fatalf("daemon %s %s: %v", method, path, err)
-		}
-		return resp
-	}
-	hb := daemonDo(http.MethodPost, "/daemon/v1/heartbeat", bytes.NewBufferString(`{"obs_connected":true,"recording_active":true}`))
-	_ = hb.Body.Close()
-
-	// Sprite presign + direct PUT + timeline + 302 redirect.
-	spPre := daemonDo(http.MethodPost, "/daemon/v1/dvr/chunks/c1/presign", nil)
-	var spOut struct {
-		DirectUpload  bool   `json:"direct_upload"`
-		SpritePutURL  string `json:"sprite_put_url"`
-		SpriteBlobKey string `json:"sprite_blob_key"`
-	}
-	_ = json.NewDecoder(spPre.Body).Decode(&spOut)
-	_ = spPre.Body.Close()
-	if !spOut.DirectUpload || spOut.SpriteBlobKey != "r2-arc/r2-cab/sprites/c1.jpg" {
-		t.Fatalf("sprite presign unexpected: %+v", spOut)
-	}
-	putSp, _ := http.NewRequest(http.MethodPut, spOut.SpritePutURL, bytes.NewBufferString("jpeg"))
-	resSp, err := fakeR2.Client().Do(putSp)
-	if err != nil || resSp.StatusCode != http.StatusOK {
-		t.Fatalf("sprite R2 PUT failed: %v %v", resSp, err)
-	}
-	_ = resSp.Body.Close()
-
-	tlPush := daemonDo(http.MethodPost, "/daemon/v1/dvr/timeline", bytes.NewBufferString(`{
-		"chunks":[{"id":"c1","filename":"c1.mkv","sprite_blob_key":"r2-arc/r2-cab/sprites/c1.jpg"}]
-	}`))
-	_ = tlPush.Body.Close()
-
-	spRedirect, _ := superCl.Get(ts.URL + "/api/arcades/r2-arc/cabs/r2-cab/dvr/chunks/c1/sprite")
-	_ = spRedirect.Body.Close()
-	if spRedirect.StatusCode != http.StatusFound {
-		t.Fatalf("sprite GET status = %d, want 302", spRedirect.StatusCode)
-	}
-	spLoc, _ := spRedirect.Location()
-	if spLoc == nil || !strings.HasPrefix(spLoc.String(), fakeR2.URL+"/test-bucket/r2-arc/r2-cab/sprites/c1.jpg?") {
-		t.Fatalf("unexpected sprite redirect: %v", spLoc)
-	}
-
-	// Create clip as super-admin.
-	now := time.Now().UTC()
-	clipReq, _ := json.Marshal(map[string]any{
-		"start_time": now.Add(-10 * time.Minute).Format(time.RFC3339),
-		"end_time":   now.Format(time.RFC3339),
-		"title":      "R2 Finals",
-	})
-	cResp, _ := superCl.Post(ts.URL+"/api/arcades/r2-arc/cabs/r2-cab/clips", "application/json", bytes.NewReader(clipReq))
-	var cOut struct {
-		Clip cloudstore.Clip `json:"clip"`
-	}
-	_ = json.NewDecoder(cResp.Body).Decode(&cOut)
-	_ = cResp.Body.Close()
-
-	// Single PUT presign (<= 64 MiB).
-	singlePre := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/presign", bytes.NewBufferString(`{"size_bytes":10485760}`))
-	var singleOut struct {
-		DirectUpload bool   `json:"direct_upload"`
-		Multipart    bool   `json:"multipart"`
-		PutURL       string `json:"put_url"`
-		BlobKey      string `json:"blob_key"`
-	}
-	_ = json.NewDecoder(singlePre.Body).Decode(&singleOut)
-	_ = singlePre.Body.Close()
-	if !singleOut.DirectUpload || singleOut.Multipart || singleOut.PutURL == "" || singleOut.BlobKey != "r2-arc/r2-cab/clips/"+cOut.Clip.ID+".mp4" {
-		t.Fatalf("single clip presign unexpected: %+v", singleOut)
-	}
-
-	// Multipart presign (100 MiB -> 4 parts of 32 MiB).
-	multiPre := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/presign", bytes.NewBufferString(`{"size_bytes":104857600}`))
-	var multiOut struct {
-		DirectUpload bool     `json:"direct_upload"`
-		Multipart    bool     `json:"multipart"`
-		UploadID     string   `json:"upload_id"`
-		BlobKey      string   `json:"blob_key"`
-		PartSize     int64    `json:"part_size"`
-		PartURLs     []string `json:"part_urls"`
-	}
-	_ = json.NewDecoder(multiPre.Body).Decode(&multiOut)
-	_ = multiPre.Body.Close()
-	if !multiOut.DirectUpload || !multiOut.Multipart || multiOut.UploadID != "up-123" || multiOut.PartSize != multipartPartSize || len(multiOut.PartURLs) != 4 {
-		t.Fatalf("multipart clip presign unexpected: %+v", multiOut)
-	}
-
-	// Cross-tenant blob_key rejected on complete-multipart & abort-multipart.
-	badComp := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/complete-multipart",
-		bytes.NewBufferString(`{"upload_id":"up-123","blob_key":"other/cab/clips/x.mp4","parts":[{"part_number":1,"etag":"e1"}]}`))
-	_ = badComp.Body.Close()
-	if badComp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("cross-tenant complete-multipart = %d, want 400", badComp.StatusCode)
-	}
-	badAbort := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/abort-multipart",
-		bytes.NewBufferString(`{"upload_id":"up-123","blob_key":"other/cab/clips/x.mp4"}`))
-	_ = badAbort.Body.Close()
-	if badAbort.StatusCode != http.StatusBadRequest {
-		t.Fatalf("cross-tenant abort-multipart = %d, want 400", badAbort.StatusCode)
-	}
-
-	// Valid complete-multipart and abort-multipart succeed.
-	okCompBody, _ := json.Marshal(map[string]any{
-		"upload_id": multiOut.UploadID,
-		"blob_key":  multiOut.BlobKey,
-		"parts":     []cloudstore.CompletedPart{{PartNumber: 1, ETag: `"e1"`}},
-	})
-	okComp := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/complete-multipart", bytes.NewReader(okCompBody))
-	_ = okComp.Body.Close()
-	if okComp.StatusCode != http.StatusOK {
-		t.Fatalf("complete-multipart = %d, want 200", okComp.StatusCode)
-	}
-	okAbortBody, _ := json.Marshal(map[string]any{"upload_id": multiOut.UploadID, "blob_key": multiOut.BlobKey})
-	okAbort := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/abort-multipart", bytes.NewReader(okAbortBody))
-	_ = okAbort.Body.Close()
-	if okAbort.StatusCode != http.StatusOK {
-		t.Fatalf("abort-multipart = %d, want 200", okAbort.StatusCode)
-	}
-	objMu.Lock()
-	if completed != 1 || aborted != 1 {
-		t.Fatalf("expected completed=1 aborted=1, got %d/%d", completed, aborted)
-	}
-	objMu.Unlock()
-
-	// Mark clip ready and check download disposition redirect.
-	progBody, _ := json.Marshal(map[string]any{
-		"status":         "ready",
-		"video_blob_key": multiOut.BlobKey,
-	})
-	progResp := daemonDo(http.MethodPost, "/daemon/v1/clips/"+cOut.Clip.ID+"/progress", bytes.NewReader(progBody))
-	_ = progResp.Body.Close()
-
-	dlRedirect, _ := superCl.Get(ts.URL + "/api/arcades/r2-arc/clips/" + cOut.Clip.ID + "/video?download=1")
-	_ = dlRedirect.Body.Close()
-	if dlRedirect.StatusCode != http.StatusFound {
-		t.Fatalf("video?download=1 status = %d, want 302", dlRedirect.StatusCode)
-	}
-	dlLoc, _ := dlRedirect.Location()
-	if dlLoc == nil || !strings.Contains(dlLoc.Query().Get("response-content-disposition"), `attachment; filename="R2-Finals.mp4"`) {
-		t.Fatalf("unexpected download redirect URL: %v", dlLoc)
-	}
-}
-
 func TestPublicPagesLegalRoutesAndSecurityHeaders(t *testing.T) {
 	dir := t.TempDir()
 	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
 	box, _ := crypto.NewBox(key)
 	st, _ := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
 	defer st.Close()
-	blobs, _ := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	defer blobs.Close()
 
 	_ = st.CreateArcade(context.Background(), cloudstore.Arcade{
 		Slug:        "neon-arcade",
@@ -1026,7 +751,7 @@ func TestPublicPagesLegalRoutesAndSecurityHeaders(t *testing.T) {
 		TitlePrefix: "Neon",
 	})
 
-	srv := New(st, blobs, auth.NewGoogleClient("cid", "csec", "http://cloud.local/auth/google/callback"), Config{
+	srv := New(st, auth.NewGoogleClient("cid", "csec", "http://cloud.local/auth/google/callback"), Config{
 		PublicBaseURL: "http://cloud.local",
 		ServerVersion: "v1.2.3",
 		ReleaseRepo:   "kevinmost/stream-cab",
@@ -1124,185 +849,6 @@ func TestPublicPagesLegalRoutesAndSecurityHeaders(t *testing.T) {
 	}
 }
 
-func TestDVRTimelineAutoFlushRateLimiting(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	mockGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/token":
-			_ = r.ParseForm()
-			code := r.FormValue("code")
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"access_token":  "tok-" + code,
-				"refresh_token": "ref-" + code,
-				"expires_in":    3600,
-			})
-		case "/userinfo":
-			authHeader := r.Header.Get("Authorization")
-			if !strings.HasPrefix(authHeader, "Bearer tok-") {
-				http.Error(w, "unknown token", http.StatusUnauthorized)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"sub": "sub-" + strings.TrimPrefix(authHeader, "Bearer tok-"),
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer mockGoogle.Close()
-
-	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
-	box, _ := crypto.NewBox(key)
-	st, err := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blobs.Close()
-
-	googleClient := &auth.GoogleClient{
-		ClientID:     "cid",
-		ClientSecret: "csec",
-		RedirectURL:  "http://cloud.local/auth/google/callback",
-		HTTPClient:   mockGoogle.Client(),
-		AuthURL:      mockGoogle.URL + "/auth",
-		TokenURL:     mockGoogle.URL + "/token",
-		UserInfoURL:  mockGoogle.URL + "/userinfo",
-	}
-
-	srv := New(st, blobs, googleClient, Config{
-		PublicBaseURL: "http://cloud.local",
-		SessionTTL:    24 * time.Hour,
-	})
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
-
-	now := time.Now().UTC()
-	if err := st.CreateArcade(ctx, cloudstore.Arcade{
-		Slug:     "test-arc",
-		Name:     "Test Arcade",
-		OwnerSub: "sub-owner",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.UpsertCab(ctx, cloudstore.Cab{
-		ID:              "cab-1",
-		ArcadeSlug:      "test-arc",
-		Name:            "Cab 1",
-		DaemonTokenHash: crypto.HashToken("tok-1"),
-		OBSConnected:    true,
-		RecordingActive: true,
-		SplitSupported:  true,
-		LastSeenAt:      now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	ownerCl, _ := loginClient(t, ts.URL, "owner", "return_to=/test-arc")
-	setLatestChunkEnd := func(end time.Time) {
-		t.Helper()
-		if err := st.UpsertCabTimeline(ctx, cloudstore.CabTimeline{
-			CabID:      "cab-1",
-			ArcadeSlug: "test-arc",
-			Chunks: []cloudstore.DVRChunkMeta{
-				{
-					ID:          "chunk-1",
-					Filename:    "chunk-1.mkv",
-					StartTime:   end.Add(-5 * time.Minute),
-					EndTime:     end,
-					DurationSec: 300,
-					SizeBytes:   1024,
-				},
-			},
-			UpdatedAt: now,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	getTimeline := func(query string) map[string]any {
-		t.Helper()
-		resp, err := ownerCl.Get(ts.URL + "/api/arcades/test-arc/cabs/cab-1/dvr/timeline" + query)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			t.Fatalf("GET timeline%s = %d: %s", query, resp.StatusCode, string(body))
-		}
-		var out map[string]any
-		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-			t.Fatal(err)
-		}
-		return out
-	}
-	pendingCount := func() int {
-		t.Helper()
-		cmds, err := st.ListPendingCommandsByCab(ctx, "cab-1", time.Now().UTC())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return len(cmds)
-	}
-
-	// 1. Stale chunk without auto_flush=1 -> no command.
-	setLatestChunkEnd(now.Add(-90 * time.Second))
-	if out := getTimeline(""); out["auto_flush_command"] != nil || pendingCount() != 0 {
-		t.Fatalf("expected no auto-flush without param, got %+v (pending=%d)", out["auto_flush_command"], pendingCount())
-	}
-
-	// 2. Fresh chunk (5s ago < 20s) with auto_flush=1 -> no command.
-	setLatestChunkEnd(time.Now().UTC().Add(-5 * time.Second))
-	if out := getTimeline("?auto_flush=1"); out["auto_flush_command"] != nil || pendingCount() != 0 {
-		t.Fatalf("expected no auto-flush for fresh chunk, got %+v (pending=%d)", out["auto_flush_command"], pendingCount())
-	}
-
-	// 3. Stale chunk but SplitSupported == false -> no command.
-	setLatestChunkEnd(time.Now().UTC().Add(-90 * time.Second))
-	if err := st.UpdateCabHeartbeat(ctx, "cab-1", cloudstore.CabHeartbeat{
-		OBSConnected:    true,
-		RecordingActive: true,
-		SplitSupported:  false,
-		SeenAt:          time.Now().UTC(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if out := getTimeline("?auto_flush=1"); out["auto_flush_command"] != nil || pendingCount() != 0 {
-		t.Fatalf("expected no auto-flush when SplitSupported=false, got %+v (pending=%d)", out["auto_flush_command"], pendingCount())
-	}
-
-	// 4. Online, recording, SplitSupported=true, latest chunk 90s ago -> queues 1 command.
-	if err := st.UpdateCabHeartbeat(ctx, "cab-1", cloudstore.CabHeartbeat{
-		OBSConnected:    true,
-		RecordingActive: true,
-		SplitSupported:  true,
-		SeenAt:          time.Now().UTC(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	out := getTimeline("?auto_flush=1")
-	cmdObj, ok := out["auto_flush_command"].(map[string]any)
-	if !ok || cmdObj["type"] != "split_now" || cmdObj["id"] == "" {
-		t.Fatalf("expected auto_flush_command split_now, got %+v", out["auto_flush_command"])
-	}
-	if got := pendingCount(); got != 1 {
-		t.Fatalf("pending commands = %d, want 1", got)
-	}
-
-	// 5. Immediate repeat with auto_flush=1 -> rate-limited (45s cooldown), still 1 command.
-	if out2 := getTimeline("?auto_flush=1"); out2["auto_flush_command"] != nil || pendingCount() != 1 {
-		t.Fatalf("expected cooldown to suppress second auto-flush, got %+v (pending=%d)", out2["auto_flush_command"], pendingCount())
-	}
-}
-
 func TestPerArcadeDecoupledYouTubeOAuth(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -1349,11 +895,6 @@ func TestPerArcadeDecoupledYouTubeOAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blobs.Close()
 
 	googleClient := &auth.GoogleClient{
 		ClientID:     "cid",
@@ -1365,7 +906,7 @@ func TestPerArcadeDecoupledYouTubeOAuth(t *testing.T) {
 		UserInfoURL:  mockGoogle.URL + "/userinfo",
 	}
 
-	srv := New(st, blobs, googleClient, Config{
+	srv := New(st, googleClient, Config{
 		PublicBaseURL: "http://cloud.local",
 		SessionTTL:    24 * time.Hour,
 	})
@@ -1607,13 +1148,8 @@ func TestLegalPagesInjectContactEmail(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer st.Close()
-			blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(tmp, "blobs"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer blobs.Close()
 
-			srv := New(st, blobs, nil, Config{
+			srv := New(st, nil, Config{
 				PublicBaseURL: "https://example.test",
 				ContactEmail:  tc.val,
 			})
@@ -1631,7 +1167,7 @@ func TestLegalPagesInjectContactEmail(t *testing.T) {
 	}
 }
 
-func TestDeleteClipAndBlobCleanup(t *testing.T) {
+func TestDeleteClip(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	box, err := crypto.NewBox(make([]byte, 32))
@@ -1643,13 +1179,8 @@ func TestDeleteClipAndBlobCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(tmp, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blobs.Close()
 
-	srv := New(st, blobs, nil, Config{PublicBaseURL: "https://example.test"})
+	srv := New(st, nil, Config{PublicBaseURL: "https://example.test"})
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
@@ -1670,21 +1201,16 @@ func TestDeleteClipAndBlobCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	blobKey := "arc/cab-1/clips/clip-del-1.mp4"
-	if err := blobs.Put(ctx, blobKey, "video/mp4", strings.NewReader("fake-mp4")); err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now().UTC()
 	if err := st.CreateClip(ctx, cloudstore.Clip{
-		ID:           "clip-del-1",
-		ArcadeSlug:   "arc",
-		CabID:        "cab-1",
-		UserSub:      "alice",
-		Title:        "Alice Clip",
-		Status:       cloudstore.ClipStatusReady,
-		VideoBlobKey: blobKey,
-		CreatedAt:    now,
-		ExpiresAt:    now.Add(24 * time.Hour),
+		ID:         "clip-del-1",
+		ArcadeSlug: "arc",
+		CabID:      "cab-1",
+		UserSub:    "alice",
+		Title:      "Alice Clip",
+		Status:     cloudstore.ClipStatusReady,
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(24 * time.Hour),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1711,9 +1237,6 @@ func TestDeleteClipAndBlobCleanup(t *testing.T) {
 	if code := doDelete(aliceTok); code != http.StatusOK {
 		t.Fatalf("owner DELETE status = %d, want 200", code)
 	}
-	if _, _, _, err := blobs.Open(ctx, blobKey); !errors.Is(err, cloudstore.ErrNotFound) {
-		t.Fatalf("blob still exists after DELETE: err = %v", err)
-	}
 	if _, err := st.GetClip(ctx, "clip-del-1"); !errors.Is(err, cloudstore.ErrNotFound) {
 		t.Fatalf("clip still exists after DELETE: err = %v", err)
 	}
@@ -1733,14 +1256,9 @@ func TestSecurityHeadersAndSecurityTxt(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(tmp, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blobs.Close()
 
 	// SecureCookies=true enables HSTS; ContactEmail populates security.txt.
-	srv := New(st, blobs, nil, Config{
+	srv := New(st, nil, Config{
 		PublicBaseURL: "https://example.test",
 		SecureCookies: true,
 		ContactEmail:  "sec@example.test",
@@ -1772,7 +1290,7 @@ func TestSecurityHeadersAndSecurityTxt(t *testing.T) {
 	}
 
 	// SecureCookies=false omits HSTS for local HTTP dev.
-	httpSrv := New(st, blobs, nil, Config{PublicBaseURL: "http://localhost:8080", SecureCookies: false})
+	httpSrv := New(st, nil, Config{PublicBaseURL: "http://localhost:8080", SecureCookies: false})
 	hts := httptest.NewServer(httpSrv)
 	defer hts.Close()
 	hresp, err := http.Get(hts.URL + "/robots.txt")
@@ -1789,188 +1307,6 @@ func TestSecurityHeadersAndSecurityTxt(t *testing.T) {
 	}
 }
 
-func TestPackedPreviewEndpoints(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	mockGoogle := newMockGoogleServer(t)
-	defer mockGoogle.Close()
-
-	key, _ := crypto.LoadOrCreateKey("", filepath.Join(dir, "secret.key"))
-	box, _ := crypto.NewBox(key)
-	st, err := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blobs.Close()
-
-	googleClient := &auth.GoogleClient{
-		ClientID:     "cid",
-		ClientSecret: "csec",
-		RedirectURL:  "http://cloud.local/auth/google/callback",
-		HTTPClient:   mockGoogle.Client(),
-		AuthURL:      mockGoogle.URL + "/auth",
-		TokenURL:     mockGoogle.URL + "/token",
-		UserInfoURL:  mockGoogle.URL + "/userinfo",
-	}
-	srv := New(st, blobs, googleClient, Config{
-		PublicBaseURL: "http://cloud.local",
-		SessionTTL:    24 * time.Hour,
-	})
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
-
-	if err := st.CreateArcade(ctx, cloudstore.Arcade{
-		Slug:     "pack-arc",
-		Name:     "Pack Arcade",
-		OwnerSub: "sub-owner-a",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	const daemonTok = "pack-daemon-token"
-	if err := st.UpsertCab(ctx, cloudstore.Cab{
-		ID:              "cab-1",
-		ArcadeSlug:      "pack-arc",
-		Name:            "Cab 1",
-		DaemonTokenHash: crypto.HashToken(daemonTok),
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	sheetBytes := []byte("FILMSTRIP_JPEG_BYTES")
-	frame0Bytes := []byte("HD_720P_FRAME_ZERO")
-	frame1Bytes := []byte("HD_720P_FRAME_ONE_EXTRA")
-	packBytes := append(append(append([]byte{}, sheetBytes...), frame0Bytes...), frame1Bytes...)
-
-	// 1. Daemon uploads packed preview via ?format=pack
-	putReq, err := http.NewRequest(http.MethodPut, ts.URL+"/daemon/v1/dvr/chunks/chunk-hd/sprite?format=pack", bytes.NewReader(packBytes))
-	if err != nil {
-		t.Fatal(err)
-	}
-	putReq.Header.Set("Authorization", "Bearer "+daemonTok)
-	putReq.Header.Set("Content-Type", "application/octet-stream")
-	putResp, err := http.DefaultClient.Do(putReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var putOut struct {
-		SpriteBlobKey string `json:"sprite_blob_key"`
-	}
-	if err := json.NewDecoder(putResp.Body).Decode(&putOut); err != nil {
-		t.Fatal(err)
-	}
-	_ = putResp.Body.Close()
-	if putResp.StatusCode != http.StatusOK || !strings.HasSuffix(putOut.SpriteBlobKey, "/sprites/chunk-hd.pack") {
-		t.Fatalf("pack upload = (%d, %q)", putResp.StatusCode, putOut.SpriteBlobKey)
-	}
-
-	// 2. Daemon publishes timeline with sprite_byte_len and frame_sizes
-	now := time.Now().UTC().Truncate(time.Second)
-	tlBody, _ := json.Marshal(map[string]any{
-		"chunks": []map[string]any{
-			{
-				"id":                  "chunk-hd",
-				"filename":            "chunk-hd.mkv",
-				"start_time":          now.Add(-10 * time.Second),
-				"end_time":            now,
-				"duration_sec":        10,
-				"size_bytes":          1024,
-				"sprite_blob_key":     putOut.SpriteBlobKey,
-				"sprite_cols":         10,
-				"sprite_rows":         1,
-				"sprite_tile_w":       240,
-				"sprite_tile_h":       136,
-				"sprite_interval_sec": 5,
-				"sprite_frames":       2,
-				"sprite_byte_len":     len(sheetBytes),
-				"frame_sizes":         []int{len(frame0Bytes), len(frame1Bytes)},
-			},
-		},
-	})
-	tlReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(tlBody))
-	tlReq.Header.Set("Authorization", "Bearer "+daemonTok)
-	tlReq.Header.Set("Content-Type", "application/json")
-	tlResp, err := http.DefaultClient.Do(tlReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = tlResp.Body.Close()
-	if tlResp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT timeline status = %d, want 200", tlResp.StatusCode)
-	}
-
-	// 3. Unauthenticated frame fetch is rejected
-	unauthResp, err := http.Get(ts.URL + "/api/arcades/pack-arc/cabs/cab-1/dvr/chunks/chunk-hd/frames/0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = unauthResp.Body.Close()
-	if unauthResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated frame status = %d, want 401", unauthResp.StatusCode)
-	}
-
-	// 4. Authenticated owner fetches timeline and verifies frame_url_template + hd_frames
-	ownerCl, _ := loginClient(t, ts.URL, "owner-a", "return_to=/pack-arc")
-	getTLResp, err := ownerCl.Get(ts.URL + "/api/arcades/pack-arc/cabs/cab-1/dvr/timeline")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var tlOut struct {
-		Chunks []struct {
-			SpriteURL        string `json:"sprite_url"`
-			FrameURLTemplate string `json:"frame_url_template"`
-			HDFrames         int    `json:"hd_frames"`
-		} `json:"chunks"`
-	}
-	if err := json.NewDecoder(getTLResp.Body).Decode(&tlOut); err != nil {
-		t.Fatal(err)
-	}
-	_ = getTLResp.Body.Close()
-	if len(tlOut.Chunks) != 1 || tlOut.Chunks[0].HDFrames != 2 ||
-		tlOut.Chunks[0].FrameURLTemplate != "/api/arcades/pack-arc/cabs/cab-1/dvr/chunks/chunk-hd/frames/{index}" {
-		t.Fatalf("unexpected timeline chunk: %+v", tlOut.Chunks)
-	}
-
-	// 5. GET .../sprite returns exact filmstrip slice
-	fetchBytes := func(path string) (int, []byte, http.Header) {
-		t.Helper()
-		resp, err := ownerCl.Get(ts.URL + path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		b, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		return resp.StatusCode, b, resp.Header
-	}
-	code, gotSheet, hdr := fetchBytes(tlOut.Chunks[0].SpriteURL)
-	if code != http.StatusOK || string(gotSheet) != string(sheetBytes) {
-		t.Fatalf("GET sprite = (%d, %q), want (200, %q)", code, string(gotSheet), string(sheetBytes))
-	}
-	if hdr.Get("Content-Type") != "image/jpeg" || !strings.Contains(hdr.Get("Cache-Control"), "immutable") {
-		t.Fatalf("unexpected sprite headers: CT=%q CC=%q", hdr.Get("Content-Type"), hdr.Get("Cache-Control"))
-	}
-
-	// 6. GET .../frames/0 and .../frames/1 return exact 720p slices
-	code0, got0, _ := fetchBytes(strings.ReplaceAll(tlOut.Chunks[0].FrameURLTemplate, "{index}", "0"))
-	if code0 != http.StatusOK || string(got0) != string(frame0Bytes) {
-		t.Fatalf("GET frame 0 = (%d, %q), want (200, %q)", code0, string(got0), string(frame0Bytes))
-	}
-	code1, got1, _ := fetchBytes(strings.ReplaceAll(tlOut.Chunks[0].FrameURLTemplate, "{index}", "1"))
-	if code1 != http.StatusOK || string(got1) != string(frame1Bytes) {
-		t.Fatalf("GET frame 1 = (%d, %q), want (200, %q)", code1, string(got1), string(frame1Bytes))
-	}
-
-	// 7. Out-of-bounds frame index returns 404
-	codeOOB, _, _ := fetchBytes(strings.ReplaceAll(tlOut.Chunks[0].FrameURLTemplate, "{index}", "2"))
-	if codeOOB != http.StatusNotFound {
-		t.Fatalf("GET frame 2 (OOB) = %d, want 404", codeOOB)
-	}
-}
-
 func TestArchiveUploadJobs(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -1983,11 +1319,6 @@ func TestArchiveUploadJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blobs.Close()
 
 	googleClient := &auth.GoogleClient{
 		ClientID:     "cid",
@@ -1998,7 +1329,7 @@ func TestArchiveUploadJobs(t *testing.T) {
 		TokenURL:     mockGoogle.URL + "/token",
 		UserInfoURL:  mockGoogle.URL + "/userinfo",
 	}
-	srv := New(st, blobs, googleClient, Config{
+	srv := New(st, googleClient, Config{
 		PublicBaseURL: "http://cloud.local",
 		SessionTTL:    24 * time.Hour,
 	})
@@ -2103,12 +1434,6 @@ func TestArcadeRouteAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blobs.Close()
-
 	if err := st.CreateArcade(ctx, cloudstore.Arcade{
 		Slug:     "alias-arc",
 		Name:     "Alias Arcade",
@@ -2117,7 +1442,7 @@ func TestArcadeRouteAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := New(st, blobs, nil, Config{
+	srv := New(st, nil, Config{
 		PublicBaseURL: "http://cloud.local",
 		SessionTTL:    24 * time.Hour,
 	})
@@ -2174,12 +1499,6 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	blobs, err := cloudstore.OpenDiskBlobStore(filepath.Join(dir, "blobs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blobs.Close()
-
 	googleClient := &auth.GoogleClient{
 		ClientID:     "cid",
 		ClientSecret: "csec",
@@ -2189,7 +1508,7 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 		TokenURL:     mockGoogle.URL + "/token",
 		UserInfoURL:  mockGoogle.URL + "/userinfo",
 	}
-	srv := New(st, blobs, googleClient, Config{
+	srv := New(st, googleClient, Config{
 		PublicBaseURL: "http://cloud.local",
 		SessionTTL:    24 * time.Hour,
 	})

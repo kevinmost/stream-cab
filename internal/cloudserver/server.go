@@ -48,23 +48,14 @@ const (
 	defaultTitlePrefix   = "Cab Clip"
 	defaultTimezone      = "UTC"
 	robotsTxtBody        = "User-agent: *\nAllow: /$\nAllow: /privacy\nAllow: /terms\nAllow: /favicon.svg\nAllow: /.well-known/security.txt\nDisallow: /\n"
-	oauthStateTTL        = 10 * time.Minute
-	presignPutTTL        = 10 * time.Minute
-	presignGetTTL        = 15 * time.Minute
-	presignMultipartTTL  = 2 * time.Hour
-	directSinglePutLimit = 64 << 20
-	multipartPartSize    = 32 << 20
-	maxMultipartParts    = 10000
-	splitCooldown           = 15 * time.Second
-	autoFlushCooldown       = 45 * time.Second
-	autoFlushStaleThreshold = 20 * time.Second
-	clipRetention           = 24 * time.Hour
-	inviteTTL            = 14 * 24 * time.Hour
-	maxSpriteBytes       = 24 << 20
-	maxFallbackReadBytes = 64 << 20
-	releaseCacheTTL      = 10 * time.Minute
-	releaseErrCacheTTL   = 5 * time.Minute
-	inviteCodeAlphabet   = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	oauthStateTTL          = 10 * time.Minute
+	splitCooldown          = 15 * time.Second
+	clipRetention          = 24 * time.Hour
+	inviteTTL              = 14 * 24 * time.Hour
+	maxTimelineHLSSegments = 10000
+	releaseCacheTTL        = 10 * time.Minute
+	releaseErrCacheTTL     = 5 * time.Minute
+	inviteCodeAlphabet     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 )
 
 var (
@@ -89,17 +80,19 @@ type Config struct {
 	ReleaseCheckTTL time.Duration
 	TunnelRecheck   time.Duration // how often a live cab tunnel's token is re-validated
 	ContactEmail    string
+	CacheDir        string // directory for bounded VPS LRU media cache (empty disables disk caching)
+	CacheMaxBytes   int64  // max bytes for VPS LRU media cache (defaults to DefaultCacheMaxBytes)
 }
 
 // Server is the single multi-tenant control plane & web UI for Stream Cab.
 type Server struct {
 	store       cloudstore.Store
-	blobs       cloudstore.BlobStore
 	google      *auth.GoogleClient
 	cfg         Config
 	mux         *http.ServeMux
 	stateMACKey []byte
 	tunnels     *tunnel.Hub
+	cache       *TunnelCache
 
 	releaseMu        sync.Mutex
 	cachedLatestTag  string
@@ -108,7 +101,7 @@ type Server struct {
 }
 
 // New constructs a multi-tenant Server.
-func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, cfg Config) *Server {
+func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = 90 * 24 * time.Hour
 	}
@@ -133,6 +126,9 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 	if cfg.TunnelRecheck <= 0 {
 		cfg.TunnelRecheck = defaultTunnelRecheck
 	}
+	if cfg.CacheMaxBytes <= 0 {
+		cfg.CacheMaxBytes = DefaultCacheMaxBytes
+	}
 	cfg.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
 	cfg.ContactEmail = strings.TrimSpace(cfg.ContactEmail)
 	if len(cfg.SigningSecret) == 0 {
@@ -151,14 +147,23 @@ func New(st cloudstore.Store, blobs cloudstore.BlobStore, g *auth.GoogleClient, 
 	_, _ = mac.Write([]byte("oauth-state-cookie-v1"))
 	stateKey := mac.Sum(nil)
 
+	var cache *TunnelCache
+	if strings.TrimSpace(cfg.CacheDir) != "" {
+		var err error
+		cache, err = NewTunnelCache(cfg.CacheDir, cfg.CacheMaxBytes, cfg.Logger)
+		if err != nil {
+			cfg.Logger.Warn("Failed to initialize tunnel disk cache; falling back to direct streaming", "dir", cfg.CacheDir, "err", err)
+		}
+	}
+
 	s := &Server{
 		store:       st,
-		blobs:       blobs,
 		google:      g,
 		cfg:         cfg,
 		mux:         http.NewServeMux(),
 		stateMACKey: stateKey,
 		tunnels:     tunnel.NewHub(tunnel.HubConfig{Logger: cfg.Logger}),
+		cache:       cache,
 	}
 	s.registerRoutes()
 	return s
@@ -195,11 +200,6 @@ func generateInviteCode(kind cloudstore.InviteKind) (string, error) {
 	return out.String(), nil
 }
 
-func (s *Server) r2Configured() bool {
-	ps, ok := s.blobs.(cloudstore.PresigningBlobStore)
-	return ok && strings.TrimSpace(ps.PublicHost()) != ""
-}
-
 func (s *Server) oauthConfigured() bool {
 	return clientConfigured(s.google)
 }
@@ -223,18 +223,7 @@ func (s *Server) applySecurityHeaders(w http.ResponseWriter) {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
 
-	imgSrc := "'self' data:"
-	mediaSrc := "'self' blob:"
-	if ps, ok := s.blobs.(cloudstore.PresigningBlobStore); ok {
-		if host := strings.TrimSpace(ps.PublicHost()); host != "" {
-			imgSrc += " " + host
-			mediaSrc += " " + host
-		}
-	}
-	csp := fmt.Sprintf(
-		"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src %s; media-src %s; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'",
-		imgSrc, mediaSrc,
-	)
+	const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'"
 	w.Header().Set("Content-Security-Policy", csp)
 }
 
@@ -330,7 +319,6 @@ func (s *Server) registerRoutes() {
 			"ok":               true,
 			"version":          s.cfg.ServerVersion,
 			"oauth_configured": s.oauthConfigured(),
-			"r2_configured":    s.r2Configured(),
 		})
 	})
 
@@ -359,8 +347,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/youtube", s.handleDisconnectArcadeYouTube)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/join", s.handleCabJoin)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/timeline", s.handleDVRTimeline)
+	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/hls/playlist.m3u8", s.handleDVRHLSPlaylist)
+	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/hls/files/{name}", s.handleDVRHLSFile)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/chunks/{chunkId}/sprite", s.handleDVRChunkSprite)
-	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/chunks/{chunkId}/frames/{frameIdx}", s.handleDVRChunkFrame)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/dvr/split", s.handleDVRSplit)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/commands/{cmdId}", s.handleGetCommand)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/clips", s.handleCreateClip)
@@ -391,16 +380,10 @@ func (s *Server) registerRoutes() {
 	// Outbound Cab Daemon APIs (authenticated via per-cab Bearer token).
 	s.mux.HandleFunc("POST /daemon/v1/heartbeat", s.handleDaemonHeartbeat)
 	s.mux.HandleFunc("GET "+tunnel.Path, s.handleDaemonTunnel)
-	s.mux.HandleFunc("POST /daemon/v1/dvr/chunks/{chunkId}/presign", s.handleDaemonPresignDVRChunk)
-	s.mux.HandleFunc("PUT /daemon/v1/dvr/chunks/{chunkId}/sprite", s.handleDaemonUploadDVRChunkSprite)
 	s.mux.HandleFunc("POST /daemon/v1/dvr/timeline", s.handleDaemonUploadDVRTimeline)
 	s.mux.HandleFunc("POST /daemon/v1/commands/{cmdId}/result", s.handleDaemonCommandResult)
 	s.mux.HandleFunc("POST /daemon/v1/commands/{cmdId}", s.handleDaemonCommandResult)
 	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/claim", s.handleDaemonClaimClip)
-	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/presign", s.handleDaemonPresignClip)
-	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/complete-multipart", s.handleDaemonCompleteClipMultipart)
-	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/abort-multipart", s.handleDaemonAbortClipMultipart)
-	s.mux.HandleFunc("PUT /daemon/v1/clips/{clipId}/blob", s.handleDaemonUploadClipBlob)
 	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/progress", s.handleDaemonClipProgress)
 	s.mux.HandleFunc("POST /daemon/v1/jobs/{jobId}/claim", s.handleDaemonClaimJob)
 	s.mux.HandleFunc("POST /daemon/v1/jobs/{jobId}/progress", s.handleDaemonJobProgress)
@@ -616,26 +599,19 @@ func (s *Server) cabAccess(ctx context.Context, arcade cloudstore.Arcade, cab cl
 	return member, hasMember, false, false
 }
 
-func cabBlobPrefix(cab cloudstore.Cab) string {
-	slug := strings.TrimSpace(cab.ArcadeSlug)
-	if slug == "" {
-		slug = "default"
-	}
-	return slug + "/" + cab.ID
-}
-
 func isValidSegmentID(id string) bool {
 	return validSegmentIDRe.MatchString(id)
 }
 
-func validBlobKeyForPrefix(key, expectedPrefix string) bool {
-	if key == "" {
+func isValidSpriteFilename(name string) bool {
+	if name == "" {
 		return true
 	}
-	if strings.Contains(key, "..") || strings.Contains(key, `\`) {
+	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
 		return false
 	}
-	return strings.HasPrefix(key, expectedPrefix)
+	base, ok := strings.CutSuffix(strings.ToLower(name), ".jpg")
+	return ok && isValidSegmentID(base)
 }
 
 func slugifyFilename(title string) string {
@@ -1759,6 +1735,7 @@ type cabView struct {
 	OBSCaptureSource  string    `json:"obs_capture_source,omitempty"`
 	OBSSources        []string  `json:"obs_sources,omitempty"`
 	AutoSaveDisabled  bool      `json:"auto_save_disabled,omitempty"`
+	LowBitratePreview bool      `json:"low_bitrate_preview,omitempty"`
 	Online            bool      `json:"online"`
 	OBSConnected      bool      `json:"obs_connected"`
 	RecordingActive   bool      `json:"recording_active"`
@@ -1809,9 +1786,7 @@ type dvrSongView struct {
 
 type dvrChunkView struct {
 	cloudstore.DVRChunkMeta
-	SpriteURL        string `json:"sprite_url,omitempty"`
-	FrameURLTemplate string `json:"frame_url_template,omitempty"`
-	HDFrames         int    `json:"hd_frames,omitempty"`
+	SpriteURL string `json:"sprite_url,omitempty"`
 }
 
 type clipView struct {
@@ -1836,6 +1811,7 @@ func (s *Server) toCabView(c cloudstore.Cab, member cloudstore.CabMember, hasMem
 		OBSCaptureSource:  c.OBSCaptureSource,
 		OBSSources:        c.OBSSources,
 		AutoSaveDisabled:  c.AutoSaveDisabled,
+		LowBitratePreview: c.LowBitratePreview,
 		Online:            c.Online(now),
 		OBSConnected:      c.OBSConnected,
 		RecordingActive:   c.RecordingActive,
@@ -2280,37 +2256,41 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 	chunks := make([]dvrChunkView, 0, len(tl.Chunks))
 	for _, ch := range tl.Chunks {
 		v := dvrChunkView{DVRChunkMeta: ch}
-		if ch.SpriteBlobKey != "" {
+		if ch.SpriteFile != "" {
 			v.SpriteURL = fmt.Sprintf("/api/arcades/%s/cabs/%s/dvr/chunks/%s/sprite",
 				url.PathEscape(authRes.arcade.Slug),
 				url.PathEscape(authRes.cab.ID),
 				url.PathEscape(ch.ID),
 			)
-			if ch.SpriteByteLen > 0 && len(ch.FrameSizes) > 0 {
-				v.FrameURLTemplate = fmt.Sprintf("/api/arcades/%s/cabs/%s/dvr/chunks/%s/frames/{index}",
-					url.PathEscape(authRes.arcade.Slug),
-					url.PathEscape(authRes.cab.ID),
-					url.PathEscape(ch.ID),
-				)
-				v.HDFrames = len(ch.FrameSizes)
+			if ch.SpriteRev != "" {
+				v.SpriteURL += "?v=" + url.QueryEscape(ch.SpriteRev)
 			}
 		}
 		chunks = append(chunks, v)
+	}
+
+	hlsGens := tl.HLSGenerations
+	if hlsGens == nil {
+		hlsGens = []cloudstore.HLSGeneration{}
+	}
+	hlsPlaylistURL := ""
+	if len(hlsGens) > 0 {
+		hlsPlaylistURL = fmt.Sprintf("/api/arcades/%s/cabs/%s/dvr/hls/playlist.m3u8",
+			url.PathEscape(authRes.arcade.Slug),
+			url.PathEscape(authRes.cab.ID),
+		)
 	}
 
 	annotations := resolveTimelineAnnotations(r.Context(), s.store, authRes.arcade.Slug, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations)
 	songs := resolveTimelineSongs(r.Context(), s.store, authRes.arcade.Slug, authRes.cab.GameType, authRes.user.GoogleSub, tl.Songs)
 
 	resp := map[string]any{
-		"cab":         s.toCabView(authRes.cab, authRes.member, authRes.hasMember, authRes.isCabAdmin, now),
-		"chunks":      chunks,
-		"annotations": annotations,
-		"songs":       songs,
-	}
-	if r.URL.Query().Get("auto_flush") == "1" || strings.EqualFold(r.URL.Query().Get("auto_flush"), "true") {
-		if cmd := s.maybeAutoFlushDVR(r.Context(), authRes, tl.Chunks, now); cmd != nil {
-			resp["auto_flush_command"] = cmd
-		}
+		"cab":              s.toCabView(authRes.cab, authRes.member, authRes.hasMember, authRes.isCabAdmin, now),
+		"chunks":           chunks,
+		"hls_generations":  hlsGens,
+		"hls_playlist_url": hlsPlaylistURL,
+		"annotations":      annotations,
+		"songs":            songs,
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -2413,45 +2393,6 @@ func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlu
 	return out
 }
 
-func (s *Server) maybeAutoFlushDVR(ctx context.Context, authRes cabAuthResult, chunks []cloudstore.DVRChunkMeta, now time.Time) *cloudstore.Command {
-	if !authRes.cab.Online(now) || !authRes.cab.RecordingActive || !authRes.cab.SplitSupported {
-		return nil
-	}
-	var latestEnd time.Time
-	for _, ch := range chunks {
-		if ch.EndTime.After(latestEnd) {
-			latestEnd = ch.EndTime
-		}
-	}
-	if !latestEnd.IsZero() && now.Sub(latestEnd) < autoFlushStaleThreshold {
-		return nil
-	}
-	if !authRes.cab.LastSplitAt.IsZero() && now.Sub(authRes.cab.LastSplitAt) < autoFlushCooldown {
-		return nil
-	}
-	if err := s.store.TouchCabSplit(ctx, authRes.cab.ID, now); err != nil {
-		s.cfg.Logger.Warn("TouchCabSplit failed for auto-flush", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
-		return nil
-	}
-	cmd := cloudstore.Command{
-		ID:             uuid.NewString(),
-		ArcadeSlug:     authRes.arcade.Slug,
-		CabID:          authRes.cab.ID,
-		Type:           "split_now",
-		RequestedBySub: authRes.user.GoogleSub,
-		Status:         cloudstore.CommandPending,
-		StatusDetail:   "Syncing latest live footage…",
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		ExpiresAt:      now.Add(60 * time.Second),
-	}
-	if err := s.store.CreateCommand(ctx, cmd); err != nil {
-		s.cfg.Logger.Warn("CreateCommand failed for auto-flush", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "cmd_id", cmd.ID, "err", err)
-		return nil
-	}
-	return &cmd
-}
-
 func (s *Server) handleDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
 	authRes := s.authorizeCabAccess(r)
 	if authRes.statusCode != http.StatusOK {
@@ -2465,103 +2406,158 @@ func (s *Server) handleDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, ch := range tl.Chunks {
-		if ch.ID == chunkID && ch.SpriteBlobKey != "" {
-			if ch.SpriteByteLen > 0 {
-				s.serveBlobRange(w, r, ch.SpriteBlobKey, "image/jpeg", 0, ch.SpriteByteLen-1)
-				return
+		if ch.ID == chunkID && ch.SpriteFile != "" {
+			rev := ""
+			cacheControl := "private, max-age=86400, immutable"
+			if ch.Live {
+				rev = ch.SpriteRev
+				if rev == "" {
+					rev = r.URL.Query().Get("v")
+				}
+				cacheControl = "private, max-age=15"
 			}
-			s.serveOrRedirectBlob(w, r, ch.SpriteBlobKey, "image/jpeg", ch.EndTime, "")
+			s.serveCabFileCached(w, r, authRes.cab.ID, tunnel.RootSprites, ch.SpriteFile, rev, "image/jpeg", cacheControl, "")
 			return
 		}
 	}
 	http.NotFound(w, r)
 }
 
-func (s *Server) handleDVRChunkFrame(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDVRHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 	authRes := s.authorizeCabAccess(r)
 	if authRes.statusCode != http.StatusOK {
 		http.Error(w, authRes.errMsg, authRes.statusCode)
 		return
 	}
-	chunkID := r.PathValue("chunkId")
-	frameIdx, err := strconv.Atoi(r.PathValue("frameIdx"))
-	if err != nil || frameIdx < 0 {
-		http.NotFound(w, r)
+	now := time.Now().UTC()
+	if err := s.store.TouchCabActivity(r.Context(), authRes.cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+		s.cfg.Logger.Warn("TouchCabActivity failed for HLS playlist", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
+	}
+
+	tl, err := s.store.GetCabTimeline(r.Context(), authRes.cab.ID)
+	if err != nil || len(tl.HLSGenerations) == 0 {
+		http.Error(w, "Live HLS preview is not ready yet.", http.StatusNotFound)
 		return
 	}
+
+	maxDurSec := 4
+	var firstStart time.Time
+	totalSegs := 0
+	for _, gen := range tl.HLSGenerations {
+		if len(gen.DurationsMs) == 0 {
+			continue
+		}
+		if firstStart.IsZero() && !gen.StartTime.IsZero() {
+			firstStart = gen.StartTime.UTC()
+		}
+		for _, ms := range gen.DurationsMs {
+			totalSegs++
+			sec := (ms + 999) / 1000
+			if sec > maxDurSec {
+				maxDurSec = sec
+			}
+		}
+	}
+	if totalSegs == 0 {
+		http.Error(w, "Live HLS preview is not ready yet.", http.StatusNotFound)
+		return
+	}
+
+	mediaSeq := int64(0)
+	if !firstStart.IsZero() {
+		mediaSeq = firstStart.Unix() / 4
+		if mediaSeq < 0 {
+			mediaSeq = 0
+		}
+	}
+
+	var b strings.Builder
+	b.Grow(totalSegs*48 + 256)
+	b.WriteString("#EXTM3U\n")
+	b.WriteString("#EXT-X-VERSION:7\n")
+	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", maxDurSec)
+	fmt.Fprintf(&b, "#EXT-X-MEDIA-SEQUENCE:%d\n", mediaSeq)
+	b.WriteString("#EXT-X-INDEPENDENT-SEGMENTS\n")
+
+	genWritten := 0
+	for _, gen := range tl.HLSGenerations {
+		if len(gen.DurationsMs) == 0 || !isValidSegmentID(gen.ID) {
+			continue
+		}
+		if genWritten > 0 {
+			b.WriteString("#EXT-X-DISCONTINUITY\n")
+		}
+		fmt.Fprintf(&b, "#EXT-X-MAP:URI=\"files/init-%s.mp4\"\n", gen.ID)
+		if !gen.StartTime.IsZero() {
+			fmt.Fprintf(&b, "#EXT-X-PROGRAM-DATE-TIME:%s\n", gen.StartTime.UTC().Format(time.RFC3339Nano))
+		}
+		for i, ms := range gen.DurationsMs {
+			fmt.Fprintf(&b, "#EXTINF:%.3f,\n", float64(ms)/1000.0)
+			fmt.Fprintf(&b, "files/seg-%s-%06d.m4s\n", gen.ID, gen.FirstSeq+i)
+		}
+		genWritten++
+	}
+	if !authRes.cab.Online(now) || !authRes.cab.RecordingActive {
+		b.WriteString("#EXT-X-ENDLIST\n")
+	}
+
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, b.String())
+}
+
+func hlsFileAllowed(gens []cloudstore.HLSGeneration, name string) (contentType string, ok bool) {
+	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+		return "", false
+	}
+	if strings.HasPrefix(name, "init-") && strings.HasSuffix(name, ".mp4") {
+		genID := strings.TrimSuffix(strings.TrimPrefix(name, "init-"), ".mp4")
+		for _, g := range gens {
+			if g.ID == genID {
+				return "video/mp4", true
+			}
+		}
+		return "", false
+	}
+	if strings.HasPrefix(name, "seg-") && strings.HasSuffix(name, ".m4s") {
+		body := strings.TrimSuffix(strings.TrimPrefix(name, "seg-"), ".m4s")
+		idx := strings.LastIndexByte(body, '-')
+		if idx <= 0 {
+			return "", false
+		}
+		genID := body[:idx]
+		seq, err := strconv.Atoi(body[idx+1:])
+		if err != nil || seq < 0 {
+			return "", false
+		}
+		for _, g := range gens {
+			if g.ID == genID && seq >= g.FirstSeq && seq < g.FirstSeq+len(g.DurationsMs) {
+				return "video/iso.segment", true
+			}
+		}
+	}
+	return "", false
+}
+
+func (s *Server) handleDVRHLSFile(w http.ResponseWriter, r *http.Request) {
+	authRes := s.authorizeCabAccess(r)
+	if authRes.statusCode != http.StatusOK {
+		http.Error(w, authRes.errMsg, authRes.statusCode)
+		return
+	}
+	name := r.PathValue("name")
 	tl, err := s.store.GetCabTimeline(r.Context(), authRes.cab.ID)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	for _, ch := range tl.Chunks {
-		if ch.ID != chunkID {
-			continue
-		}
-		if ch.SpriteBlobKey == "" || ch.SpriteByteLen <= 0 || frameIdx >= len(ch.FrameSizes) {
-			http.NotFound(w, r)
-			return
-		}
-		frameLen := int64(ch.FrameSizes[frameIdx])
-		if frameLen <= 0 {
-			http.NotFound(w, r)
-			return
-		}
-		offset := ch.SpriteByteLen
-		for i := 0; i < frameIdx; i++ {
-			offset += int64(ch.FrameSizes[i])
-		}
-		s.serveBlobRange(w, r, ch.SpriteBlobKey, "image/jpeg", offset, offset+frameLen-1)
-		return
-	}
-	http.NotFound(w, r)
-}
-
-func (s *Server) serveBlobRange(w http.ResponseWriter, r *http.Request, key, contentType string, start, end int64) {
-	if start < 0 || end < start {
+	ct, ok := hlsFileAllowed(tl.HLSGenerations, name)
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	length := end - start + 1
-	if rs, ok := s.blobs.(cloudstore.RangeBlobStore); ok {
-		rc, _, n, err := rs.OpenRange(r.Context(), key, start, end)
-		if err != nil {
-			if errors.Is(err, cloudstore.ErrNotFound) {
-				http.NotFound(w, r)
-				return
-			}
-			s.cfg.Logger.Error("OpenRange failed for preview blob", "key", key, "start", start, "end", end, "err", err)
-			http.Error(w, "failed to load media", http.StatusInternalServerError)
-			return
-		}
-		defer rc.Close()
-		w.Header().Set("Content-Type", contentType)
-		if n > 0 {
-			w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
-		} else {
-			w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-		}
-		w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
-		_, _ = io.Copy(w, rc)
-		return
-	}
-
-	rc, _, _, err := s.blobs.Open(r.Context(), key)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer rc.Close()
-	if start > 0 {
-		if _, err := io.CopyN(io.Discard, rc, start); err != nil {
-			http.NotFound(w, r)
-			return
-		}
-	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
-	w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
-	_, _ = io.CopyN(w, rc, length)
+	s.serveCabFileCached(w, r, authRes.cab.ID, tunnel.RootHLS, name, "", ct, "private, max-age=86400, immutable", "")
 }
 
 func (s *Server) handleDVRSplit(w http.ResponseWriter, r *http.Request) {
@@ -2661,63 +2657,6 @@ func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"command": cmd})
-}
-
-func (s *Server) serveOrRedirectBlob(w http.ResponseWriter, r *http.Request, key, fallbackCT string, modTime time.Time, contentDisposition string) {
-	if contentDisposition != "" {
-		if mb, ok := s.blobs.(cloudstore.MultipartBlobStore); ok {
-			signedURL, err := mb.PresignGetWithDisposition(r.Context(), key, contentDisposition, presignGetTTL)
-			if err != nil {
-				s.cfg.Logger.Error("Failed to presign GET blob URL with disposition", "key", key, "err", err)
-				http.Error(w, "failed to load media", http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Cache-Control", "private, no-store")
-			http.Redirect(w, r, signedURL, http.StatusFound)
-			return
-		}
-	}
-	if ps, ok := s.blobs.(cloudstore.PresigningBlobStore); ok {
-		signedURL, err := ps.PresignGet(r.Context(), key, presignGetTTL)
-		if err != nil {
-			s.cfg.Logger.Error("Failed to presign GET blob URL", "key", key, "err", err)
-			http.Error(w, "failed to load media", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Cache-Control", "private, no-store")
-		http.Redirect(w, r, signedURL, http.StatusFound)
-		return
-	}
-
-	rc, ct, _, err := s.blobs.Open(r.Context(), key)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer rc.Close()
-
-	if ct == "" {
-		ct = fallbackCT
-	}
-	w.Header().Set("Content-Type", ct)
-	if contentDisposition != "" {
-		w.Header().Set("Content-Disposition", contentDisposition)
-		w.Header().Set("Cache-Control", "private, no-store")
-	} else {
-		w.Header().Set("Cache-Control", "private, max-age=3600")
-	}
-
-	if rs, ok := rc.(io.ReadSeeker); ok {
-		http.ServeContent(w, r, key, modTime, rs)
-		return
-	}
-	buf, err := io.ReadAll(io.LimitReader(rc, maxFallbackReadBytes))
-	if err != nil {
-		s.cfg.Logger.Error("Failed to read blob", "key", key, "err", err)
-		http.Error(w, "failed to read media", http.StatusInternalServerError)
-		return
-	}
-	http.ServeContent(w, r, key, modTime, bytes.NewReader(buf))
 }
 
 func (s *Server) arcadeLocation(a cloudstore.Arcade) *time.Location {
@@ -2832,16 +2771,18 @@ func (s *Server) handleClipVideo(w http.ResponseWriter, r *http.Request) {
 	}
 	clip, err := s.store.GetClip(r.Context(), r.PathValue("clipId"))
 	now := time.Now().UTC()
-	if err != nil || clip.UserSub != u.GoogleSub || clip.ArcadeSlug != arcade.Slug || clip.Status != cloudstore.ClipStatusReady || !now.Before(clip.ExpiresAt) || clip.VideoBlobKey == "" {
+	if err != nil || clip.UserSub != u.GoogleSub || clip.ArcadeSlug != arcade.Slug || clip.Status != cloudstore.ClipStatusReady || !now.Before(clip.ExpiresAt) || !isValidSegmentID(clip.ID) {
 		http.NotFound(w, r)
 		return
 	}
 
 	disposition := ""
+	cacheControl := "private, max-age=3600"
 	if r.URL.Query().Get("download") == "1" {
 		disposition = fmt.Sprintf(`attachment; filename="%s.mp4"`, slugifyFilename(clip.Title))
+		cacheControl = "private, no-store"
 	}
-	s.serveOrRedirectBlob(w, r, clip.VideoBlobKey, "video/mp4", clip.UpdatedAt, disposition)
+	s.serveCabFileCached(w, r, clip.CabID, tunnel.RootClips, clip.ID+".mp4", "", "video/mp4", cacheControl, disposition)
 }
 
 func (s *Server) handleDeleteClip(w http.ResponseWriter, r *http.Request) {
@@ -2859,13 +2800,6 @@ func (s *Server) handleDeleteClip(w http.ResponseWriter, r *http.Request) {
 	if err != nil || clip.UserSub != u.GoogleSub || clip.ArcadeSlug != arcade.Slug {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
 		return
-	}
-	if clip.VideoBlobKey != "" {
-		if del, ok := s.blobs.(cloudstore.DeletingBlobStore); ok {
-			if delErr := del.Delete(r.Context(), clip.VideoBlobKey); delErr != nil && !errors.Is(delErr, cloudstore.ErrNotFound) {
-				s.cfg.Logger.Warn("Blob delete failed while deleting clip", "arcade", arcade.Slug, "clip_id", clip.ID, "err", delErr)
-			}
-		}
 	}
 	if err := s.store.DeleteClip(r.Context(), clip.ID); err != nil {
 		if errors.Is(err, cloudstore.ErrNotFound) {
@@ -3123,7 +3057,7 @@ type adminCabView struct {
 	OBSCaptureSource  string                 `json:"obs_capture_source,omitempty"`
 	OBSSources        []string               `json:"obs_sources,omitempty"`
 	AutoSaveDisabled  bool                   `json:"auto_save_disabled,omitempty"`
-	TunnelEnabled     bool                   `json:"tunnel_enabled,omitempty"`
+	LowBitratePreview bool                   `json:"low_bitrate_preview,omitempty"`
 	Online            bool                   `json:"online"`
 	OBSConnected      bool                   `json:"obs_connected"`
 	RecordingActive   bool                   `json:"recording_active"`
@@ -3250,7 +3184,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			OBSCaptureSource:  c.OBSCaptureSource,
 			OBSSources:        c.OBSSources,
 			AutoSaveDisabled:  c.AutoSaveDisabled,
-			TunnelEnabled:     c.TunnelEnabled,
+			LowBitratePreview: c.LowBitratePreview,
 			Online:            c.Online(now),
 			OBSConnected:      c.OBSConnected,
 			RecordingActive:   c.RecordingActive,
@@ -3695,11 +3629,11 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name             string  `json:"name"`
-		GameType         *string `json:"game_type"`
-		OBSCaptureSource *string `json:"obs_capture_source"`
-		AutoSaveDisabled *bool   `json:"auto_save_disabled"`
-		TunnelEnabled    *bool   `json:"tunnel_enabled"`
+		Name              string  `json:"name"`
+		GameType          *string `json:"game_type"`
+		OBSCaptureSource  *string `json:"obs_capture_source"`
+		AutoSaveDisabled  *bool   `json:"auto_save_disabled"`
+		LowBitratePreview *bool   `json:"low_bitrate_preview"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		s.cfg.Logger.Warn("Invalid JSON in update cab", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
@@ -3707,8 +3641,11 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Save only the submitted fields: cab may be stale by now, and writing it back whole could undo
-	// a tunnel switch change or restore a rotated token.
-	settings := cloudstore.CabSettings{AutoSaveDisabled: req.AutoSaveDisabled, TunnelEnabled: req.TunnelEnabled}
+	// a concurrent setting change or restore a rotated token.
+	settings := cloudstore.CabSettings{
+		AutoSaveDisabled:  req.AutoSaveDisabled,
+		LowBitratePreview: req.LowBitratePreview,
+	}
 	if name := strings.TrimSpace(req.Name); name != "" {
 		if len([]rune(name)) > 80 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Cab name must be 80 characters or fewer."})
@@ -3738,13 +3675,8 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 	if req.AutoSaveDisabled != nil {
 		cab.AutoSaveDisabled = *req.AutoSaveDisabled
 	}
-	if req.TunnelEnabled != nil {
-		// An open tunnel adds hosting cost for the whole hub, so arcade admins cannot change it.
-		if u, _ := s.currentUser(r); !s.isSuperAdmin(r.Context(), u.GoogleSub) {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Only a super-admin can change the cab tunnel."})
-			return
-		}
-		cab.TunnelEnabled = *req.TunnelEnabled
+	if req.LowBitratePreview != nil {
+		cab.LowBitratePreview = *req.LowBitratePreview
 	}
 	err := s.store.UpdateCabSettings(r.Context(), cab.ID, settings)
 	if errors.Is(err, cloudstore.ErrNotFound) {
@@ -3755,9 +3687,6 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logger.Error("UpdateCabSettings failed", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update cab."})
 		return
-	}
-	if req.TunnelEnabled != nil && !*req.TunnelEnabled {
-		s.tunnels.Disconnect(cab.ID)
 	}
 	// The save already succeeded, so a failed re-read falls back to the loaded cab plus the edits.
 	if stored, err := s.store.GetCab(r.Context(), cab.ID); err != nil {
@@ -4113,94 +4042,20 @@ func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cab_id":             cab.ID,
-		"cab_name":           cab.Name,
-		"game_type":          cab.GameType,
-		"obs_capture_source": cab.OBSCaptureSource,
-		"tunnel_enabled":     cab.TunnelEnabled,
-		"next_poll_sec":      nextPoll,
-		"server_version":     s.cfg.ServerVersion,
-		"desired_version":    s.desiredDaemonVersion(r.Context()),
-		"release_repo":       s.cfg.ReleaseRepo,
-		"pending_commands":   pendingCmds,
-		"pending_clips":      pendingClips,
-		"pending_jobs":       pendingJobs,
+		"cab_id":              cab.ID,
+		"cab_name":            cab.Name,
+		"game_type":           cab.GameType,
+		"obs_capture_source":  cab.OBSCaptureSource,
+		"tunnel_enabled":      true, // kept for backwards compatibility with pre-0.6.21 daemons
+		"low_bitrate_preview": cab.LowBitratePreview,
+		"next_poll_sec":       nextPoll,
+		"server_version":      s.cfg.ServerVersion,
+		"desired_version":     s.desiredDaemonVersion(r.Context()),
+		"release_repo":        s.cfg.ReleaseRepo,
+		"pending_commands":    pendingCmds,
+		"pending_clips":       pendingClips,
+		"pending_jobs":        pendingJobs,
 	})
-}
-
-func (s *Server) handleDaemonPresignDVRChunk(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
-		return
-	}
-	chunkID := strings.TrimSpace(r.PathValue("chunkId"))
-	if !isValidSegmentID(chunkID) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid chunk ID."})
-		return
-	}
-	ext := "jpg"
-	contentType := "image/jpeg"
-	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "pack") {
-		ext = "pack"
-		contentType = "application/octet-stream"
-	}
-	key := fmt.Sprintf("%s/sprites/%s.%s", cabBlobPrefix(cab), chunkID, ext)
-	ps, ok := s.blobs.(cloudstore.PresigningBlobStore)
-	if !ok {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"direct_upload":   false,
-			"sprite_blob_key": key,
-		})
-		return
-	}
-	putURL, err := ps.PresignPut(r.Context(), key, contentType, presignPutTTL)
-	if err != nil {
-		s.cfg.Logger.Error("PresignPut failed for DVR sprite", "cab_id", cab.ID, "chunk_id", chunkID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to presign sprite upload."})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"direct_upload":   true,
-		"sprite_put_url":  putURL,
-		"sprite_blob_key": key,
-	})
-}
-
-func (s *Server) handleDaemonUploadDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
-		return
-	}
-	chunkID := strings.TrimSpace(r.PathValue("chunkId"))
-	if !isValidSegmentID(chunkID) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid chunk ID."})
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxSpriteBytes+1))
-	if err != nil {
-		s.cfg.Logger.Warn("Failed to read DVR sprite body", "cab_id", cab.ID, "chunk_id", chunkID, "err", err)
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Failed to read sprite body."})
-		return
-	}
-	if len(data) > maxSpriteBytes {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "Preview blob exceeds 24 MiB limit."})
-		return
-	}
-	ext := "jpg"
-	contentType := "image/jpeg"
-	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "pack") {
-		ext = "pack"
-		contentType = "application/octet-stream"
-	}
-	key := fmt.Sprintf("%s/sprites/%s.%s", cabBlobPrefix(cab), chunkID, ext)
-	if err := s.blobs.Put(r.Context(), key, contentType, bytes.NewReader(data)); err != nil {
-		s.cfg.Logger.Error("Failed to store DVR sprite", "cab_id", cab.ID, "chunk_id", chunkID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to store sprite."})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"sprite_blob_key": key})
 }
 
 type daemonChunkInput struct {
@@ -4210,15 +4065,15 @@ type daemonChunkInput struct {
 	EndTime            time.Time `json:"end_time"`
 	DurationSec        float64   `json:"duration_sec"`
 	SizeBytes          int64     `json:"size_bytes"`
-	SpriteBlobKey      string    `json:"sprite_blob_key"`
+	SpriteFile         string    `json:"sprite_file,omitempty"`
+	SpriteRev          string    `json:"sprite_rev,omitempty"`
+	Live               bool      `json:"live,omitempty"`
 	SpriteCols         int       `json:"sprite_cols"`
 	SpriteRows         int       `json:"sprite_rows"`
 	SpriteTileW        int       `json:"sprite_tile_w"`
 	SpriteTileH        int       `json:"sprite_tile_h"`
 	SpriteIntervalSec  int       `json:"sprite_interval_sec"`
 	SpriteFrames       int       `json:"sprite_frames"`
-	SpriteByteLen      int64     `json:"sprite_byte_len,omitempty"`
-	FrameSizes         []int     `json:"frame_sizes,omitempty"`
 	WaveformPeaks      string    `json:"waveform_peaks,omitempty"`
 	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty"`
 }
@@ -4230,15 +4085,15 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req struct {
-		Chunks      []daemonChunkInput             `json:"chunks"`
-		Annotations []cloudstore.DVRAnnotation     `json:"annotations,omitempty"`
-		Songs       []cloudstore.DVRSongAnnotation `json:"songs,omitempty"`
+		Chunks         []daemonChunkInput             `json:"chunks"`
+		HLSGenerations []cloudstore.HLSGeneration     `json:"hls_generations,omitempty"`
+		Annotations    []cloudstore.DVRAnnotation     `json:"annotations,omitempty"`
+		Songs          []cloudstore.DVRSongAnnotation `json:"songs,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
-	expectedPrefix := cabBlobPrefix(cab) + "/sprites/"
 	chunks := make([]cloudstore.DVRChunkMeta, 0, len(req.Chunks))
 	for _, in := range req.Chunks {
 		id := strings.TrimSpace(in.ID)
@@ -4246,11 +4101,15 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid chunk ID in timeline."})
 			return
 		}
-		spriteKey := strings.TrimSpace(in.SpriteBlobKey)
-		if !validBlobKeyForPrefix(spriteKey, expectedPrefix) {
-			s.cfg.Logger.Warn("Rejected invalid or cross-tenant sprite blob key from daemon", "cab_id", cab.ID, "arcade", cab.ArcadeSlug)
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid sprite_blob_key prefix."})
+		spriteFile := strings.TrimSpace(in.SpriteFile)
+		if !isValidSpriteFilename(spriteFile) {
+			s.cfg.Logger.Warn("Rejected invalid sprite filename from daemon", "cab_id", cab.ID, "arcade", cab.ArcadeSlug)
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid sprite_file name."})
 			return
+		}
+		spriteRev := strings.TrimSpace(in.SpriteRev)
+		if len(spriteRev) > 32 {
+			spriteRev = spriteRev[:32]
 		}
 		waveformPeaks := strings.TrimSpace(in.WaveformPeaks)
 		waveformIntervalMs := in.WaveformIntervalMs
@@ -4260,24 +4119,6 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		} else if waveformPeaks != "" && waveformIntervalMs <= 0 {
 			waveformIntervalMs = 500
 		}
-		spriteByteLen := in.SpriteByteLen
-		frameSizes := in.FrameSizes
-		if spriteByteLen <= 0 || len(frameSizes) == 0 || len(frameSizes) > 300 {
-			spriteByteLen = 0
-			frameSizes = nil
-		} else {
-			validFrames := true
-			for _, sz := range frameSizes {
-				if sz <= 0 || sz > 4<<20 {
-					validFrames = false
-					break
-				}
-			}
-			if !validFrames {
-				spriteByteLen = 0
-				frameSizes = nil
-			}
-		}
 		chunks = append(chunks, cloudstore.DVRChunkMeta{
 			ID:                 id,
 			Filename:           in.Filename,
@@ -4285,18 +4126,50 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			EndTime:            in.EndTime.UTC(),
 			DurationSec:        in.DurationSec,
 			SizeBytes:          in.SizeBytes,
-			SpriteBlobKey:      spriteKey,
+			SpriteFile:         spriteFile,
+			SpriteRev:          spriteRev,
+			Live:               in.Live,
 			SpriteCols:         in.SpriteCols,
 			SpriteRows:         in.SpriteRows,
 			SpriteTileW:        in.SpriteTileW,
 			SpriteTileH:        in.SpriteTileH,
 			SpriteIntervalSec:  in.SpriteIntervalSec,
 			SpriteFrames:       in.SpriteFrames,
-			SpriteByteLen:      spriteByteLen,
-			FrameSizes:         frameSizes,
 			WaveformPeaks:      waveformPeaks,
 			WaveformIntervalMs: waveformIntervalMs,
 		})
+	}
+	var hlsGens []cloudstore.HLSGeneration
+	if len(req.HLSGenerations) > 0 {
+		totalSegs := 0
+		for _, g := range req.HLSGenerations {
+			id := strings.TrimSpace(g.ID)
+			if !isValidSegmentID(id) || g.FirstSeq < 0 || len(g.DurationsMs) == 0 {
+				continue
+			}
+			durs := make([]int, 0, len(g.DurationsMs))
+			for _, ms := range g.DurationsMs {
+				if totalSegs >= maxTimelineHLSSegments {
+					break
+				}
+				if ms <= 0 || ms > 120_000 {
+					ms = 4000
+				}
+				durs = append(durs, ms)
+				totalSegs++
+			}
+			if len(durs) > 0 {
+				hlsGens = append(hlsGens, cloudstore.HLSGeneration{
+					ID:          id,
+					StartTime:   g.StartTime.UTC(),
+					FirstSeq:    g.FirstSeq,
+					DurationsMs: durs,
+				})
+			}
+			if totalSegs >= maxTimelineHLSSegments {
+				break
+			}
+		}
 	}
 	var annotations []cloudstore.DVRAnnotation
 	if len(req.Annotations) > 0 {
@@ -4399,12 +4272,13 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		}
 	}
 	tl := cloudstore.CabTimeline{
-		CabID:       cab.ID,
-		ArcadeSlug:  cab.ArcadeSlug,
-		Chunks:      chunks,
-		Annotations: annotations,
-		Songs:       songs,
-		UpdatedAt:   time.Now().UTC(),
+		CabID:          cab.ID,
+		ArcadeSlug:     cab.ArcadeSlug,
+		Chunks:         chunks,
+		HLSGenerations: hlsGens,
+		Annotations:    annotations,
+		Songs:          songs,
+		UpdatedAt:      time.Now().UTC(),
 	}
 	if err := s.store.UpsertCabTimeline(r.Context(), tl); err != nil {
 		s.cfg.Logger.Error("UpsertCabTimeline failed", "cab_id", cab.ID, "err", err)
@@ -4510,220 +4384,6 @@ func (s *Server) handleDaemonClaimClip(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleDaemonPresignClip(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
-		return
-	}
-	clipID := strings.TrimSpace(r.PathValue("clipId"))
-	if !isValidSegmentID(clipID) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid clip ID."})
-		return
-	}
-	clip, err := s.store.GetClip(r.Context(), clipID)
-	if err != nil || clip.CabID != cab.ID {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
-		return
-	}
-
-	var req struct {
-		SizeBytes int64 `json:"size_bytes"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
-		return
-	}
-	if req.SizeBytes < 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "size_bytes must be non-negative."})
-		return
-	}
-
-	key := fmt.Sprintf("%s/clips/%s.mp4", cabBlobPrefix(cab), clipID)
-	if mb, ok := s.blobs.(cloudstore.MultipartBlobStore); ok {
-		if req.SizeBytes <= directSinglePutLimit {
-			putURL, err := mb.PresignPut(r.Context(), key, "video/mp4", presignPutTTL)
-			if err != nil {
-				s.cfg.Logger.Error("PresignPut failed for clip", "cab_id", cab.ID, "clip_id", clipID, "err", err)
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to presign clip upload."})
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]any{
-				"direct_upload": true,
-				"multipart":     false,
-				"put_url":       putURL,
-				"blob_key":      key,
-			})
-			return
-		}
-
-		partSize := int64(multipartPartSize)
-		for (req.SizeBytes+partSize-1)/partSize > maxMultipartParts {
-			partSize += multipartPartSize
-		}
-		numParts := int((req.SizeBytes + partSize - 1) / partSize)
-		uploadID, err := mb.CreateMultipartUpload(r.Context(), key, "video/mp4")
-		if err != nil {
-			s.cfg.Logger.Error("CreateMultipartUpload failed for clip", "cab_id", cab.ID, "clip_id", clipID, "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to initiate multipart clip upload."})
-			return
-		}
-		partURLs := make([]string, numParts)
-		for i := 1; i <= numParts; i++ {
-			u, err := mb.PresignUploadPart(r.Context(), key, uploadID, i, presignMultipartTTL)
-			if err != nil {
-				_ = mb.AbortMultipartUpload(r.Context(), key, uploadID)
-				s.cfg.Logger.Error("PresignUploadPart failed for clip", "cab_id", cab.ID, "clip_id", clipID, "part", i, "err", err)
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to presign multipart upload part."})
-				return
-			}
-			partURLs[i-1] = u
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"direct_upload": true,
-			"multipart":     true,
-			"upload_id":     uploadID,
-			"blob_key":      key,
-			"part_size":     partSize,
-			"part_urls":     partURLs,
-		})
-		return
-	}
-
-	if ps, ok := s.blobs.(cloudstore.PresigningBlobStore); ok {
-		putURL, err := ps.PresignPut(r.Context(), key, "video/mp4", presignPutTTL)
-		if err != nil {
-			s.cfg.Logger.Error("PresignPut failed for clip", "cab_id", cab.ID, "clip_id", clipID, "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to presign clip upload."})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"direct_upload": true,
-			"multipart":     false,
-			"put_url":       putURL,
-			"blob_key":      key,
-		})
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"direct_upload": false,
-		"blob_key":      key,
-	})
-}
-
-func (s *Server) handleDaemonCompleteClipMultipart(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
-		return
-	}
-	clipID := r.PathValue("clipId")
-	clip, err := s.store.GetClip(r.Context(), clipID)
-	if err != nil || clip.CabID != cab.ID {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
-		return
-	}
-	mb, ok := s.blobs.(cloudstore.MultipartBlobStore)
-	if !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Multipart uploads are not enabled on this server."})
-		return
-	}
-	var req struct {
-		UploadID string                     `json:"upload_id"`
-		BlobKey  string                     `json:"blob_key"`
-		Parts    []cloudstore.CompletedPart `json:"parts"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
-		return
-	}
-	expectedPrefix := cabBlobPrefix(cab) + "/clips/"
-	blobKey := strings.TrimSpace(req.BlobKey)
-	if blobKey == "" || !validBlobKeyForPrefix(blobKey, expectedPrefix) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid blob_key prefix."})
-		return
-	}
-	if strings.TrimSpace(req.UploadID) == "" || len(req.Parts) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "upload_id and parts are required."})
-		return
-	}
-	if err := mb.CompleteMultipartUpload(r.Context(), blobKey, req.UploadID, req.Parts); err != nil {
-		s.cfg.Logger.Error("CompleteMultipartUpload failed for clip", "cab_id", cab.ID, "clip_id", clipID, "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Failed to complete multipart upload: " + err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handleDaemonAbortClipMultipart(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
-		return
-	}
-	clipID := r.PathValue("clipId")
-	clip, err := s.store.GetClip(r.Context(), clipID)
-	if err != nil || clip.CabID != cab.ID {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
-		return
-	}
-	mb, ok := s.blobs.(cloudstore.MultipartBlobStore)
-	if !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Multipart uploads are not enabled on this server."})
-		return
-	}
-	var req struct {
-		UploadID string `json:"upload_id"`
-		BlobKey  string `json:"blob_key"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
-		return
-	}
-	expectedPrefix := cabBlobPrefix(cab) + "/clips/"
-	blobKey := strings.TrimSpace(req.BlobKey)
-	if blobKey == "" || !validBlobKeyForPrefix(blobKey, expectedPrefix) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid blob_key prefix."})
-		return
-	}
-	if strings.TrimSpace(req.UploadID) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "upload_id is required."})
-		return
-	}
-	if err := mb.AbortMultipartUpload(r.Context(), blobKey, req.UploadID); err != nil {
-		s.cfg.Logger.Error("AbortMultipartUpload failed for clip", "cab_id", cab.ID, "clip_id", clipID, "err", err)
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Failed to abort multipart upload: " + err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) handleDaemonUploadClipBlob(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
-	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
-		return
-	}
-	clipID := strings.TrimSpace(r.PathValue("clipId"))
-	if !isValidSegmentID(clipID) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid clip ID."})
-		return
-	}
-	clip, err := s.store.GetClip(r.Context(), clipID)
-	if err != nil || clip.CabID != cab.ID {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
-		return
-	}
-	key := fmt.Sprintf("%s/clips/%s.mp4", cabBlobPrefix(cab), clipID)
-	if err := s.blobs.Put(r.Context(), key, "video/mp4", r.Body); err != nil {
-		s.cfg.Logger.Error("Failed to store clip blob", "cab_id", cab.ID, "clip_id", clipID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to store clip video."})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"video_blob_key": key})
-}
-
 func (s *Server) handleDaemonClipProgress(w http.ResponseWriter, r *http.Request) {
 	cab, ok := s.authenticateDaemon(r)
 	if !ok {
@@ -4746,18 +4406,10 @@ func (s *Server) handleDaemonClipProgress(w http.ResponseWriter, r *http.Request
 		BytesUploaded int64                 `json:"bytes_uploaded"`
 		SizeBytes     int64                 `json:"size_bytes"`
 		DurationSec   float64               `json:"duration_sec"`
-		VideoBlobKey  string                `json:"video_blob_key"`
 		ErrorMessage  string                `json:"error_message"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
-		return
-	}
-	expectedPrefix := cabBlobPrefix(cab) + "/clips/"
-	videoKey := strings.TrimSpace(req.VideoBlobKey)
-	if !validBlobKeyForPrefix(videoKey, expectedPrefix) {
-		s.cfg.Logger.Warn("Rejected invalid or cross-tenant clip blob key from daemon", "cab_id", cab.ID, "clip_id", clipID)
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid video_blob_key prefix."})
 		return
 	}
 
@@ -4775,9 +4427,6 @@ func (s *Server) handleDaemonClipProgress(w http.ResponseWriter, r *http.Request
 	}
 	if req.DurationSec > 0 {
 		clip.DurationSec = req.DurationSec
-	}
-	if videoKey != "" {
-		clip.VideoBlobKey = videoKey
 	}
 	if req.ErrorMessage != "" {
 		clip.ErrorMessage = req.ErrorMessage

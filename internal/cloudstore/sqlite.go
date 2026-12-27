@@ -116,7 +116,7 @@ CREATE TABLE IF NOT EXISTS cabs (
 	obs_capture_source TEXT NOT NULL DEFAULT '',
 	obs_sources_json TEXT NOT NULL DEFAULT '',
 	auto_save_disabled INTEGER NOT NULL DEFAULT 0,
-	tunnel_enabled INTEGER NOT NULL DEFAULT 0,
+	low_bitrate_preview INTEGER NOT NULL DEFAULT 0,
 	daemon_token_hash TEXT NOT NULL,
 	join_pin_hash TEXT NOT NULL DEFAULT '',
 	obs_connected INTEGER NOT NULL DEFAULT 0,
@@ -154,6 +154,7 @@ CREATE TABLE IF NOT EXISTS cab_timelines (
 	cab_id TEXT PRIMARY KEY REFERENCES cabs(id) ON DELETE CASCADE,
 	arcade_slug TEXT NOT NULL DEFAULT '',
 	chunks_json TEXT NOT NULL DEFAULT '[]',
+	hls_generations_json TEXT NOT NULL DEFAULT '[]',
 	annotations_json TEXT NOT NULL DEFAULT '[]',
 	songs_json TEXT NOT NULL DEFAULT '[]',
 	updated_at INTEGER NOT NULL
@@ -242,7 +243,8 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE cabs ADD COLUMN obs_capture_source TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cabs ADD COLUMN obs_sources_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cabs ADD COLUMN auto_save_disabled INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE cabs ADD COLUMN tunnel_enabled INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE cabs ADD COLUMN low_bitrate_preview INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE cab_timelines ADD COLUMN hls_generations_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE cab_timelines ADD COLUMN annotations_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE cab_timelines ADD COLUMN songs_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE clips ADD COLUMN auto_saved INTEGER NOT NULL DEFAULT 0`,
@@ -791,7 +793,7 @@ func (s *SQLiteStore) UpsertCab(ctx context.Context, c Cab) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO cabs (
-	id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, tunnel_enabled, daemon_token_hash,
+	id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, low_bitrate_preview, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
 	obs_version, daemon_version, last_seen_at, active_until, last_split_at, created_at, updated_at
@@ -800,10 +802,10 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	arcade_slug=excluded.arcade_slug, name=excluded.name,
 	game_type=excluded.game_type, obs_capture_source=excluded.obs_capture_source,
-	auto_save_disabled=excluded.auto_save_disabled, tunnel_enabled=excluded.tunnel_enabled,
+	auto_save_disabled=excluded.auto_save_disabled, low_bitrate_preview=excluded.low_bitrate_preview,
 	daemon_token_hash=excluded.daemon_token_hash,
 	updated_at=excluded.updated_at`,
-		c.ID, c.ArcadeSlug, c.Name, c.GameType, c.OBSCaptureSource, sourcesJSON, boolToInt(c.AutoSaveDisabled), boolToInt(c.TunnelEnabled), c.DaemonTokenHash,
+		c.ID, c.ArcadeSlug, c.Name, c.GameType, c.OBSCaptureSource, sourcesJSON, boolToInt(c.AutoSaveDisabled), boolToInt(c.LowBitratePreview), c.DaemonTokenHash,
 		boolToInt(c.OBSConnected), boolToInt(c.RecordingActive), boolToInt(c.SplitSupported), c.RecordingError,
 		c.DVRRetentionHours, c.DVRChunkCount, c.DVRSpanSec,
 		c.OBSVersion, c.DaemonVersion, unixNanoOrZero(c.LastSeenAt), unixNanoOrZero(c.ActiveUntil), unixNanoOrZero(c.LastSplitAt),
@@ -817,10 +819,10 @@ func (s *SQLiteStore) UpdateCabSettings(ctx context.Context, cabID string, setti
 UPDATE cabs SET
 	name=COALESCE(?, name), game_type=COALESCE(?, game_type),
 	obs_capture_source=COALESCE(?, obs_capture_source),
-	auto_save_disabled=COALESCE(?, auto_save_disabled), tunnel_enabled=COALESCE(?, tunnel_enabled),
+	auto_save_disabled=COALESCE(?, auto_save_disabled), low_bitrate_preview=COALESCE(?, low_bitrate_preview),
 	updated_at=?
 WHERE id=?`,
-		settings.Name, settings.GameType, settings.OBSCaptureSource, settings.AutoSaveDisabled, settings.TunnelEnabled,
+		settings.Name, settings.GameType, settings.OBSCaptureSource, settings.AutoSaveDisabled, settings.LowBitratePreview,
 		unixNanoOrZero(time.Now().UTC()), cabID)
 	if err != nil {
 		return err
@@ -851,7 +853,7 @@ func (s *SQLiteStore) SetCabTokenHash(ctx context.Context, cabID, hash string) e
 	return nil
 }
 
-const cabSelectCols = `id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, tunnel_enabled, daemon_token_hash,
+const cabSelectCols = `id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, low_bitrate_preview, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
 	obs_version, daemon_version, last_seen_at, active_until, last_split_at, created_at, updated_at`
@@ -1316,21 +1318,21 @@ func (s *SQLiteStore) DeleteCabMember(ctx context.Context, cabID, userSub string
 // --- Cab timelines ---
 
 type sqliteDVRChunkMeta struct {
-	ID                string    `json:"id"`
-	Filename          string    `json:"filename"`
-	StartTime         time.Time `json:"start_time"`
-	EndTime           time.Time `json:"end_time"`
-	DurationSec       float64   `json:"duration_sec"`
-	SizeBytes         int64     `json:"size_bytes"`
-	SpriteBlobKey     string    `json:"sprite_blob_key"`
-	SpriteCols        int       `json:"sprite_cols"`
-	SpriteRows        int       `json:"sprite_rows"`
-	SpriteTileW       int       `json:"sprite_tile_w"`
-	SpriteTileH       int       `json:"sprite_tile_h"`
+	ID                 string    `json:"id"`
+	Filename           string    `json:"filename"`
+	StartTime          time.Time `json:"start_time"`
+	EndTime            time.Time `json:"end_time"`
+	DurationSec        float64   `json:"duration_sec"`
+	SizeBytes          int64     `json:"size_bytes"`
+	SpriteFile         string    `json:"sprite_file,omitempty"`
+	SpriteRev          string    `json:"sprite_rev,omitempty"`
+	Live               bool      `json:"live,omitempty"`
+	SpriteCols         int       `json:"sprite_cols"`
+	SpriteRows         int       `json:"sprite_rows"`
+	SpriteTileW        int       `json:"sprite_tile_w"`
+	SpriteTileH        int       `json:"sprite_tile_h"`
 	SpriteIntervalSec  int       `json:"sprite_interval_sec"`
 	SpriteFrames       int       `json:"sprite_frames"`
-	SpriteByteLen      int64     `json:"sprite_byte_len,omitempty"`
-	FrameSizes         []int     `json:"frame_sizes,omitempty"`
 	WaveformPeaks      string    `json:"waveform_peaks,omitempty"`
 	WaveformIntervalMs int       `json:"waveform_interval_ms,omitempty"`
 }
@@ -1349,15 +1351,15 @@ func (s *SQLiteStore) UpsertCabTimeline(ctx context.Context, tl CabTimeline) err
 			EndTime:            ch.EndTime.UTC(),
 			DurationSec:        ch.DurationSec,
 			SizeBytes:          ch.SizeBytes,
-			SpriteBlobKey:      ch.SpriteBlobKey,
+			SpriteFile:         ch.SpriteFile,
+			SpriteRev:          ch.SpriteRev,
+			Live:               ch.Live,
 			SpriteCols:         ch.SpriteCols,
 			SpriteRows:         ch.SpriteRows,
 			SpriteTileW:        ch.SpriteTileW,
 			SpriteTileH:        ch.SpriteTileH,
 			SpriteIntervalSec:  ch.SpriteIntervalSec,
 			SpriteFrames:       ch.SpriteFrames,
-			SpriteByteLen:      ch.SpriteByteLen,
-			FrameSizes:         ch.FrameSizes,
 			WaveformPeaks:      ch.WaveformPeaks,
 			WaveformIntervalMs: ch.WaveformIntervalMs,
 		}
@@ -1365,6 +1367,12 @@ func (s *SQLiteStore) UpsertCabTimeline(ctx context.Context, tl CabTimeline) err
 	chunksJSON, err := json.Marshal(rawChunks)
 	if err != nil {
 		return err
+	}
+	hlsJSON := "[]"
+	if len(tl.HLSGenerations) > 0 {
+		if b, err := json.Marshal(tl.HLSGenerations); err == nil {
+			hlsJSON = string(b)
+		}
 	}
 	annJSON := "[]"
 	if len(tl.Annotations) > 0 {
@@ -1380,11 +1388,11 @@ func (s *SQLiteStore) UpsertCabTimeline(ctx context.Context, tl CabTimeline) err
 	}
 	now := time.Now().UTC()
 	_, err = s.db.ExecContext(ctx, `
-INSERT INTO cab_timelines (cab_id, arcade_slug, chunks_json, annotations_json, songs_json, updated_at)
-VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO cab_timelines (cab_id, arcade_slug, chunks_json, hls_generations_json, annotations_json, songs_json, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(cab_id) DO UPDATE SET
-	arcade_slug=excluded.arcade_slug, chunks_json=excluded.chunks_json, annotations_json=excluded.annotations_json, songs_json=excluded.songs_json, updated_at=excluded.updated_at`,
-		tl.CabID, tl.ArcadeSlug, string(chunksJSON), annJSON, songsJSON, unixNanoOrZero(now))
+	arcade_slug=excluded.arcade_slug, chunks_json=excluded.chunks_json, hls_generations_json=excluded.hls_generations_json, annotations_json=excluded.annotations_json, songs_json=excluded.songs_json, updated_at=excluded.updated_at`,
+		tl.CabID, tl.ArcadeSlug, string(chunksJSON), hlsJSON, annJSON, songsJSON, unixNanoOrZero(now))
 	return err
 }
 
@@ -1396,13 +1404,14 @@ func (s *SQLiteStore) GetCabTimeline(ctx context.Context, cabID string) (CabTime
 	var (
 		tl         CabTimeline
 		chunksJSON string
+		hlsJSON    string
 		annJSON    string
 		songsJSON  string
 		updated    int64
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT cab_id, arcade_slug, chunks_json, annotations_json, songs_json, updated_at
-FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &chunksJSON, &annJSON, &songsJSON, &updated)
+SELECT cab_id, arcade_slug, chunks_json, hls_generations_json, annotations_json, songs_json, updated_at
+FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &chunksJSON, &hlsJSON, &annJSON, &songsJSON, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CabTimeline{}, ErrNotFound
 	}
@@ -1422,17 +1431,26 @@ FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &ch
 			EndTime:            ch.EndTime.UTC(),
 			DurationSec:        ch.DurationSec,
 			SizeBytes:          ch.SizeBytes,
-			SpriteBlobKey:      ch.SpriteBlobKey,
+			SpriteFile:         ch.SpriteFile,
+			SpriteRev:          ch.SpriteRev,
+			Live:               ch.Live,
 			SpriteCols:         ch.SpriteCols,
 			SpriteRows:         ch.SpriteRows,
 			SpriteTileW:        ch.SpriteTileW,
 			SpriteTileH:        ch.SpriteTileH,
 			SpriteIntervalSec:  ch.SpriteIntervalSec,
 			SpriteFrames:       ch.SpriteFrames,
-			SpriteByteLen:      ch.SpriteByteLen,
-			FrameSizes:         ch.FrameSizes,
 			WaveformPeaks:      ch.WaveformPeaks,
 			WaveformIntervalMs: ch.WaveformIntervalMs,
+		}
+	}
+	if strings.TrimSpace(hlsJSON) != "" && hlsJSON != "[]" {
+		var gens []HLSGeneration
+		if err := json.Unmarshal([]byte(hlsJSON), &gens); err == nil {
+			for i := range gens {
+				gens[i].StartTime = gens[i].StartTime.UTC()
+			}
+			tl.HLSGenerations = gens
 		}
 	}
 	if strings.TrimSpace(annJSON) != "" && annJSON != "[]" {
@@ -1463,7 +1481,7 @@ FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &ch
 
 const clipSelectCols = `id, arcade_slug, cab_id, cab_name, user_sub, title,
 	start_time, end_time, duration_sec, size_bytes, bytes_uploaded,
-	status, status_detail, video_blob_key, error_message, auto_saved, created_at, updated_at, expires_at`
+	status, status_detail, error_message, auto_saved, created_at, updated_at, expires_at`
 
 func (s *SQLiteStore) CreateClip(ctx context.Context, c Clip) error {
 	now := time.Now().UTC()
@@ -1477,10 +1495,10 @@ func (s *SQLiteStore) CreateClip(ctx context.Context, c Clip) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO clips (`+clipSelectCols+`)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.ArcadeSlug, c.CabID, c.CabName, c.UserSub, c.Title,
 		unixNanoOrZero(c.StartTime), unixNanoOrZero(c.EndTime), c.DurationSec, c.SizeBytes, c.BytesUploaded,
-		string(statusVal), c.StatusDetail, c.VideoBlobKey, c.ErrorMessage, boolToInt(c.AutoSaved),
+		string(statusVal), c.StatusDetail, c.ErrorMessage, boolToInt(c.AutoSaved),
 		unixNanoOrZero(created), unixNanoOrZero(now), unixNanoOrZero(c.ExpiresAt))
 	return err
 }
@@ -1489,11 +1507,11 @@ func (s *SQLiteStore) UpdateClip(ctx context.Context, c Clip) error {
 	res, err := s.db.ExecContext(ctx, `
 UPDATE clips SET
 	arcade_slug=?, cab_name=?, title=?, start_time=?, end_time=?, duration_sec=?,
-	size_bytes=?, bytes_uploaded=?, status=?, status_detail=?, video_blob_key=?,
+	size_bytes=?, bytes_uploaded=?, status=?, status_detail=?,
 	error_message=?, auto_saved=?, updated_at=?, expires_at=?
 WHERE id=?`,
 		c.ArcadeSlug, c.CabName, c.Title, unixNanoOrZero(c.StartTime), unixNanoOrZero(c.EndTime), c.DurationSec,
-		c.SizeBytes, c.BytesUploaded, string(c.Status), c.StatusDetail, c.VideoBlobKey,
+		c.SizeBytes, c.BytesUploaded, string(c.Status), c.StatusDetail,
 		c.ErrorMessage, boolToInt(c.AutoSaved), unixNanoOrZero(time.Now().UTC()), unixNanoOrZero(c.ExpiresAt), c.ID)
 	if err != nil {
 		return err
@@ -1829,12 +1847,12 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 	var (
 		c                                                  Cab
 		obsSourcesJSON                                     string
-		autoSaveDisabled, tunnelEnabled                    int
+		autoSaveDisabled, lowBitratePreview                int
 		obsConn, recAct, splitSup                          int
 		lastSeen, activeUntil, lastSplit, created, updated int64
 	)
 	err := sc.Scan(
-		&c.ID, &c.ArcadeSlug, &c.Name, &c.GameType, &c.OBSCaptureSource, &obsSourcesJSON, &autoSaveDisabled, &tunnelEnabled, &c.DaemonTokenHash,
+		&c.ID, &c.ArcadeSlug, &c.Name, &c.GameType, &c.OBSCaptureSource, &obsSourcesJSON, &autoSaveDisabled, &lowBitratePreview, &c.DaemonTokenHash,
 		&obsConn, &recAct, &splitSup, &c.RecordingError,
 		&c.DVRRetentionHours, &c.DVRChunkCount, &c.DVRSpanSec,
 		&c.OBSVersion, &c.DaemonVersion, &lastSeen, &activeUntil, &lastSplit, &created, &updated,
@@ -1849,7 +1867,7 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 		_ = json.Unmarshal([]byte(obsSourcesJSON), &c.OBSSources)
 	}
 	c.AutoSaveDisabled = autoSaveDisabled != 0
-	c.TunnelEnabled = tunnelEnabled != 0
+	c.LowBitratePreview = lowBitratePreview != 0
 	c.OBSConnected = obsConn != 0
 	c.RecordingActive = recAct != 0
 	c.SplitSupported = splitSup != 0
@@ -1891,7 +1909,7 @@ func scanSQLiteClip(sc rowScanner) (Clip, error) {
 	err := sc.Scan(
 		&c.ID, &c.ArcadeSlug, &c.CabID, &c.CabName, &c.UserSub, &c.Title,
 		&start, &end, &c.DurationSec, &c.SizeBytes, &c.BytesUploaded,
-		&status, &c.StatusDetail, &c.VideoBlobKey, &c.ErrorMessage, &autoSaved, &created, &updated, &expires,
+		&status, &c.StatusDetail, &c.ErrorMessage, &autoSaved, &created, &updated, &expires,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Clip{}, ErrNotFound

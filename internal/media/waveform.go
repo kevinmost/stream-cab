@@ -203,6 +203,53 @@ func (m *DVRManager) EnsureWaveform(ctx context.Context, chunk DVRChunk) (Wavefo
 	}, nil
 }
 
+// GenerateLiveWaveform extracts quantized audio waveform peaks from an actively growing
+// recording file without reading or writing a persistent chunk cache file.
+func (m *DVRManager) GenerateLiveWaveform(ctx context.Context, srcPath string) (WaveformResult, error) {
+	ffmpegBin, err := exec.LookPath(m.ffmpegPath)
+	if err != nil {
+		return WaveformResult{}, fmt.Errorf("ffmpeg not available for waveform: %w", err)
+	}
+	args := []string{
+		"-hide_banner", "-loglevel", "error",
+		"-i", srcPath,
+		"-vn",
+		"-ac", "1",
+		"-ar", fmt.Sprintf("%d", WaveformSampleRate),
+		"-f", "s16le",
+		"pipe:1",
+	}
+	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return WaveformResult{}, fmt.Errorf("waveform stdout pipe: %w", err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return WaveformResult{}, fmt.Errorf("start ffmpeg waveform: %w", err)
+	}
+	peaks, readErr := ComputeWaveformPeaksFromReader(stdout, waveformSamplesPerBucket, WaveformMaxBuckets)
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		errMsg := strings.TrimSpace(stderr.String())
+		if isNoAudioStreamError(errMsg) {
+			return WaveformResult{}, nil
+		}
+		return WaveformResult{}, fmt.Errorf("ffmpeg waveform: %w (%s)", waitErr, errMsg)
+	}
+	if readErr != nil {
+		return WaveformResult{}, fmt.Errorf("read waveform PCM: %w", readErr)
+	}
+	if len(peaks) == 0 {
+		return WaveformResult{}, nil
+	}
+	return WaveformResult{
+		PeaksBase64: base64.StdEncoding.EncodeToString(peaks),
+		IntervalMs:  WaveformIntervalMs,
+	}, nil
+}
+
 func readWaveformCache(path string) (WaveformResult, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {

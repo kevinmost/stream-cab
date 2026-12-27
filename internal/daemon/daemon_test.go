@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -425,7 +424,7 @@ func TestPollOncePropagatesOBSConfigDrift(t *testing.T) {
 	}
 }
 
-func TestSyncDVRDirectPresignAndTimelineManifest(t *testing.T) {
+func TestSyncDVRLocalSpriteAndTimelineManifest(t *testing.T) {
 	dvr, dvrDir, _, spritesDir := newTestDVR(t, "")
 	mod := time.Now().Add(-10 * time.Minute).UTC().Truncate(time.Second)
 	chunkPath := writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("mkv-bytes"), mod)
@@ -434,46 +433,16 @@ func TestSyncDVRDirectPresignAndTimelineManifest(t *testing.T) {
 		t.Fatalf("ListChunks = %v, err=%v", chunks, err)
 	}
 	chunk := chunks[0]
-	spriteData := []byte("fake-sprite-jpeg-bytes")
-	if err := os.WriteFile(filepath.Join(spritesDir, chunk.ID+".jpg"), spriteData, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(spritesDir, chunk.ID+".jpg"), []byte("fake-sprite-jpeg"), 0o644); err != nil {
 		t.Fatalf("write sprite: %v", err)
 	}
 
 	var (
-		mu             sync.Mutex
-		presignCalls   int
-		spritePutCount int
-		spritePutAuth  string
-		spritePutCT    string
-		spritePutBody  []byte
-		timelines      []map[string]any
+		mu        sync.Mutex
+		timelines []map[string]any
 	)
-	storageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		spritePutCount++
-		spritePutAuth = r.Header.Get("Authorization")
-		spritePutCT = r.Header.Get("Content-Type")
-		spritePutBody = body
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer storageSrv.Close()
-
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/daemon/v1/dvr/chunks/" + chunk.ID + "/presign":
-			mu.Lock()
-			presignCalls++
-			mu.Unlock()
-			if r.Header.Get("Authorization") != "Bearer cab-secret" {
-				t.Errorf("presign missing bearer auth")
-			}
-			_ = json.NewEncoder(w).Encode(spritePresignResponse{
-				DirectUpload:  true,
-				SpritePutURL:  storageSrv.URL + "/arcade/cab/sprites/" + chunk.ID + ".jpg",
-				SpriteBlobKey: "arcade/cab/sprites/" + chunk.ID + ".jpg",
-			})
 		case "/daemon/v1/dvr/timeline":
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -497,18 +466,9 @@ func TestSyncDVRDirectPresignAndTimelineManifest(t *testing.T) {
 		HTTPClient: apiSrv.Client(),
 	}, newFakeOBS(obs.Status{Connected: true, RecordingActive: true}), dvr, nil)
 
-	// First sync uploads sprite and posts timeline manifest.
 	d.SyncDVR(context.Background())
 
 	mu.Lock()
-	if presignCalls != 1 || spritePutCount != 1 {
-		mu.Unlock()
-		t.Fatalf("presignCalls=%d spritePutCount=%d, want 1/1", presignCalls, spritePutCount)
-	}
-	if spritePutAuth != "" || spritePutCT != "image/jpeg" || !bytes.Equal(spritePutBody, spriteData) {
-		mu.Unlock()
-		t.Fatalf("unexpected direct sprite PUT: auth=%q ct=%q body=%q", spritePutAuth, spritePutCT, spritePutBody)
-	}
 	if len(timelines) != 1 {
 		mu.Unlock()
 		t.Fatalf("timeline posts = %d, want 1", len(timelines))
@@ -521,7 +481,7 @@ func TestSyncDVRDirectPresignAndTimelineManifest(t *testing.T) {
 	entry := rawChunks[0].(map[string]any)
 	wantKeys := []string{
 		"id", "filename", "start_time", "end_time", "duration_sec", "size_bytes",
-		"sprite_blob_key", "sprite_cols", "sprite_rows", "sprite_tile_w",
+		"sprite_file", "sprite_cols", "sprite_rows", "sprite_tile_w",
 		"sprite_tile_h", "sprite_interval_sec", "sprite_frames",
 	}
 	for _, k := range wantKeys {
@@ -530,18 +490,18 @@ func TestSyncDVRDirectPresignAndTimelineManifest(t *testing.T) {
 			t.Fatalf("timeline chunk missing key %q: %+v", k, entry)
 		}
 	}
-	if entry["sprite_blob_key"] != "arcade/cab/sprites/"+chunk.ID+".jpg" {
+	if entry["sprite_file"] != chunk.ID+".jpg" {
 		mu.Unlock()
-		t.Fatalf("sprite_blob_key = %v, want arcade/cab/sprites/%s.jpg", entry["sprite_blob_key"], chunk.ID)
+		t.Fatalf("sprite_file = %v, want %s.jpg", entry["sprite_file"], chunk.ID)
 	}
 	mu.Unlock()
 
-	// Second sync reuses cached sprite metadata without re-uploading.
+	// Second sync reuses cached sprite metadata.
 	d.SyncDVR(context.Background())
 	mu.Lock()
-	if presignCalls != 1 || spritePutCount != 1 || len(timelines) != 2 {
+	if len(timelines) != 2 {
 		mu.Unlock()
-		t.Fatalf("second sync should reuse sprite cache: presign=%d put=%d timelines=%d", presignCalls, spritePutCount, len(timelines))
+		t.Fatalf("timelines = %d, want 2", len(timelines))
 	}
 	mu.Unlock()
 
@@ -557,62 +517,51 @@ func TestSyncDVRDirectPresignAndTimelineManifest(t *testing.T) {
 	}
 }
 
-func TestSyncDVRServerSpriteFallback(t *testing.T) {
-	dvr, dvrDir, _, spritesDir := newTestDVR(t, "")
-	writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("mkv-bytes"), time.Now().Add(-5*time.Minute))
-	chunks, _ := dvr.ListChunks(context.Background(), "")
-	chunk := chunks[0]
-	spriteData := []byte("fallback-jpeg")
-	if err := os.WriteFile(filepath.Join(spritesDir, chunk.ID+".jpg"), spriteData, 0o644); err != nil {
-		t.Fatalf("write sprite: %v", err)
+func TestPackHLSGenerations(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	segs := []media.HLSSegment{
+		{Generation: "g1", MediaFile: "seg-g1-000000.m4s", StartTime: t0, DurationSec: 4.0},
+		{Generation: "g1", MediaFile: "seg-g1-000001.m4s", StartTime: t0.Add(4 * time.Second), DurationSec: 3.95},
+		// Gap in sequence splits into a new generation run.
+		{Generation: "g1", MediaFile: "seg-g1-000005.m4s", StartTime: t0.Add(20 * time.Second), DurationSec: 4.1},
+		{Generation: "g2", MediaFile: "seg-g2-000000.m4s", StartTime: t0.Add(30 * time.Second), DurationSec: 4.0},
 	}
+	gens := packHLSGenerations(segs)
+	if len(gens) != 3 {
+		t.Fatalf("len(gens) = %d, want 3: %+v", len(gens), gens)
+	}
+	if gens[0].ID != "g1" || gens[0].FirstSeq != 0 || len(gens[0].DurationsMs) != 2 || gens[0].DurationsMs[1] != 3950 {
+		t.Fatalf("gens[0] = %+v", gens[0])
+	}
+	if gens[1].ID != "g1" || gens[1].FirstSeq != 5 || len(gens[1].DurationsMs) != 1 {
+		t.Fatalf("gens[1] = %+v", gens[1])
+	}
+	if gens[2].ID != "g2" || gens[2].FirstSeq != 0 || len(gens[2].DurationsMs) != 1 {
+		t.Fatalf("gens[2] = %+v", gens[2])
+	}
+}
 
-	var (
-		fallbackPutBody []byte
-		fallbackPutAuth string
-		timelineKey     any
-	)
-	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/daemon/v1/dvr/chunks/" + chunk.ID + "/presign":
-			_ = json.NewEncoder(w).Encode(spritePresignResponse{
-				DirectUpload:  false,
-				SpriteBlobKey: "arcade/cab/sprites/" + chunk.ID + ".jpg",
-			})
-		case "/daemon/v1/dvr/chunks/" + chunk.ID + "/sprite":
-			fallbackPutAuth = r.Header.Get("Authorization")
-			fallbackPutBody, _ = io.ReadAll(r.Body)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"sprite_blob_key": "arcade/cab/sprites/" + chunk.ID + ".jpg",
-			})
-		case "/daemon/v1/dvr/timeline":
-			var body struct {
-				Chunks []map[string]any `json:"chunks"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			if len(body.Chunks) == 1 {
-				timelineKey = body.Chunks[0]["sprite_blob_key"]
-			}
-			w.WriteHeader(http.StatusOK)
-		default:
-			http.NotFound(w, r)
-		}
+func TestPollOnceStoresLowBitratePreview(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cab_id":              "cab-1",
+			"next_poll_sec":       5,
+			"low_bitrate_preview": true,
+		})
 	}))
-	defer apiSrv.Close()
+	defer srv.Close()
 
 	d := New(Config{
-		ServerURL:  apiSrv.URL,
-		CabToken:   "cab-secret",
-		HTTPClient: apiSrv.Client(),
-	}, newFakeOBS(obs.Status{Connected: true, RecordingActive: true}), dvr, nil)
+		ServerURL:  srv.URL,
+		CabToken:   "tok",
+		HTTPClient: srv.Client(),
+	}, newFakeOBS(obs.Status{}), nil, nil)
 
-	d.SyncDVR(context.Background())
-
-	if fallbackPutAuth != "Bearer cab-secret" || !bytes.Equal(fallbackPutBody, spriteData) {
-		t.Fatalf("unexpected fallback sprite PUT: auth=%q body=%q", fallbackPutAuth, fallbackPutBody)
+	if _, err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
 	}
-	if timelineKey != "arcade/cab/sprites/"+chunk.ID+".jpg" {
-		t.Fatalf("timeline sprite_blob_key = %v", timelineKey)
+	if !d.getLowBitratePreview() {
+		t.Fatal("expected lowBitratePreview=true after heartbeat")
 	}
 }
 
@@ -778,198 +727,92 @@ func TestExecuteCommandSplitNowSuccessAndFailure(t *testing.T) {
 	})
 }
 
-func TestExecuteClipSinglePresignedAndFallback(t *testing.T) {
+func TestExecuteClipReadyImmediatelyAndAutoSplitsLiveEdge(t *testing.T) {
 	payload := bytes.Repeat([]byte("0123456789abcdef"), 16) // 256 bytes
 	fakeFFmpeg := writeFakeFFmpeg(t, payload)
 
-	for _, direct := range []bool{true, false} {
-		name := "direct_single_put"
-		if !direct {
-			name = "server_blob_fallback"
-		}
-		t.Run(name, func(t *testing.T) {
-			dvr, dvrDir, _, _ := newTestDVR(t, fakeFFmpeg)
-			end := time.Now().Add(-1 * time.Minute).UTC().Truncate(time.Second)
-			writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("source"), end)
-
-			var (
-				mu           sync.Mutex
-				uploadedBody []byte
-				uploadedAuth string
-				uploadedCT   string
-				progresses   []map[string]any
-			)
-			storageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				body, _ := io.ReadAll(r.Body)
-				mu.Lock()
-				uploadedBody = body
-				uploadedAuth = r.Header.Get("Authorization")
-				uploadedCT = r.Header.Get("Content-Type")
-				mu.Unlock()
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer storageSrv.Close()
-
-			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/daemon/v1/clips/clip-1/claim":
-					_ = json.NewEncoder(w).Encode(clipClaimResponse{
-						ClipID:    "clip-1",
-						StartTime: end.Add(-30 * time.Second),
-						EndTime:   end,
-						Title:     "Test Clip",
-					})
-				case "/daemon/v1/clips/clip-1/presign":
-					if direct {
-						_ = json.NewEncoder(w).Encode(clipPresignResponse{
-							DirectUpload: true,
-							Multipart:    false,
-							PutURL:       storageSrv.URL + "/clip-1.mp4",
-							BlobKey:      "arcade/cab/clips/clip-1.mp4",
-						})
-					} else {
-						_ = json.NewEncoder(w).Encode(clipPresignResponse{
-							DirectUpload: false,
-							BlobKey:      "arcade/cab/clips/clip-1.mp4",
-						})
-					}
-				case "/daemon/v1/clips/clip-1/blob":
-					body, _ := io.ReadAll(r.Body)
-					mu.Lock()
-					uploadedBody = body
-					uploadedAuth = r.Header.Get("Authorization")
-					uploadedCT = r.Header.Get("Content-Type")
-					mu.Unlock()
-					_ = json.NewEncoder(w).Encode(map[string]string{
-						"video_blob_key": "arcade/cab/clips/clip-1.mp4",
-					})
-				case "/daemon/v1/clips/clip-1/progress":
-					var p map[string]any
-					_ = json.NewDecoder(r.Body).Decode(&p)
-					mu.Lock()
-					progresses = append(progresses, p)
-					mu.Unlock()
-					w.WriteHeader(http.StatusOK)
-				default:
-					t.Errorf("unexpected path: %s", r.URL.Path)
-					http.NotFound(w, r)
-				}
-			}))
-			defer apiSrv.Close()
-
-			d := New(Config{
-				ServerURL:  apiSrv.URL,
-				CabToken:   "cab-secret",
-				HTTPClient: apiSrv.Client(),
-			}, newFakeOBS(obs.Status{Connected: true, RecordingActive: true}), dvr, nil)
-
-			d.executeClip(context.Background(), cloudstore.Clip{ID: "clip-1"})
-
-			mu.Lock()
-			defer mu.Unlock()
-			if !bytes.Equal(uploadedBody, payload) {
-				t.Fatalf("uploaded body mismatch: got %d bytes, want %d bytes", len(uploadedBody), len(payload))
-			}
-			if uploadedCT != "video/mp4" {
-				t.Fatalf("Content-Type = %q, want video/mp4", uploadedCT)
-			}
-			if direct && uploadedAuth != "" {
-				t.Fatalf("direct PUT must omit Authorization header, got %q", uploadedAuth)
-			}
-			if !direct && uploadedAuth != "Bearer cab-secret" {
-				t.Fatalf("blob fallback PUT auth = %q, want Bearer cab-secret", uploadedAuth)
-			}
-			last := progresses[len(progresses)-1]
-			if last["status"] != "ready" || last["video_blob_key"] != "arcade/cab/clips/clip-1.mp4" {
-				t.Fatalf("final progress = %+v", last)
-			}
-			if int64(last["size_bytes"].(float64)) != int64(len(payload)) || int64(last["bytes_uploaded"].(float64)) != int64(len(payload)) {
-				t.Fatalf("final byte counts = %+v", last)
-			}
-		})
-	}
-}
-
-func TestExecuteClipMultipartCompleteAndAbort(t *testing.T) {
-	payload := make([]byte, 250)
-	for i := range payload {
-		payload[i] = byte(i % 251)
-	}
-	fakeFFmpeg := writeFakeFFmpeg(t, payload)
-
-	t.Run("retries_and_completes", func(t *testing.T) {
-		dvr, dvrDir, _, _ := newTestDVR(t, fakeFFmpeg)
+	t.Run("finalized_chunk_no_split_no_upload", func(t *testing.T) {
+		dvr, dvrDir, clipsDir, _ := newTestDVR(t, fakeFFmpeg)
 		end := time.Now().Add(-1 * time.Minute).UTC().Truncate(time.Second)
 		writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("source"), end)
 
 		var (
-			mu           sync.Mutex
-			partData     = map[int][]byte{}
-			partAttempts = map[int]int{}
-			completeReq  struct {
-				UploadID string                     `json:"upload_id"`
-				BlobKey  string                     `json:"blob_key"`
-				Parts    []cloudstore.CompletedPart `json:"parts"`
-			}
-			abortCalled bool
-			finalStatus string
+			mu         sync.Mutex
+			progresses []map[string]any
 		)
-		storageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			partNum, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/part/"))
-			body, _ := io.ReadAll(r.Body)
-			if r.Header.Get("Authorization") != "" {
-				t.Errorf("multipart part PUT must not include Authorization header")
-			}
-			mu.Lock()
-			partAttempts[partNum]++
-			attempt := partAttempts[partNum]
-			if partNum == 2 && attempt == 1 {
-				mu.Unlock()
-				http.Error(w, "transient error", http.StatusInternalServerError)
-				return
-			}
-			partData[partNum] = body
-			mu.Unlock()
-			w.Header().Set("ETag", fmt.Sprintf(`"etag-%d"`, partNum))
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer storageSrv.Close()
-
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/daemon/v1/clips/clip-mp/claim":
+			case "/daemon/v1/clips/clip-1/claim":
 				_ = json.NewEncoder(w).Encode(clipClaimResponse{
-					ClipID:    "clip-mp",
+					ClipID:    "clip-1",
 					StartTime: end.Add(-30 * time.Second),
 					EndTime:   end,
+					Title:     "Test Clip",
 				})
-			case "/daemon/v1/clips/clip-mp/presign":
-				_ = json.NewEncoder(w).Encode(clipPresignResponse{
-					DirectUpload: true,
-					Multipart:    true,
-					UploadID:     "up-123",
-					BlobKey:      "arcade/cab/clips/clip-mp.mp4",
-					PartSize:     100,
-					PartURLs: []string{
-						storageSrv.URL + "/part/1",
-						storageSrv.URL + "/part/2",
-						storageSrv.URL + "/part/3",
-					},
-				})
-			case "/daemon/v1/clips/clip-mp/complete-multipart":
-				_ = json.NewDecoder(r.Body).Decode(&completeReq)
-				w.WriteHeader(http.StatusOK)
-			case "/daemon/v1/clips/clip-mp/abort-multipart":
-				mu.Lock()
-				abortCalled = true
-				mu.Unlock()
-				w.WriteHeader(http.StatusOK)
-			case "/daemon/v1/clips/clip-mp/progress":
+			case "/daemon/v1/clips/clip-1/progress":
 				var p map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&p)
 				mu.Lock()
-				finalStatus, _ = p["status"].(string)
+				progresses = append(progresses, p)
 				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			default:
+				t.Errorf("unexpected path (uploads should be removed): %s", r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		defer apiSrv.Close()
+
+		obsMock := newFakeOBS(obs.Status{Connected: true, RecordingActive: true})
+		d := New(Config{
+			ServerURL:  apiSrv.URL,
+			CabToken:   "cab-secret",
+			HTTPClient: apiSrv.Client(),
+		}, obsMock, dvr, nil)
+
+		d.executeClip(context.Background(), cloudstore.Clip{ID: "clip-1"})
+
+		if obsMock.SplitCalls() != 0 {
+			t.Fatalf("SplitCalls = %d, want 0 when clip fits finalized chunks", obsMock.SplitCalls())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(progresses) != 2 {
+			t.Fatalf("progresses = %+v, want extracting then ready", progresses)
+		}
+		if progresses[0]["status"] != "extracting" || progresses[1]["status"] != "ready" {
+			t.Fatalf("progresses = %+v", progresses)
+		}
+		if int64(progresses[1]["size_bytes"].(float64)) != int64(len(payload)) {
+			t.Fatalf("size_bytes = %v, want %d", progresses[1]["size_bytes"], len(payload))
+		}
+		gotClip, err := os.ReadFile(filepath.Join(clipsDir, "clip-1.mp4"))
+		if err != nil || !bytes.Equal(gotClip, payload) {
+			t.Fatalf("extracted clip file mismatch: err=%v len=%d", err, len(gotClip))
+		}
+	})
+
+	t.Run("live_edge_triggers_auto_split", func(t *testing.T) {
+		dvr, dvrDir, _, _ := newTestDVR(t, fakeFFmpeg)
+		oldEnd := time.Now().Add(-5 * time.Minute).UTC().Truncate(time.Second)
+		writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("old"), oldEnd)
+		nowEnd := time.Now().UTC().Truncate(time.Second)
+		writeFakeChunk(t, dvrDir, "2026-12-22 10-05-00.mkv", []byte("live"), nowEnd)
+
+		var finalStatus string
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/daemon/v1/clips/clip-live/claim":
+				_ = json.NewEncoder(w).Encode(clipClaimResponse{
+					ClipID:    "clip-live",
+					StartTime: nowEnd.Add(-20 * time.Second),
+					EndTime:   nowEnd,
+					Title:     "Live Edge Clip",
+				})
+			case "/daemon/v1/clips/clip-live/progress":
+				var p map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&p)
+				finalStatus, _ = p["status"].(string)
 				w.WriteHeader(http.StatusOK)
 			default:
 				http.NotFound(w, r)
@@ -977,132 +820,43 @@ func TestExecuteClipMultipartCompleteAndAbort(t *testing.T) {
 		}))
 		defer apiSrv.Close()
 
+		obsMock := newFakeOBS(obs.Status{
+			Connected:         true,
+			RecordingActive:   true,
+			CurrentRecordPath: filepath.Join(dvrDir, "2026-12-22 10-05-00.mkv"),
+		})
+		// When SplitRecordFile runs, simulate OBS moving on to a new active path.
+		obsMock.splitPath = filepath.Join(dvrDir, "2026-12-22 10-05-00.mkv")
 		d := New(Config{
 			ServerURL:  apiSrv.URL,
 			CabToken:   "cab-secret",
 			HTTPClient: apiSrv.Client(),
-		}, newFakeOBS(obs.Status{Connected: true, RecordingActive: true}), dvr, nil)
-		d.multipartRetryBackoff = time.Millisecond
+		}, &splitAdvancingOBS{fakeOBS: obsMock, nextPath: filepath.Join(dvrDir, "2026-12-22 10-05-01.mkv")}, dvr, nil)
 
-		d.executeClip(context.Background(), cloudstore.Clip{ID: "clip-mp"})
+		d.executeClip(context.Background(), cloudstore.Clip{ID: "clip-live"})
 
-		mu.Lock()
-		defer mu.Unlock()
-		if abortCalled {
-			t.Fatal("abort-multipart must not be called on success")
-		}
-		if partAttempts[2] != 2 {
-			t.Fatalf("part 2 attempts = %d, want 2 (retry once)", partAttempts[2])
-		}
-		reassembled := append(append(append([]byte(nil), partData[1]...), partData[2]...), partData[3]...)
-		if !bytes.Equal(reassembled, payload) {
-			t.Fatalf("reassembled multipart bytes mismatch: got %d bytes, want %d bytes", len(reassembled), len(payload))
-		}
-		if completeReq.UploadID != "up-123" || completeReq.BlobKey != "arcade/cab/clips/clip-mp.mp4" {
-			t.Fatalf("complete request header fields = %+v", completeReq)
-		}
-		if len(completeReq.Parts) != 3 ||
-			completeReq.Parts[0] != (cloudstore.CompletedPart{PartNumber: 1, ETag: `"etag-1"`}) ||
-			completeReq.Parts[1] != (cloudstore.CompletedPart{PartNumber: 2, ETag: `"etag-2"`}) ||
-			completeReq.Parts[2] != (cloudstore.CompletedPart{PartNumber: 3, ETag: `"etag-3"`}) {
-			t.Fatalf("complete parts = %+v", completeReq.Parts)
+		if obsMock.SplitCalls() != 1 {
+			t.Fatalf("SplitCalls = %d, want 1 for live-edge clip", obsMock.SplitCalls())
 		}
 		if finalStatus != "ready" {
-			t.Fatalf("final status = %q, want ready", finalStatus)
+			t.Fatalf("finalStatus = %q, want ready", finalStatus)
 		}
 	})
+}
 
-	t.Run("aborts_on_part_error", func(t *testing.T) {
-		dvr, dvrDir, _, _ := newTestDVR(t, fakeFFmpeg)
-		end := time.Now().Add(-1 * time.Minute).UTC().Truncate(time.Second)
-		writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("source"), end)
+type splitAdvancingOBS struct {
+	*fakeOBS
+	nextPath string
+}
 
-		var (
-			mu             sync.Mutex
-			part2Attempts  int
-			completeCalled bool
-			abortBody      map[string]any
-			finalStatus    string
-		)
-		storageSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/part/2" {
-				mu.Lock()
-				part2Attempts++
-				mu.Unlock()
-				http.Error(w, "boom", http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("ETag", `"etag-1"`)
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer storageSrv.Close()
-
-		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/daemon/v1/clips/clip-abort/claim":
-				_ = json.NewEncoder(w).Encode(clipClaimResponse{
-					ClipID:    "clip-abort",
-					StartTime: end.Add(-30 * time.Second),
-					EndTime:   end,
-				})
-			case "/daemon/v1/clips/clip-abort/presign":
-				_ = json.NewEncoder(w).Encode(clipPresignResponse{
-					DirectUpload: true,
-					Multipart:    true,
-					UploadID:     "up-abort",
-					BlobKey:      "arcade/cab/clips/clip-abort.mp4",
-					PartSize:     100,
-					PartURLs: []string{
-						storageSrv.URL + "/part/1",
-						storageSrv.URL + "/part/2",
-						storageSrv.URL + "/part/3",
-					},
-				})
-			case "/daemon/v1/clips/clip-abort/complete-multipart":
-				mu.Lock()
-				completeCalled = true
-				mu.Unlock()
-				w.WriteHeader(http.StatusOK)
-			case "/daemon/v1/clips/clip-abort/abort-multipart":
-				_ = json.NewDecoder(r.Body).Decode(&abortBody)
-				w.WriteHeader(http.StatusOK)
-			case "/daemon/v1/clips/clip-abort/progress":
-				var p map[string]any
-				_ = json.NewDecoder(r.Body).Decode(&p)
-				mu.Lock()
-				finalStatus, _ = p["status"].(string)
-				mu.Unlock()
-				w.WriteHeader(http.StatusOK)
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer apiSrv.Close()
-
-		d := New(Config{
-			ServerURL:  apiSrv.URL,
-			CabToken:   "cab-secret",
-			HTTPClient: apiSrv.Client(),
-		}, newFakeOBS(obs.Status{Connected: true, RecordingActive: true}), dvr, nil)
-		d.multipartRetryBackoff = time.Millisecond
-
-		d.executeClip(context.Background(), cloudstore.Clip{ID: "clip-abort"})
-
-		mu.Lock()
-		defer mu.Unlock()
-		if part2Attempts != 3 {
-			t.Fatalf("part 2 attempts = %d, want 3", part2Attempts)
-		}
-		if completeCalled {
-			t.Fatal("complete-multipart must not be called when a part fails")
-		}
-		if abortBody["upload_id"] != "up-abort" || abortBody["blob_key"] != "arcade/cab/clips/clip-abort.mp4" {
-			t.Fatalf("abort body = %+v", abortBody)
-		}
-		if finalStatus != "failed" {
-			t.Fatalf("final status = %q, want failed", finalStatus)
-		}
-	})
+func (s *splitAdvancingOBS) SplitRecordFile(ctx context.Context) (string, error) {
+	closed, err := s.fakeOBS.SplitRecordFile(ctx)
+	if err == nil {
+		st := s.fakeOBS.Status()
+		st.CurrentRecordPath = s.nextPath
+		s.fakeOBS.SetStatus(st)
+	}
+	return closed, err
 }
 
 func TestExecuteJobUploadsExtractedClipToYouTube(t *testing.T) {

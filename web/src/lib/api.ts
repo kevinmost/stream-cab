@@ -175,10 +175,9 @@ export function createArcadeAPI(slug: string) {
       });
     },
 
-    getTimeline(cabID: string, opts?: { autoFlush?: boolean }): Promise<CabTimelineResponse> {
-      const qs = opts?.autoFlush ? "?auto_flush=1" : "";
+    getTimeline(cabID: string): Promise<CabTimelineResponse> {
       return fetchJSON<CabTimelineResponse>(
-        `${base}/cabs/${encodeURIComponent(cabID)}/dvr/timeline${qs}`,
+        `${base}/cabs/${encodeURIComponent(cabID)}/dvr/timeline`,
       );
     },
 

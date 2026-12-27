@@ -12,15 +12,15 @@ function PrivacyPage() {
       <BrandHeader title="Privacy Policy" subtitle="Stream Cab" href="/" />
 
       <article className="space-y-6 rounded-2xl border border-border bg-surface p-6 text-sm leading-relaxed text-muted shadow-xl shadow-black/25 sm:p-8">
-        <p className="text-xs text-subtle">Last updated: December 23, 2026</p>
+        <p className="text-xs text-subtle">Last updated: December 26, 2026</p>
 
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">What Stream Cab does</h2>
           <p>
-            Stream Cab lets approved arcade players scrub 5-second storyboard sprite sheets and
-            audio waveform previews from a cabinet&apos;s rolling continuous DVR buffer, extract
-            private 24-hour MP4 clips to preview or download, and optionally upload a chosen clip directly from the arcade
-            capture PC to their own YouTube channel as an{" "}
+            Stream Cab lets approved arcade players watch live DVR video previews, scrub 5-second
+            filmstrip thumbnails and audio waveforms from a cabinet&apos;s rolling continuous DVR
+            buffer, extract private 24-hour MP4 clips to preview or download, and optionally upload
+            a chosen clip directly from the arcade capture PC to their own YouTube channel as an{" "}
             <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-xs text-ink">unlisted</code>{" "}
             video.
           </p>
@@ -140,12 +140,11 @@ function PrivacyPage() {
             is sent to the capture PC so it can stream your extracted MP4 directly to YouTube.
           </p>
           <p>
-            5-second timeline JPEG sprite sheets and private extracted MP4 clips are stored in{" "}
-            <strong className="font-semibold text-ink">Cloudflare R2</strong> with automatic{" "}
-            <strong className="font-semibold text-ink">24-hour expiration</strong>. Private clips
-            are accessible only to the session that extracted them via short-lived signed URLs.
-            Full continuous MKV recordings remain on the participating arcade&apos;s local capture
-            PC (default 6-hour rolling retention).
+            Live DVR preview segments, 5-second filmstrip thumbnails, and private extracted MP4
+            clips remain stored locally on the participating arcade&apos;s capture PC (default
+            6-hour rolling DVR retention and 24-hour clip expiration) and are streamed on demand
+            through an encrypted outbound tunnel and a bounded temporary relay cache on the Stream
+            Cab server. Private clips are accessible only to the session that extracted them.
           </p>
           <p>
             Opaque account identifiers, invite codes, per-arcade display names and admin lists,

@@ -12,7 +12,7 @@ function TermsPage() {
       <BrandHeader title="Terms of Service" subtitle="Stream Cab" href="/" />
 
       <article className="space-y-6 rounded-2xl border border-border bg-surface p-6 text-sm leading-relaxed text-muted shadow-xl shadow-black/25 sm:p-8">
-        <p className="text-xs text-subtle">Last updated: December 23, 2026</p>
+        <p className="text-xs text-subtle">Last updated: December 26, 2026</p>
 
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">
@@ -20,10 +20,11 @@ function TermsPage() {
           </h2>
           <p>
             By accessing or using Stream Cab, you agree to these Terms of Service. Stream Cab
-            provides an unlisted web interface that lets approved arcade players scrub 5-second
-            storyboard sprite sheets and audio waveforms from a cabinet&apos;s continuous DVR buffer,
-            extract private 24-hour MP4 clips to preview or download, and optionally upload selected
-            clips directly from participating arcade capture PCs to their own YouTube channels.
+            provides an unlisted web interface that lets approved arcade players watch live DVR
+            video previews, scrub filmstrip thumbnails and audio waveforms from a cabinet&apos;s
+            continuous DVR buffer, extract private 24-hour MP4 clips to preview or download, and
+            optionally upload selected clips directly from participating arcade capture PCs to their
+            own YouTube channels.
           </p>
         </section>
 
@@ -81,11 +82,12 @@ function TermsPage() {
             Stream Cab relies on third-party infrastructure providers including Google Cloud
             Firestore (for opaque account identifiers, invite codes, arcades and arcade admin lists,
             per-arcade display names, per-cabinet memberships, timeline manifests including audio
-            waveform peaks, clip/job metadata, and encrypted optional OAuth refresh tokens),
-            Cloudflare R2 (for temporary 24-hour 5-second sprite sheets and private extracted MP4
-            clips), and YouTube API Services (optional uploads directly from the arcade capture PC).
-            Stream Cab does not control the availability, policies, or quotas of those third-party
-            services.
+            waveform peaks, clip/job metadata, and encrypted optional OAuth refresh tokens), the
+            Stream Cab relay server&apos;s temporary disk cache (for on-demand live DVR segments,
+            filmstrip thumbnails, and private clips streamed from the participating arcade&apos;s
+            capture PC), and YouTube API Services (optional uploads directly from the arcade capture
+            PC). Stream Cab does not control the availability, policies, or quotas of those
+            third-party services.
           </p>
         </section>
 

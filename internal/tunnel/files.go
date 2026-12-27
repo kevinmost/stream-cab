@@ -13,6 +13,7 @@ const (
 	RootDVR     = "dvr"
 	RootClips   = "clips"
 	RootSprites = "sprites"
+	RootHLS     = "hls"
 )
 
 // Root is one flat, read-only directory exposed to the server.

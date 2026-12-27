@@ -54,6 +54,7 @@ type DVRManager struct {
 	retention     time.Duration
 	clipsDir      string
 	spritesDir    string
+	hlsDir        string
 	tempDir       string
 	trackFile     string
 	ffmpegPath    string
@@ -79,12 +80,17 @@ func NewDVRManager(configuredDir string, retention time.Duration, clipsDir, spri
 	if logger == nil {
 		logger = slog.Default()
 	}
+	hlsDir := ""
+	if spritesDir != "" {
+		hlsDir = filepath.Join(filepath.Dir(spritesDir), "hls")
+	}
 	m := &DVRManager{
 		configuredDir: configuredDir,
 		dedicatedDir:  configuredDir != "",
 		retention:     retention,
 		clipsDir:      clipsDir,
 		spritesDir:    spritesDir,
+		hlsDir:        hlsDir,
 		tempDir:       tempDir,
 		trackFile:     trackFile,
 		ffmpegPath:    ffmpegPath,
@@ -132,6 +138,50 @@ func (m *DVRManager) ClipsDir() string {
 // SpritesDir returns the local directory where cached JPEG storyboard sprite sheets are stored.
 func (m *DVRManager) SpritesDir() string {
 	return m.spritesDir
+}
+
+// HLSDir returns the local directory where fMP4/HLS segments and init files are stored.
+func (m *DVRManager) HLSDir() string {
+	return m.hlsDir
+}
+
+// SetHLSDir overrides the local HLS segment directory.
+func (m *DVRManager) SetHLSDir(dir string) {
+	m.hlsDir = strings.TrimSpace(dir)
+}
+
+// ActiveChunk inspects the actively recording OBS file (if present and non-empty) and returns a
+// snapshot DVRChunk for live-edge filmstrip/waveform updates.
+func (m *DVRManager) ActiveChunk(activePath string, startTime time.Time) (DVRChunk, bool) {
+	activePath = strings.TrimSpace(activePath)
+	if activePath == "" {
+		return DVRChunk{}, false
+	}
+	info, err := os.Stat(activePath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+		return DVRChunk{}, false
+	}
+	endTime := info.ModTime().UTC()
+	if endTime.IsZero() {
+		endTime = time.Now().UTC()
+	}
+	if startTime.IsZero() || startTime.After(endTime) {
+		startTime = endTime
+	}
+	dur := endTime.Sub(startTime).Seconds()
+	if dur < 1 {
+		dur = 1
+	}
+	name := filepath.Base(activePath)
+	return DVRChunk{
+		ID:          "live-" + chunkID(name, 0, startTime.Truncate(time.Second)),
+		Path:        activePath,
+		Filename:    name,
+		SizeBytes:   info.Size(),
+		DurationSec: dur,
+		StartTime:   startTime.UTC(),
+		EndTime:     endTime,
+	}, true
 }
 
 // TrackChunk records path as a daemon-observed recording chunk eligible for retention pruning
@@ -539,6 +589,7 @@ func (m *DVRManager) PruneCaches(maxClipAge time.Duration) {
 	pruneMatchingFiles(m.spritesDir, now.Add(-(m.retention + 2*time.Hour)), func(name string) bool {
 		lower := strings.ToLower(name)
 		return strings.HasSuffix(lower, ".jpg") ||
+			strings.HasSuffix(lower, ".jpg.json") ||
 			strings.HasSuffix(lower, ".wave") ||
 			strings.HasSuffix(lower, ".pack") ||
 			strings.HasSuffix(lower, ".pack.json")

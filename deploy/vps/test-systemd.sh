@@ -120,9 +120,6 @@ PUBLIC_BASE_URL=https://${HOST}
 GOOGLE_CLIENT_ID=test-client-id
 GOOGLE_CLIENT_SECRET=test-client-secret
 ENCRYPTION_KEY_HEX=${KEY_HEX}
-R2_ACCOUNT_ID=test-account
-R2_ACCESS_KEY_ID=test-access-key
-R2_SECRET_ACCESS_KEY=test-secret-key
 ${ENV_EXTRA}
 EOF
   )
@@ -160,7 +157,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         local = self.headers.get("Host", "").startswith("127.0.0.1")
-        health = {"version": "$2" if local else "$3", "oauth_configured": True, "r2_configured": True}
+        health = {"version": "$2" if local else "$3", "oauth_configured": True}
         body = json.dumps(health, separators=(",", ":")).encode()
         self.send_response(200 if self.path == "/healthz" else 404)
         self.send_header("Content-Length", str(len(body)))

@@ -407,13 +407,12 @@ healthz_matches() { # expected version, curl arguments...
 import json, sys
 health = json.load(sys.stdin)
 ok = (health.get("version") == sys.argv[1]
-      and health.get("oauth_configured") is True
-      and health.get("r2_configured") is True)
+      and health.get("oauth_configured") is True)
 sys.exit(0 if ok else 1)' "${expected}"
 }
 
 check_local() { # version
-  LAST_FAILURE="http://127.0.0.1:8080/healthz did not report the expected version with OAuth and R2 configured"
+  LAST_FAILURE="http://127.0.0.1:8080/healthz did not report the expected version with OAuth configured"
   healthz_matches "$1" http://127.0.0.1:8080/healthz 2>/dev/null || return 1
   # An unused, valid, non-reserved slug: the server must read the store to answer 404.
   local code

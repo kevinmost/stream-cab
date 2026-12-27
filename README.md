@@ -1,6 +1,6 @@
 # Stream Cab
 
-A privacy-first, multi-tenant arcade DVR and clip uploader for rhythm-game and arcade communities. Arcade PCs record continuously to local `.mkv` chunks, players scrub a 6-hour timeline of 5-second sprite sheets from their phone, extract any range into a private 24-hour MP4 clip, and optionally send it straight to their personal YouTube channel as an unlisted video—with **zero Google PII** collected (`openid` only; no email, name, or profile photo requested) and zero OAuth secrets on the arcade PC.
+A privacy-first, multi-tenant arcade DVR and clip uploader for rhythm-game and arcade communities. Arcade PCs record continuously to local `.mkv` chunks and live 4-second HLS segments, players watch and scrub a 6-hour live DVR timeline directly from their phone over the cab's outbound tunnel, extract any range into a private 24-hour MP4 clip, and optionally send it straight to their personal YouTube channel as an unlisted video—with **zero Google PII** collected (`openid` only; no email, name, or profile photo requested) and zero OAuth secrets on the arcade PC.
 
 See [DESIGN.md](DESIGN.md) for architecture details and [docs/self-hosting.md](docs/self-hosting.md) to run your own instance.
 
@@ -13,8 +13,8 @@ See [DESIGN.md](DESIGN.md) for architecture details and [docs/self-hosting.md](d
 
 ## See It In Action
 
-### 1. Scrub the 6-Hour DVR Timeline & Extract a Clip
-Zoom into the mirrored audio waveform and thumbnail filmstrip, scrub with crisp 720p previews, tighten your Start/End range, and extract a lossless private MP4 clip directly from the cabinet PC.
+### 1. Watch & Scrub the 6-Hour Live DVR Timeline & Extract a Clip
+Play live DVR video directly from the cabinet PC, zoom into the mirrored audio waveform and filmstrip, tighten your Start/End range, and extract a lossless private MP4 clip.
 
 ![DVR timeline scrubbing and clip extraction](docs/demos/dvr-scrub-extract.webp)
 
@@ -38,29 +38,31 @@ Player's Phone ──HTTPS──▶ Stream Cab Server — Ubuntu VPS + Caddy + s
                             │  • openid + optional youtube.upload (zero Google PII)
                             │  • Firestore: opaque sub, invites, memberships,
                             │    timelines, clips & upload jobs (SQLite locally)
-                            │  • Cloudflare R2 (24h auto-expire): packed 720p
-                            │    preview frames, filmstrips & private MP4 clips
+                            │  • Bounded 4 GB LRU disk cache + singleflight coalescing:
+                            │    relays live HLS segments, 240×136 filmstrips & private MP4 clips
                             ▲
-                            │ outbound HTTPS only (adaptive polling + persistent WebSocket tunnel; no port forwarding)
+                            │ outbound HTTPS only (adaptive polling + always-on WebSocket tunnel; no port forwarding)
                             │
 Windows OBS PC (stream-cab-daemon.exe)
    ├─ Windows DPAPI vault: cab_token + obs_ws_password (no OAuth secrets on disk)
-   ├─ Continuous .mkv recording + automatic file splitting + 6h SSD retention
-   ├─ Single-pass 720p preview frames + 240×136 filmstrip pack uploaded to R2
-   ├─ Lossless multi-chunk ffmpeg concat for requested Start/End clip ranges
-   ├─ Multipart R2 clip upload + optional direct resumable YouTube upload
+   ├─ Continuous .mkv recording + live fMP4/HLS segmenting (~4s segments, 6h SSD retention)
+   ├─ Optional per-cab 720p30 (~2 Mbps) low-bandwidth preview toggle (clips stay full quality)
+   ├─ Compact 240×136 filmstrip & audio waveform peaks updated near the live edge
+   ├─ Lossless multi-chunk ffmpeg concat (auto-splits active .mkv for live-edge clips)
+   ├─ Serves HLS segments, filmstrips & clips on demand over the outbound tunnel (no R2)
+   ├─ Optional direct resumable YouTube upload (cab PC → YouTube)
    └─ Lockstep GitHub Release auto-updates + safe remote admin restart
 ```
 
 ## Features
 
 - **Zero Google PII:** Sign-in requests `openid` only (not `email` or `profile`). Accounts are keyed by opaque Google `sub` identifiers, and players pick a display name per arcade.
-- **Continuous 6-hour DVR timeline:** Scrub across auto-split `.mkv` chunks using a zoomable dual-lane editor with a mirrored **audio waveform** (spotting song intros and gaps at a glance), an inline **thumbnail filmstrip**, and on-demand **720p preview frames**. Tap **Flush Live Now** to split and index a set that just ended.
-- **Private 24-hour MP4 clips:** Drag Start/End handles (or tap **Last 2m / 5m / 15m / 30m** presets) to extract a lossless MP4 clip stored privately in Cloudflare R2 with automatic 24-hour expiration.
+- **True live 6-hour DVR video player:** Watch playable HLS video (native on iOS/Safari, `hls.js` on desktop/Android) within ~5–10 seconds of the live edge, bidirectionally synced with a zoomable dual-lane **audio waveform** and **240×136 filmstrip** scrubber.
+- **Private 24-hour MP4 clips (no cloud object storage):** Drag Start/End handles (or tap **Set Start Here / Set End Here** or **Last 2m / 5m / 15m / 30m** presets) to extract a lossless MP4 clip stored on the cab PC and streamed privately over the tunnel with automatic 24-hour expiration.
 - **No length cap:** Extract and download clips of any length inside your cab's retention window; the UI shows an amber warning above `14:55` because unverified YouTube accounts cap uploads at 15 minutes.
 - **Optional direct YouTube upload:** Connect `youtube.upload` per arcade only when you want to send a clip directly to your channel as `unlisted`. Raw video streams directly from the arcade PC to YouTube using a short-lived upload token minted per job.
 - **One-time invite codes & admin approvals:** Operators create arcades and invite co-admins with single-use invite codes, and approve players by self-chosen display name.
-- **Remote cabinet management:** Monitor live daemon/OBS health and profile drift, trigger **Test DVR Split** or **Test Detection**, and safely restart the cab daemon remotely from `/admin/<slug>`.
+- **Remote cabinet management:** Monitor live daemon/OBS health and profile drift, toggle **Low-bandwidth live preview (720p30)** per cab, trigger **Test DVR Split** or **Test Detection**, and safely restart the cab daemon remotely from `/admin/<slug>`.
 - **Minimal arcade PC footprint:** Only a revocable `cab_token` and local OBS WebSocket password live on the Windows PC, encrypted with Windows DPAPI (`CryptProtectData`).
 
 ---
@@ -73,11 +75,11 @@ No app install or arcade PC login is required—everything runs in your phone's 
 2. **Sign in with Google:** Tap **Sign in with Google**. Stream Cab requests `openid` **only**—zero email address, display name, or profile photo is shared with Stream Cab or your arcade.
 3. **Select a cabinet & request access:** Pick the cabinet you are playing on and enter a **display name** (what the arcade admin will recognize).
 4. **Wait for arcade admin approval:** An arcade admin approves your display name once for that cabinet (Arcade Admins automatically have full access to every cab).
-5. **Scrub the timeline:** Browse the **6-hour** timeline with **5-second** 720p previews and audio waveforms. If your set just finished and hasn't rolled over yet, tap **Flush Live Now** to split the live `.mkv` chunk and index it right away.
-6. **Extract a private MP4 clip:** Drag the **Start** and **End** handles (or tap the **Last 2m**, **Last 5m**, **Last 15m**, or **Last 30m** presets) and extract your clip. There is **no length cap**—clips longer than **14:55** show an amber warning in case your YouTube account isn't verified for uploads over 15 minutes.
-7. **Preview, download, or upload to YouTube:** Preview and download your private MP4 from R2 (automatically deleted after 24 hours). Optionally connect **`youtube.upload`** to send the clip straight from the arcade PC to your personal YouTube channel as an **unlisted** video.
+5. **Watch & scrub the live timeline:** Play live DVR video across the **6-hour** buffer with audio waveform and filmstrip scrubbing right up to ~5–10 seconds behind live.
+6. **Extract a private MP4 clip:** Drag the **Start** and **End** handles (or tap **Set Start Here / Set End Here** or the **Last 2m / 5m / 15m / 30m** presets) and extract your clip. There is **no length cap**—clips longer than **14:55** show an amber warning in case your YouTube account isn't verified for uploads over 15 minutes.
+7. **Preview, download, or upload to YouTube:** Preview and download your private MP4 streamed directly from the cab PC (automatically deleted after 24 hours). Optionally connect **`youtube.upload`** to send the clip straight from the arcade PC to your personal YouTube channel as an **unlisted** video.
 
-**Privacy:** Your Google email, name, and profile picture are never requested or stored. YouTube upload tokens are encrypted at rest and never touch the arcade PC. Both preview packs and private extracted MP4 clips expire automatically after 24 hours. See `/privacy` and `/terms` on your instance for full details.
+**Privacy:** Your Google email, name, and profile picture are never requested or stored. YouTube upload tokens are encrypted at rest and never touch the arcade PC. Extracted MP4 clips expire automatically after 24 hours. See `/privacy` and `/terms` on your instance for full details.
 
 ---
 
@@ -139,7 +141,7 @@ When players submit a join request from `https://stream.cab/a/<slug>`, they appe
 
 ### Logs & Troubleshooting
 
-- **Server (Ubuntu VPS — `systemd` + Caddy):** Structured JSON logs are captured by `journald`, and `https://<your-domain>/healthz` reports the live version, OAuth, and R2 status. Set `LOG_LEVEL=debug` for verbose output.
+- **Server (Ubuntu VPS — `systemd` + Caddy):** Structured JSON logs are captured by `journald`, and `https://<your-domain>/healthz` reports the live version and OAuth status. Set `LOG_LEVEL=debug` for verbose output.
   ```bash
   mise run vps:logs                                 # last 100 stream-cab log lines over SSH
   # Or directly on the VPS:
@@ -157,7 +159,7 @@ When players submit a join request from `https://stream.cab/a/<slug>`, they appe
 
 ## Self-Hosting Your Own Instance
 
-Stream Cab runs on an **Ubuntu VPS (`systemd` + Caddy with automatic ACME HTTPS) + Google Cloud Firestore + Cloudflare R2**. **`mise` is the only local tool prerequisite**—it manages pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and hermetic `gcloud` (under `.gcloud/`), while deployment settings and secrets stay `age`-encrypted in [`fnox.toml`](fnox.toml):
+Stream Cab runs on an **Ubuntu VPS (`systemd` + Caddy with automatic ACME HTTPS) + Google Cloud Firestore**. **`mise` is the only local tool prerequisite**—it manages pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and hermetic `gcloud` (under `.gcloud/`), while deployment settings and secrets stay `age`-encrypted in [`fnox.toml`](fnox.toml):
 
 ```bash
 mise install
@@ -168,7 +170,6 @@ fnox set HUB_CONTACT_EMAIL                 # public contact email for /privacy a
 fnox set HUB_VPS_HOST                      # VPS hostname or IP (root SSH key login)
 fnox set HUB_VPS_TLS_MODE                  # acme (after DNS points to VPS), file, or internal
 mise run gcloud:auth
-mise run fnox:store-r2-credentials         # Cloudflare R2 bucket + 1-day (24h) lifecycle rule + scoped API token
 mise run fnox:store-gcloud-api-credentials # Google OAuth client (openid + youtube.upload ONLY)
 mise run deploy                            # builds web UI + static linux/amd64 binary, installs via systemd + Caddy (`mise run vps:deploy` alias)
 
@@ -195,7 +196,7 @@ mise install
 mise run web:install
 ```
 
-Run the server locally (SQLite + local disk blobs, reading optional OAuth and R2 settings from `fnox`):
+Run the server locally (SQLite + local LRU disk cache, reading optional OAuth settings from `fnox`):
 
 ```bash
 mise run dev

@@ -120,6 +120,7 @@ export interface CabView {
   obs_capture_source?: string;
   obs_sources?: string[];
   auto_save_disabled?: boolean;
+  low_bitrate_preview?: boolean;
   online: boolean;
   obs_connected: boolean;
   recording_active: boolean;
@@ -235,25 +236,33 @@ export interface DVRChunkItem {
   end_time: string;
   duration_sec: number;
   size_bytes: number;
-  sprite_url: string;
+  sprite_url?: string;
+  sprite_rev?: string;
+  live?: boolean;
   sprite_cols: number;
   sprite_rows: number;
   sprite_tile_w: number;
   sprite_tile_h: number;
   sprite_interval_sec: number;
   sprite_frames: number;
-  frame_url_template?: string;
-  hd_frames?: number;
   waveform_peaks?: string;
   waveform_interval_ms?: number;
+}
+
+export interface HLSGenerationItem {
+  id: string;
+  start_time: string;
+  first_seq: number;
+  durations_ms: number[];
 }
 
 export interface CabTimelineResponse {
   cab: CabView;
   chunks: DVRChunkItem[];
+  hls_generations?: HLSGenerationItem[];
+  hls_playlist_url?: string;
   annotations?: DVRAnnotationItem[];
   songs?: DVRSongItem[];
-  auto_flush_command?: CommandStatus;
 }
 
 export type ClipStatus = "queued" | "extracting" | "uploading" | "ready" | "failed";
@@ -349,7 +358,7 @@ export interface AdminCabSummary {
   obs_capture_source?: string;
   obs_sources?: string[];
   auto_save_disabled?: boolean;
-  tunnel_enabled?: boolean;
+  low_bitrate_preview?: boolean;
   online: boolean;
   obs_connected: boolean;
   recording_active: boolean;
@@ -425,7 +434,7 @@ export interface UpdateCabRequest {
   game_type?: string;
   obs_capture_source?: string;
   auto_save_disabled?: boolean;
-  tunnel_enabled?: boolean;
+  low_bitrate_preview?: boolean;
 }
 
 export interface UpdateCabResponse {
