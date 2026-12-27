@@ -74,6 +74,14 @@ func (h *HLSManager) statePath() string {
 	return filepath.Join(dir, "hls-state.json")
 }
 
+func backfillGenID(chunkID string) string {
+	gen := "bf" + safeClipID(chunkID)
+	if len(gen) > 20 {
+		gen = gen[:20]
+	}
+	return gen
+}
+
 func (h *HLSManager) loadState() {
 	p := h.statePath()
 	if p == "" {
@@ -90,6 +98,7 @@ func (h *HLSManager) loadState() {
 	dir := h.dvr.HLSDir()
 	cutoff := time.Now().UTC().Add(-h.dvr.Retention())
 	kept := make([]HLSSegment, 0, len(st.Segments))
+	keptGens := make(map[string]bool)
 	for _, seg := range st.Segments {
 		if seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second))).Before(cutoff) {
 			continue
@@ -98,6 +107,7 @@ func (h *HLSManager) loadState() {
 			continue
 		}
 		kept = append(kept, seg)
+		keptGens[seg.Generation] = true
 	}
 	sort.Slice(kept, func(i, j int) bool {
 		if !kept[i].StartTime.Equal(kept[j].StartTime) {
@@ -107,7 +117,7 @@ func (h *HLSManager) loadState() {
 	})
 	h.segments = kept
 	for _, cid := range st.BackfilledChunks {
-		if cid != "" {
+		if cid != "" && keptGens[backfillGenID(cid)] {
 			h.backfilledChunks[cid] = true
 		}
 	}
@@ -221,23 +231,26 @@ func (h *HLSManager) Prune() int {
 	return deleted
 }
 
-// BackfillChunks generates HLS segments for any finalized DVR chunks not yet covered by segments
-// (e.g., on daemon startup or upgrade). Returns true if any new segments were added.
-func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowBitrate bool) bool {
+// BackfillChunks generates HLS segments for finalized DVR chunks not yet covered by segments
+// (e.g., on daemon startup or upgrade). Chunks are processed newest-first so recent footage is
+// playable immediately. If maxChunks > 0, at most maxChunks unbackfilled chunks are processed in
+// this call and remaining is true when more unbackfilled chunks still need processing.
+func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowBitrate bool, maxChunks int) (added int, remaining bool) {
 	dir := h.dvr.HLSDir()
 	if dir == "" || len(chunks) == 0 {
-		return false
+		return 0, false
 	}
 	ffmpegBin, err := exec.LookPath(h.dvr.ffmpegPath)
 	if err != nil {
-		return false
+		return 0, false
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return false
+		return 0, false
 	}
 
-	addedAny := false
-	for _, ch := range chunks {
+	attempted := 0
+	for i := len(chunks) - 1; i >= 0; i-- {
+		ch := chunks[i]
 		if ctx.Err() != nil {
 			break
 		}
@@ -247,18 +260,26 @@ func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowB
 		if already {
 			continue
 		}
-
-		gen := "bf" + safeClipID(ch.ID)
-		if len(gen) > 20 {
-			gen = gen[:20]
+		if maxChunks > 0 && attempted >= maxChunks {
+			remaining = true
+			break
 		}
-		audioCodec := h.probeAudioCodec(ctx, ch.Path)
-		initFile := fmt.Sprintf("init-%s.mp4", gen)
-		segPattern := filepath.Join(dir, fmt.Sprintf("seg-%s-%%06d.m4s", gen))
-		m3u8Path := filepath.Join(dir, fmt.Sprintf("gen-%s.m3u8", gen))
+		attempted++
 
-		args := buildHLSFFmpegArgs(ch.Path, false, lowBitrate, audioCodec, initFile, segPattern, m3u8Path)
+		gen := backfillGenID(ch.ID)
+		inputPath := ch.Path
+		if abs, absErr := filepath.Abs(ch.Path); absErr == nil {
+			inputPath = abs
+		}
+		audioCodec := h.probeAudioCodec(ctx, inputPath)
+		initFile := fmt.Sprintf("init-%s.mp4", gen)
+		segPattern := fmt.Sprintf("seg-%s-%%06d.m4s", gen)
+		m3u8Name := fmt.Sprintf("gen-%s.m3u8", gen)
+		m3u8Path := filepath.Join(dir, m3u8Name)
+
+		args := buildHLSFFmpegArgs(inputPath, false, lowBitrate, audioCodec, initFile, segPattern, m3u8Name)
 		cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+		cmd.Dir = dir
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
@@ -272,16 +293,29 @@ func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowB
 		if parseErr != nil || len(entries) == 0 {
 			continue
 		}
+		if !fileNonEmpty(filepath.Join(dir, initFile)) {
+			h.dvr.logger.Warn("HLS backfill missing init segment", "chunk_id", ch.ID, "init_file", initFile)
+			continue
+		}
+		ready := make([]parsedPlaylistEntry, 0, len(entries))
+		for _, e := range entries {
+			if fileNonEmpty(filepath.Join(dir, e.MediaFile)) {
+				ready = append(ready, e)
+			}
+		}
+		if len(ready) == 0 {
+			continue
+		}
 
 		baseStart := ch.StartTime.UTC()
 		if baseStart.IsZero() {
 			var totalDur float64
-			for _, e := range entries {
+			for _, e := range ready {
 				totalDur += e.DurationSec
 			}
 			baseStart = ch.EndTime.UTC().Add(-time.Duration(totalDur * float64(time.Second)))
 		}
-		newSegs := entriesToSegments(gen, initFile, baseStart, entries)
+		newSegs := entriesToSegments(gen, initFile, baseStart, ready)
 		if len(newSegs) == 0 {
 			continue
 		}
@@ -291,9 +325,9 @@ func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowB
 		h.mergeSegmentsLocked(newSegs)
 		h.saveStateLocked()
 		h.mu.Unlock()
-		addedAny = true
+		added++
 	}
-	return addedAny
+	return added, remaining
 }
 
 func (h *HLSManager) rangeCoveredLocked(start, end time.Time) bool {
@@ -363,8 +397,9 @@ func (h *HLSManager) TailActiveFile(
 	audioCodec := h.probeAudioCodec(ctx, activePath)
 	gen := fmt.Sprintf("l%d", time.Now().UTC().UnixMilli())
 	initFile := fmt.Sprintf("init-%s.mp4", gen)
-	segPattern := filepath.Join(dir, fmt.Sprintf("seg-%s-%%06d.m4s", gen))
-	m3u8Path := filepath.Join(dir, fmt.Sprintf("gen-%s.m3u8", gen))
+	segPattern := fmt.Sprintf("seg-%s-%%06d.m4s", gen)
+	m3u8Name := fmt.Sprintf("gen-%s.m3u8", gen)
+	m3u8Path := filepath.Join(dir, m3u8Name)
 
 	h.mu.Lock()
 	h.liveGen = gen
@@ -381,8 +416,9 @@ func (h *HLSManager) TailActiveFile(
 		_ = os.Remove(m3u8Path)
 	}()
 
-	args := buildHLSFFmpegArgs("pipe:0", true, lowBitrate, audioCodec, initFile, segPattern, m3u8Path)
+	args := buildHLSFFmpegArgs("pipe:0", true, lowBitrate, audioCodec, initFile, segPattern, m3u8Name)
 	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+	cmd.Dir = dir
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("open ffmpeg stdin pipe: %w", err)
@@ -790,7 +826,7 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 		listPath := filepath.Join(m.tempDir, "concat-hls-"+safeID+".txt")
 		var b strings.Builder
 		for _, p := range genFiles {
-			escaped := strings.ReplaceAll(p, "'", "'\\''")
+			escaped := strings.ReplaceAll(filepath.ToSlash(p), "'", "'\\''")
 			b.WriteString("file '" + escaped + "'\n")
 		}
 		if err := os.WriteFile(listPath, []byte(b.String()), 0o644); err != nil {

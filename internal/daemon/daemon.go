@@ -37,6 +37,7 @@ const (
 	spriteFailureCooldown      = 10 * time.Minute
 	livePreviewRefreshInterval = 25 * time.Second
 	hlsSyncDebounceInterval    = 4 * time.Second
+	hlsBackfillBatchSize       = 2
 	progressReportInterval     = 1500 * time.Millisecond
 	gameDetectInterval         = 3 * time.Second
 	gameDetectSyncCooldown     = 15 * time.Second
@@ -608,8 +609,9 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 		return
 	}
 
+	backfillRemaining := false
 	if d.hls != nil && len(chunks) > 0 {
-		d.hls.BackfillChunks(ctx, chunks, d.getLowBitratePreview())
+		_, backfillRemaining = d.hls.BackfillChunks(ctx, chunks, d.getLowBitratePreview(), hlsBackfillBatchSize)
 	}
 
 	present := make(map[string]struct{}, len(chunks))
@@ -764,6 +766,9 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 	if err := d.postDVRTimeline(ctx, manifest, hlsGens); err != nil {
 		d.logger.Warn("Failed to push DVR timeline manifest", "chunk_count", len(manifest), "hls_generations", len(hlsGens), "err", err)
 		return
+	}
+	if backfillRemaining {
+		d.NotifyDVRChanged()
 	}
 
 	d.mu.Lock()

@@ -3,7 +3,9 @@ package media
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -152,5 +154,169 @@ func TestHLSPruneRemovesExpiredAndUnreferencedFiles(t *testing.T) {
 	}
 	if !fileNonEmpty(filepath.Join(hlsDir, "seg-live-000000.m4s")) || !fileNonEmpty(filepath.Join(hlsDir, "init-live.mp4")) {
 		t.Fatal("live HLS files were erroneously deleted")
+	}
+}
+
+func TestHLSLoadStateDropsBackfilledChunksMissingInit(t *testing.T) {
+	dir := t.TempDir()
+	hlsDir := filepath.Join(dir, "hls")
+	if err := os.MkdirAll(hlsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	// Write a media segment for chunk-bad WITHOUT its init file, and both init+media for chunk-ok.
+	if err := os.WriteFile(filepath.Join(hlsDir, "seg-bfchunkbad-000000.m4s"), []byte("seg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hlsDir, "init-bfchunkok.mp4"), []byte("init"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hlsDir, "seg-bfchunkok-000000.m4s"), []byte("seg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := json.Marshal(hlsPersistedState{
+		Segments: []HLSSegment{
+			{ID: "bfchunkbad-000000", Generation: "bfchunkbad", InitFile: "init-bfchunkbad.mp4", MediaFile: "seg-bfchunkbad-000000.m4s", StartTime: now.Add(-10 * time.Minute), DurationSec: 4},
+			{ID: "bfchunkok-000000", Generation: "bfchunkok", InitFile: "init-bfchunkok.mp4", MediaFile: "seg-bfchunkok-000000.m4s", StartTime: now.Add(-5 * time.Minute), DurationSec: 4},
+		},
+		BackfilledChunks: []string{"chunkbad", "chunkok"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hlsDir, "hls-state.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
+	dvr.SetHLSDir(hlsDir)
+	hls := NewHLSManager(dvr)
+
+	segs := hls.Segments()
+	if len(segs) != 1 || segs[0].Generation != "bfchunkok" {
+		t.Fatalf("unexpected loaded segments: %+v", segs)
+	}
+	hls.mu.Lock()
+	hasBad := hls.backfilledChunks["chunkbad"]
+	hasOK := hls.backfilledChunks["chunkok"]
+	hls.mu.Unlock()
+	if hasBad {
+		t.Fatal("chunkbad should be dropped from backfilledChunks when init file is missing")
+	}
+	if !hasOK {
+		t.Fatal("chunkok should remain in backfilledChunks")
+	}
+}
+
+func makeTestMKV(t *testing.T, outPath string) {
+	t.Helper()
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	cmd := exec.Command(ffmpegBin,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=5",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "30",
+		"-c:a", "aac",
+		"-f", "matroska", outPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate test mkv: %v (%s)", err, string(out))
+	}
+}
+
+func TestHLSBackfillNewestFirstBatchedAndWritesInitInHLSDir(t *testing.T) {
+	dir := t.TempDir()
+	hlsDir := filepath.Join(dir, "hls")
+	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "ffmpeg", "ffprobe", nil)
+	dvr.SetHLSDir(hlsDir)
+	hls := NewHLSManager(dvr)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	var chunks []DVRChunk
+	for i, id := range []string{"oldchunk1", "midchunk2", "newchunk3"} {
+		p := filepath.Join(dir, id+".mkv")
+		makeTestMKV(t, p)
+		start := now.Add(time.Duration(i-3) * 5 * time.Minute)
+		chunks = append(chunks, DVRChunk{
+			ID:          id,
+			Path:        p,
+			Filename:    id + ".mkv",
+			StartTime:   start,
+			EndTime:     start.Add(5 * time.Second),
+			DurationSec: 5,
+		})
+	}
+
+	added, remaining := hls.BackfillChunks(context.Background(), chunks, false, 1)
+	if added != 1 || !remaining {
+		t.Fatalf("batch 1: added=%d remaining=%v, want 1 true", added, remaining)
+	}
+	segs := hls.Segments()
+	if len(segs) == 0 {
+		t.Fatal("expected segments after first backfill batch")
+	}
+	wantGen := backfillGenID("newchunk3")
+	for _, s := range segs {
+		if s.Generation != wantGen {
+			t.Fatalf("expected newest chunk %q first, got generation %q", wantGen, s.Generation)
+		}
+		if !fileNonEmpty(filepath.Join(hlsDir, s.InitFile)) {
+			t.Fatalf("init file missing from HLSDir: %s", s.InitFile)
+		}
+		if !fileNonEmpty(filepath.Join(hlsDir, s.MediaFile)) {
+			t.Fatalf("media file missing from HLSDir: %s", s.MediaFile)
+		}
+	}
+
+	added2, remaining2 := hls.BackfillChunks(context.Background(), chunks, false, 0)
+	if added2 != 2 || remaining2 {
+		t.Fatalf("batch 2: added=%d remaining=%v, want 2 false", added2, remaining2)
+	}
+}
+
+func TestTailActiveFileWritesInitAndSegmentsInHLSDir(t *testing.T) {
+	dir := t.TempDir()
+	hlsDir := filepath.Join(dir, "hls")
+	mkvPath := filepath.Join(dir, "active.mkv")
+	makeTestMKV(t, mkvPath)
+
+	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "ffmpeg", "ffprobe", nil)
+	dvr.SetHLSDir(hlsDir)
+	hls := NewHLSManager(dvr)
+
+	var notified atomic.Int32
+	var stop atomic.Bool
+	go func() {
+		time.Sleep(1200 * time.Millisecond)
+		stop.Store(true)
+	}()
+	err := hls.TailActiveFile(context.Background(), mkvPath, false, stop.Load, func() {
+		notified.Add(1)
+		stop.Store(true)
+	})
+	if err != nil {
+		t.Fatalf("TailActiveFile: %v", err)
+	}
+	segs := hls.Segments()
+	if len(segs) == 0 {
+		t.Fatal("expected live HLS segments from TailActiveFile")
+	}
+	if notified.Load() == 0 {
+		t.Fatal("expected onNewSegments callback to fire")
+	}
+	for _, s := range segs {
+		if !strings.HasPrefix(s.Generation, "l") {
+			t.Fatalf("expected live generation prefix 'l', got %q", s.Generation)
+		}
+		if !fileNonEmpty(filepath.Join(hlsDir, s.InitFile)) {
+			t.Fatalf("live init file missing from HLSDir: %s", s.InitFile)
+		}
+		if !fileNonEmpty(filepath.Join(hlsDir, s.MediaFile)) {
+			t.Fatalf("live media file missing from HLSDir: %s", s.MediaFile)
+		}
 	}
 }
