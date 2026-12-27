@@ -32,6 +32,13 @@ var piuPhoenix2Regions = struct {
 	P1Score      RegionSpec
 	P2Chart      RegionSpec
 	P2Score      RegionSpec
+	P1Plate      RegionSpec
+	P2Plate      RegionSpec
+	// Song Select.
+	SelectTitle   RegionSpec
+	SelectPrompt  RegionSpec
+	SelectP1Chart RegionSpec
+	SelectP2Chart RegionSpec
 }{
 	P1Banner:     RegionSpec{Key: "p1_banner", Label: "P1 Title/Rival", X: 0.210, Y: 0.010, W: 0.255, H: 0.036},
 	P1Tag:        RegionSpec{Key: "p1_tag", Label: "P1 AMPass", X: 0.210, Y: 0.045, W: 0.150, H: 0.032},
@@ -45,6 +52,16 @@ var piuPhoenix2Regions = struct {
 	P1Score:      RegionSpec{Key: "p1_score", Label: "P1 Score", X: 0.080, Y: 0.378, W: 0.210, H: 0.068},
 	P2Chart:      RegionSpec{Key: "p2_chart", Label: "P2 Chart", X: 0.616, Y: 0.250, W: 0.086, H: 0.130},
 	P2Score:      RegionSpec{Key: "p2_score", Label: "P2 Score", X: 0.710, Y: 0.378, W: 0.210, H: 0.068},
+	// The first word of each plate, such as ROUGH in ROUGH GAME.
+	P1Plate: RegionSpec{Key: "p1_plate", Label: "P1 Plate", X: 0.100, Y: 0.730, W: 0.180, H: 0.049},
+	P2Plate: RegionSpec{Key: "p2_plate", Label: "P2 Plate", X: 0.722, Y: 0.730, W: 0.180, H: 0.049},
+
+	// Between the option panels that open over the left and right sides.
+	SelectTitle: RegionSpec{Key: "select_title", Label: "Selected Song", X: 0.265, Y: 0.488, W: 0.470, H: 0.046},
+	// The yellow PRESS CENTER STEP prompt overlaps the title once every player is ready.
+	SelectPrompt:  RegionSpec{Key: "select_prompt", Label: "Press Center Step", X: 0.470, Y: 0.548, W: 0.060, H: 0.110},
+	SelectP1Chart: RegionSpec{Key: "select_p1_chart", Label: "P1 Selected Chart", X: 0.3063, Y: 0.7343, W: 0.1167, H: 0.2074},
+	SelectP2Chart: RegionSpec{Key: "select_p2_chart", Label: "P2 Selected Chart", X: 0.5781, Y: 0.7343, W: 0.1167, H: 0.2074},
 }
 
 const (
@@ -61,12 +78,20 @@ var (
 		{0.75, 0.46, 0.81, 0.73},
 		{0.35, 0.79, 0.66, 0.86},
 	}
+
+	// The same areas for the larger chart button on Song Select.
+	selectLevelArea    = [4]float64{0.17, 0.30, 0.89, 0.74}
+	selectColorPatches = [][4]float64{
+		{0.07, 0.40, 0.15, 0.62},
+		{0.87, 0.40, 0.94, 0.62},
+		{0.35, 0.78, 0.66, 0.86},
+	}
 )
 
 func (piuPhoenix2Detector) ID() string          { return GamePIUPhoenix2 }
 func (piuPhoenix2Detector) DisplayName() string { return "Pump It Up Phoenix 2" }
 
-func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OCREngine, includeDebug bool) (DetectionResult, error) {
+func (det piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OCREngine, includeDebug bool) (DetectionResult, error) {
 	if frame == nil || ocr == nil {
 		return DetectionResult{}, nil
 	}
@@ -183,20 +208,31 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 		res.P2Tag = p2Tag
 	}
 
-	isStageResult := isStageResultMarker(texts[piuPhoenix2Regions.ResultMarker.Key])
+	res.Screen = det.Screen(frame)
+	isStageResult := res.Screen == ScreenResult ||
+		(res.Screen != ScreenStage && isStageResultMarker(texts[piuPhoenix2Regions.ResultMarker.Key]))
 	var stageDebugSpecs []RegionSpec
 	var stageTexts map[string]string
 	res.IsStageResult = isStageResult
 	// Test Detection reads the Stage Result regions on every frame so their positions
 	// can be checked; only real Stage Results produce song metadata.
 	if isStageResult || includeDebug {
-		// Only the title goes to OCR; charts and scores are read from pixels.
+		// Only the title and plate names go to OCR; charts and scores are read from pixels.
 		spec := piuPhoenix2Regions.SongTitle
 		rawCrops[spec.Key] = cropNormalized(frame, spec)
 		stageDebugSpecs = append(stageDebugSpecs, spec)
-		stageTexts, err = ocr.RecognizeBatch(ctx, map[string]image.Image{
+		stageCrops := map[string]image.Image{
 			spec.Key: preprocessWhiteTextForOCR(rawCrops[spec.Key]),
-		})
+		}
+		var hasPlate [2]bool
+		for i, plateSpec := range []RegionSpec{piuPhoenix2Regions.P1Plate, piuPhoenix2Regions.P2Plate} {
+			hasPlate[i] = plateTemplates[i].matchContrast(frame, plateContrastMin) >= screenMatchMin
+			if hasPlate[i] {
+				stageCrops[plateSpec.Key] = preprocessColoredTextForOCR(cropNormalized(frame, plateSpec))
+				stageDebugSpecs = append(stageDebugSpecs, plateSpec)
+			}
+		}
+		stageTexts, err = ocr.RecognizeBatch(ctx, stageCrops)
 		if err != nil {
 			return DetectionResult{}, err
 		}
@@ -216,9 +252,9 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 		readSide(p1Rival, piuPhoenix2Regions.P1Chart, piuPhoenix2Regions.P1Score)
 		readSide(p2Rival, piuPhoenix2Regions.P2Chart, piuPhoenix2Regions.P2Score)
 
-		title := cleanSongTitle(stageTexts[piuPhoenix2Regions.SongTitle.Key])
+		title := CleanSongTitle(stageTexts[piuPhoenix2Regions.SongTitle.Key])
 		var songPlayers []DetectedSongPlayer
-		addPlayer := func(side int, rawTag string, isRival bool, chartSpec, scoreSpec RegionSpec) {
+		addPlayer := func(side int, rawTag string, isRival bool, chartSpec, scoreSpec, plateSpec RegionSpec) {
 			if isRival {
 				return
 			}
@@ -230,11 +266,14 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 					Side:   side,
 					Chart:  chart,
 					Score:  score,
+
+					HasPlate: hasPlate[side-1],
+					Plate:    parsePlate(stageTexts[plateSpec.Key]),
 				})
 			}
 		}
-		addPlayer(1, p1Tag, p1Rival, piuPhoenix2Regions.P1Chart, piuPhoenix2Regions.P1Score)
-		addPlayer(2, p2Tag, p2Rival, piuPhoenix2Regions.P2Chart, piuPhoenix2Regions.P2Score)
+		addPlayer(1, p1Tag, p1Rival, piuPhoenix2Regions.P1Chart, piuPhoenix2Regions.P1Score, piuPhoenix2Regions.P1Plate)
+		addPlayer(2, p2Tag, p2Rival, piuPhoenix2Regions.P2Chart, piuPhoenix2Regions.P2Score, piuPhoenix2Regions.P2Plate)
 
 		if isStageResult && (title != "" || len(songPlayers) > 0) {
 			res.Song = &DetectedSongResult{
@@ -285,6 +324,37 @@ func (piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, ocr OC
 	return res, nil
 }
 
+// ReadSongSelect reads the highlighted title and each side's chart from Song Select.
+func (piuPhoenix2Detector) ReadSongSelect(frame image.Image) SongSelectView {
+	var view SongSelectView
+	if frame == nil {
+		return view
+	}
+	if yellowFrac(cropNormalized(frame, piuPhoenix2Regions.SelectPrompt)) < 0.10 {
+		view.TitleImage = preprocessWhiteTextForOCR(cropNormalized(frame, piuPhoenix2Regions.SelectTitle))
+	}
+	for i, spec := range []RegionSpec{piuPhoenix2Regions.SelectP1Chart, piuPhoenix2Regions.SelectP2Chart} {
+		if chart := readPIUChartAreas(cropNormalized(frame, spec), selectLevelArea, selectColorPatches); chart != "" {
+			view.Players = append(view.Players, DetectedSongPlayer{Side: i + 1, Chart: chart})
+		}
+	}
+	return view
+}
+
+func yellowFrac(img image.Image) float64 {
+	b := img.Bounds()
+	yellow := 0
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			r, g, bl, _ := img.At(x, y).RGBA()
+			if _, _, isYellow := classifyBadgePixel(int(r>>8), int(g>>8), int(bl>>8)); isYellow {
+				yellow++
+			}
+		}
+	}
+	return float64(yellow) / float64(max(1, b.Dx()*b.Dy()))
+}
+
 func isStageResultMarker(raw string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(raw))
 	if upper == "" {
@@ -312,7 +382,8 @@ func isStageResultMarker(raw string) bool {
 	return false
 }
 
-func cleanSongTitle(raw string) string {
+// CleanSongTitle tidies the OCR text of a title.
+func CleanSongTitle(raw string) string {
 	fields := strings.Fields(strings.TrimSpace(raw))
 	if len(fields) == 0 {
 		return ""
@@ -361,11 +432,15 @@ func cropFraction(src image.Image, area [4]float64) image.Image {
 // readPIUChart returns the chart badge as "S21", "D18" or "CO-OP", or "" if unreadable.
 // The mode comes from the badge color (red = S, green = D, yellow = CO-OP).
 func readPIUChart(badgeCrop image.Image) string {
-	mode := detectChartBadgeColorMode(badgeCrop)
+	return readPIUChartAreas(badgeCrop, chartLevelArea, chartColorPatches)
+}
+
+func readPIUChartAreas(badgeCrop image.Image, levelArea [4]float64, colorPatches [][4]float64) string {
+	mode := detectChartBadgeColorMode(badgeCrop, colorPatches)
 	if mode == "" || mode == "CO-OP" {
 		return mode
 	}
-	level, err := strconv.Atoi(readPIUDigits(cropFraction(badgeCrop, chartLevelArea)))
+	level, err := strconv.Atoi(readPIUDigits(cropFraction(badgeCrop, levelArea)))
 	if err != nil || level < 1 || level > 28 {
 		return ""
 	}
@@ -385,9 +460,9 @@ func classifyBadgePixel(r8, g8, b8 int) (isRed, isGreen, isYellow bool) {
 	return false, false, false
 }
 
-func detectChartBadgeColorMode(img image.Image) string {
+func detectChartBadgeColorMode(img image.Image, patches [][4]float64) string {
 	var red, green, yellow, total int
-	for _, patch := range chartColorPatches {
+	for _, patch := range patches {
 		p := cropFraction(img, patch)
 		b := p.Bounds()
 		total += b.Dx() * b.Dy()
@@ -888,6 +963,21 @@ func preprocessForOCR(src image.Image, autoInvertDarkBG bool) image.Image {
 	}
 
 	return bilinearUpscaleWithBorder(gray, sw, sh, 3, 24)
+}
+
+// preprocessColoredTextForOCR turns bright text of any color on a dark background into dark
+// ink on white.
+func preprocessColoredTextForOCR(src image.Image) image.Image {
+	b := src.Bounds()
+	brightest := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	for y := 0; y < b.Dy(); y++ {
+		for x := 0; x < b.Dx(); x++ {
+			r, g, bl, _ := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			v := uint8(max(r, g, bl) >> 8)
+			brightest.SetRGBA(x, y, color.RGBA{v, v, v, 255})
+		}
+	}
+	return preprocessWhiteTextForOCR(brightest)
 }
 
 // preprocessWhiteTextForOCR isolates white HUD text over dark or strongly colored

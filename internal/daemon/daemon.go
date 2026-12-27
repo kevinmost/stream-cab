@@ -50,11 +50,18 @@ const (
 	maxProgressReportRetries   = 5
 	inflightWorkFilename       = "inflight-work.json"
 	progressReportInterval     = 1500 * time.Millisecond
-	gameDetectInterval         = 3 * time.Second
-	gameDetectSyncCooldown     = 15 * time.Second
-	restartCommandType         = "restart"
-	restartDoneReportTimeout   = time.Second
-	splitUnsupportedErrMsg     = "OBS Automatic File Splitting is not enabled (run stream-cab-daemon.exe configure-obs on the cab PC, or enable Advanced → Recording → MKV + Automatic File Splitting in OBS)"
+	// gameDetectInterval is how often the screen is checked, which sets song range precision.
+	gameDetectInterval = time.Second
+	// gameOCRInterval is how often player tags and results are read, which is much slower.
+	gameOCRInterval              = 3 * time.Second
+	gameOCRTimeout               = 15 * time.Second
+	gameFrameWidth               = 1920
+	gameFrameHeight              = 1080
+	notRecordingSamplesToEndSong = 3
+	gameDetectSyncCooldown       = 15 * time.Second
+	restartCommandType           = "restart"
+	restartDoneReportTimeout     = time.Second
+	splitUnsupportedErrMsg       = "OBS Automatic File Splitting is not enabled (run stream-cab-daemon.exe configure-obs on the cab PC, or enable Advanced → Recording → MKV + Automatic File Splitting in OBS)"
 )
 
 // OBSController abstracts the local OBS WebSocket client for testing.
@@ -62,6 +69,16 @@ type OBSController interface {
 	Status() obs.Status
 	StartRecord(ctx context.Context) error
 	SplitRecordFile(ctx context.Context) (string, error)
+}
+
+// gameSampleState carries game detection state from one sample to the next.
+type gameSampleState struct {
+	lastScreen gamedetect.Screen
+	lastOCRAt  time.Time
+	// The latest Song Select choice, read once Song Select closes.
+	selectedAt      time.Time
+	selectedTitle   image.Image
+	selectedPlayers []gamedetect.DetectedSongPlayer
 }
 
 type obsSourceCapturer interface {
@@ -113,6 +130,14 @@ type Daemon struct {
 	logger      *slog.Logger
 	ocr         gamedetect.OCREngine
 	annotations *gamedetect.AnnotationTracker
+	// notRecordingSamples counts consecutive detection samples with OBS not recording.
+	notRecordingSamples int
+	// gameSample is only used by the game detection loop.
+	gameSample gameSampleState
+	// gameOCRMu allows one background OCR read at a time.
+	gameOCRMu sync.Mutex
+	// gameReads tracks background OCR reads.
+	gameReads sync.WaitGroup
 
 	syncMu     sync.Mutex
 	inflightMu sync.Mutex
@@ -196,6 +221,9 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		annPath = filepath.Join(cfg.DataDir, "annotations.json")
 	}
 
+	annotations := gamedetect.NewAnnotationTracker(annPath)
+	annotations.Warn = logger.Warn
+
 	var hlsMgr *media.HLSManager
 	if dvr != nil {
 		hlsMgr = media.NewHLSManager(dvr)
@@ -211,7 +239,7 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		uploadHTTP:        uploadClient,
 		logger:            logger,
 		ocr:               ocrEngine,
-		annotations:       gamedetect.NewAnnotationTracker(annPath),
+		annotations:       annotations,
 		spriteCache:       make(map[string]localSprite),
 		spriteFailUntil:   make(map[string]time.Time),
 		waveformCache:     make(map[string]media.WaveformResult),
@@ -487,7 +515,7 @@ func (d *Daemon) gameDetectionLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			d.sampleGameDetection(ctx)
+			d.sampleGameDetection(ctx, time.Now().UTC())
 		}
 	}
 }
@@ -505,64 +533,157 @@ func (d *Daemon) flushAnnotationsIfDue(now time.Time) {
 	}
 }
 
-func (d *Daemon) sampleGameDetection(ctx context.Context) {
+func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 	if d.obs == nil || d.ocr == nil || d.annotations == nil {
 		return
 	}
-	now := time.Now().UTC()
 	defer func() { d.flushAnnotationsIfDue(now) }()
 
 	obsSt := d.obs.Status()
-	if !obsSt.Connected || !obsSt.RecordingActive {
+	if !obsSt.Connected {
 		return
 	}
 	d.mu.Lock()
+	if obsSt.RecordingActive {
+		d.notRecordingSamples = 0
+	} else {
+		d.notRecordingSamples++
+	}
+	notRecordingSamples := d.notRecordingSamples
 	gameType := d.gameType
 	sourceName := d.obsCaptureSource
 	d.mu.Unlock()
-	if gameType == "" || sourceName == "" {
-		return
-	}
-	res, err := d.captureAndDetect(ctx, gameType, sourceName, false)
-	if err != nil {
-		if !errors.Is(err, gamedetect.ErrOCRUnavailable) {
-			d.logger.Debug("Game detection sample failed", "game_type", gameType, "source", sourceName, "err", err)
+	if !obsSt.RecordingActive {
+		// OBS briefly reports no recording after a reconnect, so one sample is not enough.
+		if notRecordingSamples >= notRecordingSamplesToEndSong && d.annotations.EndOpenSong() {
+			d.markAnnotationsDirty()
 		}
 		return
 	}
-	if !res.IsStageResult && len(res.Tags) == 0 {
+	if gameType == "" || sourceName == "" {
 		return
 	}
-	now = time.Now().UTC()
-	if d.annotations.RecordFrame(now, res) {
-		d.mu.Lock()
-		d.annotationsDirty = true
-		d.mu.Unlock()
+	det, ok := gamedetect.ForGame(gameType)
+	if !ok {
+		return
+	}
+	g := &d.gameSample
+
+	// Full size frames are only needed for reading text, so gameplay is checked with small ones.
+	ocrDue := g.lastScreen != gamedetect.ScreenStage && now.Sub(g.lastOCRAt) >= gameOCRInterval
+	full := ocrDue || g.lastScreen == gamedetect.ScreenSongSelect
+	width, height := gamedetect.ScreenCaptureWidth, gamedetect.ScreenCaptureHeight
+	if full {
+		width, height = gameFrameWidth, gameFrameHeight
+	}
+	frame, err := d.captureGameFrame(ctx, sourceName, width, height)
+	if err != nil {
+		d.logger.Debug("Game detection sample failed", "game_type", gameType, "source", sourceName, "err", err)
+		return
+	}
+	screen := det.Screen(frame)
+	if d.annotations.RecordScreen(now, screen) {
+		d.markAnnotationsDirty()
+	}
+
+	if screen == gamedetect.ScreenSongSelect && full {
+		view := det.ReadSongSelect(frame)
+		g.selectedAt = now
+		if view.TitleImage != nil {
+			g.selectedTitle = view.TitleImage
+		}
+		if len(view.Players) > 0 {
+			g.selectedPlayers = view.Players
+		}
+	} else if screen != gamedetect.ScreenSongSelect && !g.selectedAt.IsZero() {
+		at, title, players := g.selectedAt, g.selectedTitle, g.selectedPlayers
+		g.selectedAt, g.selectedTitle, g.selectedPlayers = time.Time{}, nil, nil
+		d.gameReads.Go(func() { d.readSongSelection(ctx, at, title, players) })
+	}
+	g.lastScreen = screen
+
+	if !ocrDue || screen == gamedetect.ScreenStage || screen == gamedetect.ScreenFail {
+		return
+	}
+	// OCR can take longer than the sample interval, so it must not hold up screen checks.
+	if !d.gameOCRMu.TryLock() {
+		return
+	}
+	g.lastOCRAt = now
+	d.gameReads.Go(func() {
+		defer d.gameOCRMu.Unlock()
+		ocrCtx, cancel := context.WithTimeout(ctx, gameOCRTimeout)
+		defer cancel()
+		res, err := det.Detect(ocrCtx, frame, d.ocr, false)
+		if err != nil {
+			d.logGameOCRError(err)
+			return
+		}
+		if d.annotations.RecordFrame(now, res) {
+			d.markAnnotationsDirty()
+		}
+	})
+}
+
+// readSongSelection records the song chosen on Song Select, reading its title with OCR.
+func (d *Daemon) readSongSelection(ctx context.Context, at time.Time, title image.Image, players []gamedetect.DetectedSongPlayer) {
+	sel := gamedetect.DetectedSongResult{Players: players}
+	if title != nil {
+		d.gameOCRMu.Lock()
+		ocrCtx, cancel := context.WithTimeout(ctx, gameOCRTimeout)
+		texts, err := d.ocr.RecognizeBatch(ocrCtx, map[string]image.Image{"title": title})
+		cancel()
+		d.gameOCRMu.Unlock()
+		if err != nil {
+			d.logGameOCRError(err)
+		}
+		sel.Title = gamedetect.CleanSongTitle(texts["title"])
+	}
+	d.annotations.RecordSelection(at, sel)
+}
+
+func (d *Daemon) logGameOCRError(err error) {
+	if !errors.Is(err, gamedetect.ErrOCRUnavailable) {
+		d.logger.Debug("Game OCR failed", "err", err)
 	}
 }
 
-func (d *Daemon) captureAndDetect(ctx context.Context, gameType, sourceName string, includeDebug bool) (gamedetect.DetectionResult, error) {
+func (d *Daemon) markAnnotationsDirty() {
+	d.mu.Lock()
+	d.annotationsDirty = true
+	d.mu.Unlock()
+}
+
+func (d *Daemon) captureGameFrame(ctx context.Context, sourceName string, width, height int) (image.Image, error) {
+	capturer, ok := d.obs.(obsSourceCapturer)
+	if !ok {
+		return nil, errors.New("OBS client does not support source screenshots")
+	}
+	shotCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	imgBytes, err := capturer.GetSourceScreenshot(shotCtx, sourceName, width, height)
+	if err != nil {
+		return nil, err
+	}
+	img, _, err := image.Decode(bytes.NewReader(imgBytes))
+	if err != nil {
+		return nil, fmt.Errorf("decode OBS screenshot: %w", err)
+	}
+	return img, nil
+}
+
+func (d *Daemon) testGameDetection(ctx context.Context, gameType, sourceName string) (gamedetect.DetectionResult, error) {
 	det, ok := gamedetect.ForGame(gameType)
 	if !ok {
 		return gamedetect.DetectionResult{}, fmt.Errorf("unsupported game type %q", gameType)
 	}
-	capturer, ok := d.obs.(obsSourceCapturer)
-	if !ok {
-		return gamedetect.DetectionResult{}, errors.New("OBS client does not support source screenshots")
-	}
-	shotCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	imgBytes, err := capturer.GetSourceScreenshot(shotCtx, sourceName, 1920, 1080)
+	frame, err := d.captureGameFrame(ctx, sourceName, gameFrameWidth, gameFrameHeight)
 	if err != nil {
 		return gamedetect.DetectionResult{}, err
 	}
-	img, _, err := image.Decode(bytes.NewReader(imgBytes))
-	if err != nil {
-		return gamedetect.DetectionResult{}, fmt.Errorf("decode OBS screenshot: %w", err)
-	}
-	ocrCtx, ocrCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer ocrCancel()
-	return det.Detect(ocrCtx, img, d.ocr, includeDebug)
+	ocrCtx, cancel := context.WithTimeout(ctx, gameOCRTimeout)
+	defer cancel()
+	return det.Detect(ocrCtx, frame, d.ocr, true)
 }
 
 func (d *Daemon) autoSplitLoop(ctx context.Context) {
@@ -1500,7 +1621,7 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 			_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, errMsg, errMsg)
 			return
 		}
-		res, err := d.captureAndDetect(ctx, gameType, sourceName, true)
+		res, err := d.testGameDetection(ctx, gameType, sourceName)
 		if err != nil {
 			d.logger.Warn("test_detection failed", "cmd_id", cmd.ID, "err", err)
 			_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, err.Error(), err.Error())
@@ -1508,6 +1629,11 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 		}
 		resBytes, _ := json.Marshal(res)
 		detail := "No AMPass tags detected on the current frame (make sure Song Select, Stage Result, or Play Result is visible)."
+		if res.Screen == gamedetect.ScreenStage {
+			detail = "Song in progress (STAGE indicator found)."
+		} else if res.Screen == gamedetect.ScreenFail {
+			detail = "Fail screen found."
+		}
 		if len(res.Tags) > 0 {
 			detail = "Detected: " + strings.Join(res.Tags, ", ")
 		}
@@ -1519,7 +1645,10 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 					segs = append(segs, p.Chart)
 				}
 				if p.Score > 0 {
-					segs = append(segs, gamedetect.FormatScoreShort(p.Score))
+					segs = append(segs, gamedetect.FormatResultShort(p.Score, p.Plate))
+					if !p.HasPlate {
+						segs = append(segs, "no plate")
+					}
 				}
 				if len(segs) > 0 {
 					parts = append(parts, strings.Join(segs, " "))

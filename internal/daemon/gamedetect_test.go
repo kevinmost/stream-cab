@@ -1,0 +1,76 @@
+package daemon
+
+import (
+	"context"
+	"image"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/gamedetect"
+	"github.com/kevinmost/stream-cab/internal/obs"
+)
+
+// frameOBS serves frame files as OBS screenshots.
+type frameOBS struct {
+	*fakeOBS
+	path          string
+	width, height int
+}
+
+func (f *frameOBS) GetSourceScreenshot(_ context.Context, _ string, width, height int) ([]byte, error) {
+	f.width, f.height = width, height
+	return os.ReadFile(f.path)
+}
+
+type titleOCR struct{}
+
+func (titleOCR) RecognizeBatch(_ context.Context, images map[string]image.Image) (map[string]string, error) {
+	out := map[string]string{}
+	if images["title"] != nil {
+		out["title"] = "Gargoyle - FULL SONG -"
+	}
+	if images["p1_tag"] != nil {
+		out["p1_tag"] = "ALICE #1234"
+	}
+	return out, nil
+}
+
+func TestGameDetectionLoopRecordsFailedSong(t *testing.T) {
+	cab := &frameOBS{fakeOBS: newFakeOBS(obs.Status{Connected: true, RecordingActive: true})}
+	d := New(Config{OCREngine: titleOCR{}}, cab, nil, nil)
+	d.gameType, d.obsCaptureSource = gamedetect.GamePIUPhoenix2, "Game"
+
+	base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	show := func(file string, from, to int) {
+		cab.path = filepath.Join("..", "gamedetect", "testdata", file)
+		for s := from; s <= to; s++ {
+			d.sampleGameDetection(context.Background(), base.Add(time.Duration(s)*time.Second))
+			d.gameReads.Wait()
+		}
+	}
+	show("select_1p.jpg", 18, 20)
+	show("select_ready.jpg", 21, 22)
+	show("screens/unknown_loading.jpg", 23, 26)
+	show("screens/stage_single.jpg", 27, 90)
+	if cab.width != gamedetect.ScreenCaptureWidth || cab.height != gamedetect.ScreenCaptureHeight {
+		t.Errorf("gameplay capture was %dx%d", cab.width, cab.height)
+	}
+	show("screens/fail_dance.jpg", 91, 95)
+	show("screens/unknown_game_over.jpg", 96, 100)
+
+	songs := d.annotations.SnapshotSongs()
+	if len(songs) != 1 {
+		t.Fatalf("got songs %+v", songs)
+	}
+	s := songs[0]
+	if s.Outcome != cloudstore.SongOutcomeFailed || s.Title != "Gargoyle - FULL SONG -" ||
+		!s.StartTime.Equal(base.Add(17*time.Second)) || !s.EndTime.Equal(base.Add(100*time.Second)) {
+		t.Errorf("unexpected song: %+v", s)
+	}
+	if len(s.Players) != 1 || s.Players[0].RawTag != "ALICE#1234" || s.Players[0].Chart != "S21" {
+		t.Errorf("unexpected players: %+v", s.Players)
+	}
+}

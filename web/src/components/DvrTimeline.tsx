@@ -9,7 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { formatClockTime, formatDuration, formatScoreShort, formatSpanDuration } from "../lib/hub";
+import { formatClockTime, formatDuration, formatScoreShort, formatSpanDuration, gradeForScore, songClipTitle } from "../lib/hub";
 import type {
   CabView,
   DVRAnnotationItem,
@@ -567,6 +567,8 @@ export function DvrTimeline({
       const leftPct = ((start - minStartMs) / spanMs) * 100;
       const widthPct = Math.min(Math.max(0.8, ((end - start) / spanMs) * 100), 100 - leftPct);
       const baseTitle = song.title?.trim() || "";
+      const outcomeLabel =
+        song.outcome === "failed" ? "Failed" : song.outcome === "ended_early" ? "Ended early" : "";
       const hasAnySide = song.players.some((p) => p.side === 1 || p.side === 2);
 
       ([1, 2] as const).forEach((s) => {
@@ -575,16 +577,17 @@ export function DvrTimeline({
         if (!p && !hasAnySide && s === 1 && song.players.length > 0) {
           p = song.players[0];
         }
-        const emptyTitleOnly = !p && s === 1 && song.players.length === 0 && Boolean(baseTitle);
+        const emptyTitleOnly = !p && s === 1 && song.players.length === 0 && (Boolean(baseTitle) || Boolean(outcomeLabel));
         if (!p && !emptyTitleOnly) return;
 
         const scoreK = formatScoreShort(p?.score);
-        const statsPart = [p?.chart, scoreK].filter(Boolean).join(" ");
-        const clipTitle = [baseTitle, statsPart].filter(Boolean).join(" ").slice(0, 100);
-        const pillLabel = clipTitle || baseTitle || "Song";
+        const resultLabel = outcomeLabel || (p?.result === "failed" ? "Failed" : "");
+        const clipTitle = songClipTitle(baseTitle, p);
+        const pillLabel = clipTitle || resultLabel || "Song";
         const exactScore = p?.score && p.score > 0 ? p.score.toLocaleString() : "";
-        const tipDetails = [p?.label, p?.chart, exactScore || scoreK].filter(Boolean).join(" ");
-        const tooltip = [baseTitle || "Song", tipDetails].filter(Boolean).join(" — ");
+        const tipDetails = [p?.label, p?.chart, exactScore || scoreK, gradeForScore(p?.score)].filter(Boolean).join(" ");
+        const plate = p?.plate ? `${p.plate} GAME` : "";
+        const tooltip = [baseTitle || "Song", tipDetails, plate, resultLabel].filter(Boolean).join(" — ");
 
         lanes[laneIdx].songs.push({
           key: `s${s}-song-${song.start_time}-${idx}`,

@@ -163,6 +163,10 @@ export interface DVRSongPlayer {
   side?: number;
   chart?: string;
   score?: number;
+  /** Absent if unknown. */
+  result?: "passed" | "failed";
+  /** Award for passing, such as "ROUGH". */
+  plate?: string;
   mapped: boolean;
   is_me: boolean;
 }
@@ -170,6 +174,8 @@ export interface DVRSongPlayer {
 export interface DVRSongItem {
   start_time: string;
   end_time: string;
+  /** Absent for songs that finished normally. */
+  outcome?: "failed" | "ended_early";
   title: string;
   players: DVRSongPlayer[];
 }
@@ -191,6 +197,7 @@ export interface TestDetectionSongPlayer {
   side?: number;
   chart?: string;
   score?: number;
+  plate?: string;
 }
 
 export interface TestDetectionSong {

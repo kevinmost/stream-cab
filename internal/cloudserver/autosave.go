@@ -14,7 +14,8 @@ import (
 )
 
 const (
-	autoSaveSettleDelay       = 45 * time.Second
+	autoSaveSettleDelay = 45 * time.Second
+	// autoSaveTailBuffer pads songs from daemons that do not pad the range themselves.
 	autoSaveTailBuffer        = 5 * time.Second
 	autoSaveFallbackChunkWait = 6 * time.Minute
 	maxAutoSavedClipsPerUser  = 50
@@ -64,7 +65,7 @@ func resolveAutoSaveSongPlayers(song cloudstore.DVRSongAnnotation, annotations [
 			continue
 		}
 		// Side absent from Stage Result: require an annotation spanning the song so a player who walked away earlier is not attributed.
-		if tag := latestSideTagInWindow(annotations, side, song.EndTime, song.StartTime.Add(15*time.Second)); tag != "" {
+		if tag := latestSideTagInWindow(annotations, side, song.SightedEnd(), song.StartTime.Add(15*time.Second)); tag != "" {
 			out = append(out, cloudstore.DVRSongPlayer{
 				RawTag: tag,
 				Side:   side,
@@ -74,25 +75,27 @@ func resolveAutoSaveSongPlayers(song cloudstore.DVRSongAnnotation, annotations [
 	return out
 }
 
-func formatAutoSaveClipTitle(songTitle, chart string, score int, fallbackPrefix string, clipStart time.Time, loc *time.Location) string {
-	var parts []string
-	if t := strings.TrimSpace(songTitle); t != "" {
-		parts = append(parts, t)
-	}
-	if c := strings.TrimSpace(chart); c != "" {
-		parts = append(parts, c)
-	}
-	if score > 0 {
-		parts = append(parts, gamedetect.FormatScoreShort(score))
-	}
-	if len(parts) == 0 {
+// formatAutoSaveClipTitle returns a title such as "NAXY Gargoyle S21 946k AA+ RG". Keep it in
+// sync with songClipTitle in web/src/lib/hub.ts.
+func formatAutoSaveClipTitle(songTitle string, player cloudstore.DVRSongPlayer, fallbackPrefix string, clipStart time.Time, loc *time.Location) string {
+	songTitle = strings.TrimSpace(songTitle)
+	stats := strings.TrimSpace(strings.TrimSpace(player.Chart) + " " + gamedetect.FormatResultShort(player.Score, player.Plate))
+	if songTitle == "" && stats == "" {
 		return fmt.Sprintf("%s — %s", fallbackPrefix, clipStart.In(loc).Format("2006-01-02 3:04 PM"))
 	}
-	title := strings.Join(parts, " ")
-	if runes := []rune(title); len(runes) > maxAutoSaveClipTitleRunes {
-		title = string(runes[:maxAutoSaveClipTitleRunes])
+	name, _, _ := strings.Cut(player.RawTag, "#")
+	if name != "" {
+		name += " "
 	}
-	return title
+	if stats != "" {
+		stats = " " + stats
+	}
+	// Shorten the song title rather than losing the result.
+	room := maxAutoSaveClipTitleRunes - len([]rune(name+stats))
+	if runes := []rune(songTitle); len(runes) > room {
+		songTitle = strings.TrimSpace(string(runes[:max(0, room)]))
+	}
+	return strings.Join(strings.Fields(name+songTitle+stats), " ")
 }
 
 type autoSaveSongCandidate struct {
@@ -135,16 +138,22 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 
 	candidates := make([]autoSaveSongCandidate, 0, len(tl.Songs))
 	for _, song := range tl.Songs {
+		if song.Outcome == cloudstore.SongOutcomeEndedEarly {
+			continue
+		}
 		songStart := song.StartTime
 		songEnd := song.EndTime
 		if now.Sub(songEnd) < autoSaveSettleDelay {
 			continue
 		}
-		targetEnd := songEnd.Add(autoSaveTailBuffer)
+		targetEnd := songEnd
+		if song.TailSec == 0 {
+			targetEnd = songEnd.Add(autoSaveTailBuffer)
+		}
 		var clipEnd time.Time
 		if !latestChunkEnd.Before(targetEnd) {
 			clipEnd = targetEnd
-		} else if (!cab.RecordingActive || now.Sub(songEnd) >= autoSaveFallbackChunkWait) && !latestChunkEnd.Before(songEnd) {
+		} else if (!cab.RecordingActive || now.Sub(songEnd) >= autoSaveFallbackChunkWait) && !latestChunkEnd.Before(song.SightedEnd()) {
 			clipEnd = latestChunkEnd
 		} else {
 			// Wait for the next natural OBS chunk rollover.
@@ -276,7 +285,7 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 			}
 
 			clipID := uuid.NewString()
-			title := formatAutoSaveClipTitle(cand.song.Title, matched.Chart, matched.Score, prefix, cand.clipStart, loc)
+			title := formatAutoSaveClipTitle(cand.song.Title, *matched, prefix, cand.clipStart, loc)
 			clip := cloudstore.Clip{
 				ID:           clipID,
 				ArcadeSlug:   cab.ArcadeSlug,
