@@ -630,7 +630,9 @@ func TestPlaylistSnapshotMonotonicSeqAndUnlockBackfillWindow(t *testing.T) {
 func TestBackfillChunksCooldownSkipsBadChunksWithoutLooping(t *testing.T) {
 	dir := t.TempDir()
 	hlsDir := filepath.Join(dir, "hls")
-	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "ffmpeg", "ffprobe", nil)
+	fakeFFmpeg := writeFailingTool(t, "fake-ffmpeg")
+	fakeFFprobe := writeFailingTool(t, "fake-ffprobe")
+	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", fakeFFmpeg, fakeFFprobe, nil)
 	dvr.SetHLSDir(hlsDir)
 	hls := NewHLSManager(dvr)
 

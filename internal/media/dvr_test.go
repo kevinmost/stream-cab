@@ -314,13 +314,29 @@ func TestPruneCachesAndClipPathSafety(t *testing.T) {
 	}
 }
 
+func writeFailingTool(t *testing.T, name string) string {
+	t.Helper()
+	dir := t.TempDir()
+	p := filepath.Join(dir, name)
+	content := "#!/bin/sh\nexit 1\n"
+	if os.PathSeparator == '\\' {
+		p += ".bat"
+		content = "@exit /b 1\r\n"
+	}
+	if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestGuessActiveRecordingUsesLiveFileStat(t *testing.T) {
 	dir := t.TempDir()
 	oldFile := filepath.Join(dir, "2026-12-27_00-00-00.mkv")
 	activeFile := filepath.Join(dir, "2026-12-27_00-05-00.mkv")
 	emptyFile := filepath.Join(dir, "2026-12-27_00-06-00.mkv")
 
-	// Write non-MKV header bytes so ffprobe fails to read a finalized duration (simulating an active recording).
+	// Write non-MKV header bytes and use a failing fake ffprobe (simulating an active recording
+	// with no finalized duration header, independent of whether system ffprobe is installed).
 	if err := os.WriteFile(oldFile, []byte("partial-old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -335,7 +351,8 @@ func TestGuessActiveRecordingUsesLiveFileStat(t *testing.T) {
 	_ = os.Chtimes(activeFile, now.Add(-5*time.Second), now.Add(-5*time.Second))
 	_ = os.Chtimes(emptyFile, now, now)
 
-	mgr := NewDVRManager(dir, 6*time.Hour, "", "", "", "", "ffmpeg", "ffprobe", nil)
+	fakeFFprobe := writeFailingTool(t, "fake-ffprobe")
+	mgr := NewDVRManager(dir, 6*time.Hour, "", "", "", "", "ffmpeg", fakeFFprobe, nil)
 	got := mgr.GuessActiveRecording(context.Background())
 	if got != activeFile {
 		t.Fatalf("GuessActiveRecording = %q, want %q", got, activeFile)
