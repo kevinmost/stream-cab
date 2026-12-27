@@ -3,31 +3,67 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"syscall"
+	"time"
 )
 
 const (
 	createNoWindow         = 0x08000000
 	detachedProcess        = 0x00000008
 	createBreakawayFromJob = 0x01000000
+
+	taskQueryTimeout = 10 * time.Second
 )
 
-// scheduleSelfRestart launches a hidden detached helper outside the Task Scheduler
+// scheduleSelfRestart restarts the daemon after an update using the detached helper.
+func scheduleSelfRestart(taskName string, logger *slog.Logger) {
+	if taskName == "" {
+		logger.Info("Daemon updated; automatic Task Scheduler restart disabled (restart manually)")
+		return
+	}
+	if err := startRestartHelper(taskName, logger); err != nil {
+		logger.Error("Failed to schedule daemon restart after update", "task_name", taskName, "err", err)
+	}
+}
+
+// prepareRestart confirms the scheduled task exists and starts the restart helper.
+// The returned finish func is stop, so this process exits before the helper runs the task.
+func prepareRestart(taskName string, stop func(), logger *slog.Logger) (func(), error) {
+	if _, err := restartableExecutable(); err != nil {
+		return nil, err
+	}
+	if taskName == "" {
+		return nil, errors.New("no Windows Scheduled Task name is configured (--task-name is empty)")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), taskQueryTimeout)
+	defer cancel()
+	query := exec.CommandContext(ctx, "schtasks", "/Query", "/TN", taskName)
+	query.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := query.Run(); err != nil {
+		return nil, fmt.Errorf("query Windows Scheduled Task %q: %w", taskName, errors.Join(ctx.Err(), err))
+	}
+
+	if err := startRestartHelper(taskName, logger); err != nil {
+		return nil, fmt.Errorf("start restart helper: %w", err)
+	}
+	return stop, nil
+}
+
+// startRestartHelper launches a hidden detached helper outside the Task Scheduler
 // Job Object (when permitted) that waits ~2 seconds for this process to exit,
 // cleans up any lingering daemon process left behind by conhost.exe --headless,
 // and asks Task Scheduler to start the updated binary.
 // Uses ping instead of timeout because timeout fails without a console, and passes
 // SysProcAttr.CmdLine with /D /S /C so Go's EscapeArg does not turn inner quotes
 // into literal \" sequences that break schtasks.
-func scheduleSelfRestart(taskName string, logger *slog.Logger) {
-	if taskName == "" {
-		logger.Info("Daemon updated; automatic Task Scheduler restart disabled (restart manually)")
-		return
-	}
+func startRestartHelper(taskName string, logger *slog.Logger) error {
 	startWithFlags := func(flags uint32, includeEnd bool) (*exec.Cmd, error) {
 		cmd := exec.Command("cmd.exe")
 		cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -47,11 +83,11 @@ func scheduleSelfRestart(taskName string, logger *slog.Logger) {
 		cmd, err = startWithFlags(createNoWindow|detachedProcess, false)
 	}
 	if err != nil {
-		logger.Error("Failed to schedule daemon restart after update", "task_name", taskName, "err", err)
-		return
+		return err
 	}
 	_ = cmd.Process.Release()
 	logger.Info("Scheduled headless restart via Windows Task Scheduler", "task_name", taskName)
+	return nil
 }
 
 func buildRestartCmdLine(taskName string, includeEnd bool) string {
