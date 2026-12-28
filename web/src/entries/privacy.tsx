@@ -91,7 +91,8 @@ function PrivacyPage() {
               is used solely to upload the specific clip you choose (default privacy{" "}
               <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">unlisted</code>
               ). Stream Cab cannot read, modify, or delete your existing YouTube videos, playlists,
-              subscriptions, or comments.
+              subscriptions, or comments. After an upload we store the video ID YouTube returns, so
+              we can link you to your video.
             </li>
           </ul>
         </section>
@@ -118,6 +119,34 @@ function PrivacyPage() {
             advertising, user profiling, or training artificial intelligence or machine learning
             models. Human access to stored Google data occurs only when required by law, for
             security investigation, or with your explicit consent to troubleshoot a support request.
+          </p>
+        </section>
+
+        <section className="space-y-2">
+          <h2 className="text-base font-semibold text-ink">Who receives Google user data</h2>
+          <p>
+            We share Google user data only as needed to run Stream Cab, and only with:
+          </p>
+          <ul className="list-disc space-y-2 pl-5">
+            <li>
+              <strong className="font-semibold text-ink">Google Cloud (Firestore),</strong> our
+              database host, which stores your account identifier, encrypted YouTube tokens, and
+              upload history.
+            </li>
+            <li>
+              <strong className="font-semibold text-ink">Our server hosting provider,</strong> whose
+              machine runs the Stream Cab server that processes this data.
+            </li>
+            <li>
+              <strong className="font-semibold text-ink">
+                The capture PC at the arcade where you made the clip,
+              </strong>{" "}
+              run by that arcade. When you start an upload, it receives a short-lived YouTube access
+              token so it can send your clip to your channel.
+            </li>
+          </ul>
+          <p>
+            We do not share Google user data with advertisers, data brokers, or AI providers.
           </p>
         </section>
 
@@ -152,10 +181,11 @@ function PrivacyPage() {
             Storage, encryption, retention &amp; deletion
           </h2>
           <p>
-            If you connect YouTube, your OAuth refresh token is encrypted at rest (AES-256-GCM) in
-            Google Cloud Firestore. No OAuth client secrets or long-lived refresh tokens are ever
-            stored on arcade capture PCs — when you start an upload, only a short-lived access token
-            is sent to the capture PC so it can stream your extracted MP4 directly to YouTube.
+            Data sent between your browser, the Stream Cab server, arcade capture PCs, and Google is
+            encrypted in transit (HTTPS/TLS). If you connect YouTube, your OAuth access and refresh
+            tokens are also encrypted at rest (AES-256-GCM) in Google Cloud Firestore. No OAuth
+            client secrets or long-lived refresh tokens are ever stored on arcade capture PCs — when
+            you start an upload, only a short-lived access token is sent to the capture PC so it can stream your extracted MP4 directly to YouTube.
           </p>
           <p>
             Live DVR preview segments, 5-second filmstrip thumbnails, and private extracted MP4
@@ -171,13 +201,20 @@ function PrivacyPage() {
             waveform peak arrays for timeline scrubbing), clip metadata, and upload job history are
             stored in Google Cloud Firestore.
           </p>
+          <p>
+            We keep your YouTube tokens for an arcade until you disconnect YouTube there or ask us to
+            delete them. If Google reports that access was revoked or expired, we delete them the
+            next time we try to use them. We keep your account identifier and upload history,
+            including YouTube video IDs, until you ask us to delete them.
+          </p>
         </section>
 
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">Revoking access &amp; data requests</h2>
           <p>
-            You can disconnect a linked YouTube account per arcade inside the app, sign out at any
-            time, or permanently revoke Stream Cab&apos;s access from your{" "}
+            You can disconnect a linked YouTube account per arcade inside the app, which deletes the
+            YouTube tokens stored for that arcade. You can also sign out at any time, or permanently
+            revoke Stream Cab&apos;s access from your{" "}
             <a
               href="https://myaccount.google.com/permissions"
               target="_blank"
@@ -186,8 +223,8 @@ function PrivacyPage() {
             >
               Google Account Permissions
             </a>{" "}
-            page. To request removal of your display name, arcade access, or clip and upload
-            metadata, contact your arcade administrator directly or{" "}
+            page. To have your stored data deleted, including your Google account identifier, YouTube
+            tokens, display names, arcade access, and clip and upload history,{" "}
             {contactEmail ? (
               <>
                 email{" "}
@@ -200,7 +237,7 @@ function PrivacyPage() {
                 .
               </>
             ) : (
-              "reach out to the operator of the Stream Cab instance you use."
+              "contact the operator of the Stream Cab instance you use."
             )}
           </p>
         </section>

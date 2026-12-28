@@ -76,6 +76,19 @@ function UsersApp() {
         </div>
       ) : null}
 
+      <section className="mb-5 space-y-2 px-1 text-sm leading-relaxed text-muted">
+        <h2 className="text-lg font-semibold tracking-tight text-ink">What Stream Cab does</h2>
+        <p>
+          Stream Cab records rhythm game cabinets at participating arcades and gives players private
+          video clips of the songs they play. You can watch and download your clips. If you connect
+          YouTube, you can also choose clips to upload to your own channel as unlisted videos.
+        </p>
+        <p>
+          Signing in with Google keeps your clips private to you. We never ask for your email, name,
+          or profile photo.
+        </p>
+      </section>
+
       <section className="rounded-2xl border border-border bg-surface p-6 shadow-xl shadow-black/25 sm:p-7">
         <h2 className="text-lg font-semibold tracking-tight text-ink">Open an arcade</h2>
         <p className="mt-1.5 text-sm leading-relaxed text-muted">
