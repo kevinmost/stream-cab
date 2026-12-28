@@ -3,6 +3,7 @@ import type { ArcadeAPI } from "../lib/api";
 import { trimTrailingSlash } from "../lib/hub";
 import type { AdminOverviewResponse } from "../types";
 import { CabsSection } from "./admin/CabsSection";
+import { DangerZone } from "./admin/DangerZone";
 import { PlayersSection } from "./admin/PlayersSection";
 import { SettingsCard } from "./admin/SettingsCard";
 import { type Act, plainButton, useIsGone } from "./admin/ui";
@@ -110,6 +111,14 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
         api={api}
         arcade={data.arcade}
         invites={data.coadmin_invites}
+        publicURL={publicURL}
+        act={act}
+      />
+
+      <DangerZone
+        api={api}
+        arcade={data.arcade}
+        cabs={data.cabs}
         isOwner={data.is_arcade_owner}
         publicURL={publicURL}
         act={act}

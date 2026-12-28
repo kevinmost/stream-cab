@@ -51,13 +51,22 @@ export function cabStatus(cab: CabView | AdminCabSummary): Chip {
 export interface CollapsibleCardProps {
   title: string;
   chips?: Chip[];
+  /** Red, for things that are hard to undo. */
+  danger?: boolean;
   open: boolean;
   onToggle: () => void;
   /** Only mounted while open, so that closing the card stops any video and polling in it. */
   children: ReactNode;
 }
 
-export function CollapsibleCard({ title, chips = [], open, onToggle, children }: CollapsibleCardProps) {
+export function CollapsibleCard({
+  title,
+  chips = [],
+  danger = false,
+  open,
+  onToggle,
+  children,
+}: CollapsibleCardProps) {
   const panelId = useId();
   const cardRef = useRef<HTMLDivElement | null>(null);
 
@@ -72,7 +81,9 @@ export function CollapsibleCard({ title, chips = [], open, onToggle, children }:
   return (
     <div
       ref={cardRef}
-      className="scroll-mt-4 rounded-2xl border border-border bg-surface shadow-xl shadow-black/25"
+      className={`scroll-mt-4 rounded-2xl border bg-surface shadow-xl shadow-black/25 ${
+        danger ? "border-danger/50" : "border-border"
+      }`}
     >
       <h3>
         <button
@@ -80,12 +91,18 @@ export function CollapsibleCard({ title, chips = [], open, onToggle, children }:
           aria-expanded={open}
           aria-controls={open ? panelId : undefined}
           onClick={onToggle}
-          className={`flex min-h-14 w-full items-center gap-3 px-4 py-3 text-left transition hover:bg-elevated/60 sm:px-5 ${
-            open ? "rounded-t-2xl" : "rounded-2xl"
-          }`}
+          className={`flex min-h-14 w-full items-center gap-3 px-4 py-3 text-left transition sm:px-5 ${
+            danger ? "bg-danger/10 hover:bg-danger/20" : "hover:bg-elevated/60"
+          } ${open ? "rounded-t-2xl" : "rounded-2xl"}`}
         >
           <span className="flex min-w-0 flex-1 flex-col items-start gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-            <span className="max-w-full truncate text-base font-semibold text-ink">{title}</span>
+            <span
+              className={`max-w-full truncate text-base font-semibold ${
+                danger ? "text-red-200" : "text-ink"
+              }`}
+            >
+              {title}
+            </span>
             {chips.length > 0 ? (
               <span className="flex flex-wrap gap-1.5 sm:justify-end">
                 {chips.map((chip) => (

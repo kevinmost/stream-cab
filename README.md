@@ -100,7 +100,7 @@ A single arcade supports **multiple cabinets**, each with its own display name, 
 Repeat these steps for each cabinet:
 
 1. In **`https://stream.cab/admin`**, create a cabinet.
-2. Copy the one-time **Cab Daemon Token** (you can rotate it anytime).
+2. Copy the one-time **Cab Daemon Token** (you can rotate it anytime under **DANGER ZONE** at the bottom of the arcade's admin page).
 3. On that cabinet's Windows OBS PC, run the installer one-liner in PowerShell:
 
 ```powershell

@@ -8,7 +8,6 @@ import {
   type Act,
   cardClass,
   CopyRow,
-  dangerButton,
   Field,
   followCommand,
   inputClass,
@@ -58,7 +57,6 @@ export function CabsSection({ cabs, publicURL, githubRepo, ...rest }: CabsSectio
         <CabCard
           key={cab.id}
           {...rest}
-          publicURL={publicURL}
           cab={cab}
           open={openCabID === cab.id}
           onToggle={() => setOpenCabID((prev) => (prev === cab.id ? "" : cab.id))}
@@ -202,7 +200,7 @@ interface CabForm {
   low_bitrate_preview: boolean;
 }
 
-type CabCardProps = Pick<CabsSectionProps, "api" | "games" | "daemonVersion" | "publicURL" | "act"> & {
+type CabCardProps = Pick<CabsSectionProps, "api" | "games" | "daemonVersion" | "act"> & {
   cab: AdminCabSummary;
   open: boolean;
   onToggle: () => void;
@@ -225,7 +223,6 @@ function CabCard({
   cab,
   games,
   daemonVersion,
-  publicURL,
   act,
   open,
   onToggle,
@@ -234,7 +231,6 @@ function CabCard({
   const [edits, setEdits] = useState<Partial<CabForm>>({});
   const [saving, setSaving] = useState(false);
   const [job, setJob] = useState<JobState | null>(null);
-  const [token, setToken] = useState("");
   const isGone = useIsGone();
 
   const saved: CabForm = {
@@ -296,22 +292,6 @@ function CabCard({
       )
     ) {
       void runJob("restart", () => api.restartCab(cab.id), 45_000);
-    }
-  };
-
-  const rotateToken = () => {
-    if (
-      window.confirm(
-        `Make a new token for ${cab.name}? The cab disconnects until you enter the new token on its PC.`,
-      )
-    ) {
-      void act(async () => setToken((await api.rotateCabToken(cab.id)).cab_token ?? ""));
-    }
-  };
-
-  const deleteCab = () => {
-    if (window.confirm(`Permanently delete ${cab.name} and its timeline?`)) {
-      void act(() => api.deleteCab(cab.id));
     }
   };
 
@@ -462,28 +442,6 @@ function CabCard({
           ) : null}
           {job ? <Notice tone={job.tone}>{job.message}</Notice> : null}
           {job?.detection ? <DetectionResult result={job.detection} /> : null}
-        </div>
-
-        <div className="space-y-3 border-t border-border/70 pt-4">
-          {token ? (
-            <div className="space-y-2">
-              <p className="text-xs leading-relaxed text-amber-200">
-                New token for {cab.name}. Copy it now, because it is shown only once. On the
-                cab&apos;s PC, run{" "}
-                <code className="font-mono text-ink">stream-cab-daemon.exe setup</code> and enter it
-                with the server URL {publicURL}.
-              </p>
-              <CopyRow text={token} />
-            </div>
-          ) : null}
-          <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={rotateToken} className={plainButton}>
-              New token
-            </button>
-            <button type="button" onClick={deleteCab} className={dangerButton}>
-              Delete cab
-            </button>
-          </div>
         </div>
       </div>
     </CollapsibleCard>

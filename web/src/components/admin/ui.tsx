@@ -10,6 +10,7 @@ const BUTTON =
   "inline-flex min-h-11 items-center justify-center rounded-xl px-4 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50";
 export const primaryButton = `${BUTTON} bg-accent text-white hover:bg-accent-hover`;
 export const plainButton = `${BUTTON} border border-border-strong bg-elevated text-ink hover:bg-border`;
+export const warnButton = `${BUTTON} border border-warn/45 bg-warn/15 text-amber-200 hover:bg-warn/25`;
 export const dangerButton = `${BUTTON} border border-danger/40 bg-danger/15 text-red-200 hover:bg-danger/25`;
 export const cardClass = "rounded-2xl border border-border bg-surface shadow-xl shadow-black/25";
 export const inputClass =
