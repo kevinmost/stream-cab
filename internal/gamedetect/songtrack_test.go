@@ -1,0 +1,241 @@
+package gamedetect
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/kevinmost/stream-cab/internal/cloudstore"
+)
+
+var trackBase = time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+
+func at(sec int) time.Time { return trackBase.Add(time.Duration(sec) * time.Second) }
+
+// feed records the same screen once per second from second `from` through second `to`.
+func feed(tr *AnnotationTracker, from, to int, screen Screen) {
+	for s := from; s <= to; s++ {
+		tr.RecordScreen(at(s), screen)
+	}
+}
+
+// feedSelect shows Song Select with ALICE choosing "Selected Song" S21.
+func feedSelect(tr *AnnotationTracker, from, to int) {
+	feed(tr, from, to, ScreenSongSelect)
+	tr.RecordFrame(at(to), DetectionResult{Tags: []string{"ALICE#1234"}, P1Tag: "ALICE#1234"})
+	tr.RecordSelection(at(to), DetectedSongResult{
+		Title:   "Selected Song",
+		Players: []DetectedSongPlayer{{Side: 1, Chart: "S21", Score: 990000}},
+	})
+}
+
+var resultFrame = DetectionResult{
+	IsStageResult: true,
+	Song: &DetectedSongResult{
+		Title:   "Result Song",
+		Players: []DetectedSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S21", Score: 950000}},
+	},
+}
+
+func wantSongs(t *testing.T, tr *AnnotationTracker, n int) []cloudstore.DVRSongAnnotation {
+	t.Helper()
+	songs := tr.SnapshotSongs()
+	if len(songs) != n {
+		t.Fatalf("got %d songs, want %d: %+v", len(songs), n, songs)
+	}
+	return songs
+}
+
+func wantRange(t *testing.T, s cloudstore.DVRSongAnnotation, start, end time.Time, outcome string) {
+	t.Helper()
+	if !s.StartTime.Equal(start) || !s.EndTime.Equal(end) || s.Outcome != outcome {
+		t.Fatalf("got [%v, %v] %q, want [%v, %v] %q", s.StartTime, s.EndTime, s.Outcome, start, end, outcome)
+	}
+}
+
+func TestStageTrackingFinished(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feedSelect(tr, 0, 30)
+	feed(tr, 31, 39, ScreenUnknown)
+	feed(tr, 40, 160, ScreenStage)
+	wantSongs(t, tr, 0)
+	feed(tr, 161, 165, ScreenUnknown)
+	feed(tr, 166, 180, ScreenResult)
+	// Results missing a field are not filled in from Song Select. OCR arrives late.
+	tr.RecordFrame(at(170), DetectionResult{IsStageResult: true, Song: &DetectedSongResult{
+		Players: []DetectedSongPlayer{{Side: 1, Score: 950000}},
+	}})
+	s := wantSongs(t, tr, 1)[0]
+	wantRange(t, s, at(40).Add(-songLeadIn), at(180).Add(songTail), cloudstore.SongOutcomeFinished)
+	if !s.SightedEnd().Equal(at(180)) {
+		t.Fatalf("SightedEnd = %v", s.SightedEnd())
+	}
+	if s.Title != "" || len(s.Players) != 1 || s.Players[0].Chart != "" {
+		t.Fatalf("results were filled from Song Select: %+v", s)
+	}
+}
+
+func TestStageTrackingFailedUsesSongSelect(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feedSelect(tr, 0, 30)
+	feed(tr, 40, 70, ScreenStage)
+	feed(tr, 71, 80, ScreenFail)
+	feed(tr, 81, 90, ScreenResult) // The fail screen already decided the outcome.
+	s := wantSongs(t, tr, 1)[0]
+	wantRange(t, s, at(30), at(80).Add(songTail), cloudstore.SongOutcomeFailed)
+	if s.Title != "Selected Song" || len(s.Players) != 1 {
+		t.Fatalf("unexpected song info: %+v", s)
+	}
+	if p := s.Players[0]; p.RawTag != "ALICE#1234" || p.Chart != "S21" || p.Score != 0 {
+		t.Fatalf("unexpected player: %+v", p)
+	}
+}
+
+func TestStageTrackingIgnoresStaleSongSelect(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feedSelect(tr, 0, 10)
+	feed(tr, 11, 99, ScreenUnknown)
+	feed(tr, 100, 130, ScreenStage)
+	feed(tr, 131, 135, ScreenFail)
+	if s := wantSongs(t, tr, 1)[0]; s.Title != "" || len(s.Players) != 0 {
+		t.Fatalf("stale Song Select data was used: %+v", s)
+	}
+}
+
+func TestStageTrackingEndedEarly(t *testing.T) {
+	for name, after := range map[string]func(*AnnotationTracker){
+		"timeout":        func(tr *AnnotationTracker) { feed(tr, 71, 101, ScreenUnknown) },
+		"song select":    func(tr *AnnotationTracker) { feedSelect(tr, 71, 76) },
+		"next stage":     func(tr *AnnotationTracker) { feed(tr, 71, 79, ScreenUnknown); feed(tr, 80, 81, ScreenStage) },
+		"recording stop": func(tr *AnnotationTracker) { tr.EndOpenSong() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr := NewAnnotationTracker("")
+			feed(tr, 40, 70, ScreenStage)
+			after(tr)
+			wantRange(t, wantSongs(t, tr, 1)[0], at(30), at(70), cloudstore.SongOutcomeEndedEarly)
+		})
+	}
+}
+
+func TestStageTrackingDropsVeryShortSong(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 40, 54, ScreenStage)
+	feed(tr, 55, 90, ScreenUnknown)
+	wantSongs(t, tr, 0)
+}
+
+func TestStageTrackingMisreads(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 0, 0, ScreenStage) // A single false sighting does not start a song.
+	feed(tr, 1, 39, ScreenUnknown)
+	feed(tr, 40, 60, ScreenStage)
+	feed(tr, 61, 61, ScreenResult) // PERFECT/GREAT judgments can look like results mid-song.
+	feedSelect(tr, 62, 62)
+	feed(tr, 63, 64, ScreenUnknown)
+	feed(tr, 65, 100, ScreenStage)
+	wantSongs(t, tr, 0)
+	feed(tr, 101, 110, ScreenResult)
+	wantRange(t, wantSongs(t, tr, 1)[0], at(30), at(110).Add(songTail), cloudstore.SongOutcomeFinished)
+}
+
+func TestStageTrackingLateResultReplacesEndedEarly(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 40, 70, ScreenStage)
+	feed(tr, 71, 104, ScreenUnknown)
+	feed(tr, 105, 110, ScreenResult)
+	tr.RecordFrame(at(106), resultFrame)
+	s := wantSongs(t, tr, 1)[0]
+	wantRange(t, s, at(30), at(110).Add(songTail), cloudstore.SongOutcomeFinished)
+	if s.Title != "Result Song" {
+		t.Fatalf("title = %q", s.Title)
+	}
+}
+
+func TestStageTrackingRangesDoNotOverlap(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 0, 30, ScreenStage)
+	feed(tr, 33, 40, ScreenResult)
+	feed(tr, 48, 80, ScreenStage)
+	feed(tr, 83, 90, ScreenResult)
+	songs := wantSongs(t, tr, 2)
+	if !songs[1].StartTime.Equal(songs[0].EndTime) {
+		t.Fatalf("second song starts at %v, want %v", songs[1].StartTime, songs[0].EndTime)
+	}
+}
+
+func TestStageTrackingResumesAfterRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "annotations.json")
+	feed(NewAnnotationTracker(path), 40, 70, ScreenStage)
+
+	tr := NewAnnotationTracker(path)
+	feed(tr, 110, 112, ScreenUnknown)
+	feed(tr, 113, 150, ScreenStage)
+	feed(tr, 153, 160, ScreenResult)
+	wantRange(t, wantSongs(t, tr, 1)[0], at(30), at(160).Add(songTail), cloudstore.SongOutcomeFinished)
+
+	// Never seen again: ends at the last saved sighting, at most openSongSaveInterval old.
+	feed(NewAnnotationTracker(path), 200, 230, ScreenStage)
+	tr = NewAnnotationTracker(path)
+	feed(tr, 400, 401, ScreenUnknown)
+	s := wantSongs(t, tr, 2)[1]
+	if s.Outcome != cloudstore.SongOutcomeEndedEarly || !s.StartTime.Equal(at(190)) ||
+		s.EndTime.After(at(230)) || s.EndTime.Before(at(230).Add(-openSongSaveInterval)) {
+		t.Fatalf("unexpected interrupted song: %+v", s)
+	}
+}
+
+func TestStageTrackingFallbackWarnsWithoutStage(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	warned := 0
+	tr.Warn = func(string, ...any) { warned++ }
+	feedSelect(tr, 0, 30)
+	feed(tr, 31, 149, ScreenUnknown)
+	feed(tr, 150, 160, ScreenResult)
+	wantSongs(t, tr, 0) // Nothing to show until the results are read.
+	tr.RecordFrame(at(160), resultFrame)
+	wantRange(t, wantSongs(t, tr, 1)[0], at(30), at(160).Add(songTail), cloudstore.SongOutcomeFinished)
+	if warned != 1 {
+		t.Fatalf("warned %d times, want 1", warned)
+	}
+}
+
+func TestStageTrackingSelectionReadAfterStageAppears(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 0, 10, ScreenSongSelect)
+	feed(tr, 15, 20, ScreenStage)
+	tr.RecordSelection(at(10), DetectedSongResult{Title: "Slow OCR"})
+	feed(tr, 21, 40, ScreenStage)
+	feed(tr, 43, 45, ScreenFail)
+	if s := wantSongs(t, tr, 1)[0]; s.Title != "Slow OCR" {
+		t.Fatalf("title = %q", s.Title)
+	}
+}
+
+func TestStageTrackingPassAndFailFromPlates(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 0, 30, ScreenStage)
+	feed(tr, 34, 50, ScreenResult)
+	results := func(sec, score int, p1Plate bool) {
+		p1 := DetectedSongPlayer{Side: 1, Chart: "S21", Score: score, HasPlate: p1Plate}
+		if p1Plate {
+			p1.Plate = "ROUGH"
+		}
+		tr.RecordFrame(at(sec), DetectionResult{IsStageResult: true, Song: &DetectedSongResult{
+			Title:   "Song",
+			Players: []DetectedSongPlayer{p1, {Side: 2, Chart: "S18", Score: score}},
+		}})
+	}
+	results(34, 0, false)      // Scores have not appeared yet.
+	results(37, 900000, false) // The plate has not appeared yet.
+	for _, p := range wantSongs(t, tr, 1)[0].Players {
+		if p.Result != "" {
+			t.Fatalf("decided too early: %+v", p)
+		}
+	}
+	results(40, 900000, true)
+	p := wantSongs(t, tr, 1)[0].Players
+	if p[0].Result != cloudstore.PlayerPassed || p[0].Plate != "ROUGH" || p[1].Result != cloudstore.PlayerFailed || p[1].Plate != "" {
+		t.Fatalf("got %+v", p)
+	}
+}

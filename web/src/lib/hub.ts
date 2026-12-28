@@ -9,6 +9,55 @@ export function formatScoreShort(score?: number): string {
   return score >= 1_000_000 ? "PG" : `${Math.floor(score / 1000)}k`;
 }
 
+/** Lowest score for each grade, best first. Keep in sync with internal/gamedetect/score.go. */
+const SCORE_GRADES: [number, string][] = [
+  [995_000, "SSS+"],
+  [990_000, "SSS"],
+  [985_000, "SS+"],
+  [980_000, "SS"],
+  [975_000, "S+"],
+  [970_000, "S"],
+  [960_000, "AAA+"],
+  [950_000, "AAA"],
+  [940_000, "AA+"],
+  [920_000, "AA"],
+  [900_000, "A+"],
+  [800_000, "A"],
+  [700_000, "B"],
+  [600_000, "C"],
+  [500_000, "D"],
+];
+
+export function gradeForScore(score?: number): string {
+  if (!score || score <= 0) return "";
+  return SCORE_GRADES.find(([min]) => score >= min)?.[1] ?? "F";
+}
+
+/** Score with grade and plate, such as "946k AA+ RG", or just "PG" for a perfect game. */
+export function formatResultShort(score?: number, plate?: string): string {
+  if (score && score >= 1_000_000) return formatScoreShort(score);
+  return [formatScoreShort(score), gradeForScore(score), plate ? `${plate[0]}G` : ""]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/**
+ * Title such as "NOVA Gargoyle S21 946k AA+ RG". Keep in sync with formatAutoSaveClipTitle in
+ * internal/cloudserver/autosave.go.
+ */
+export function songClipTitle(
+  songTitle: string,
+  player: { raw_tag?: string; chart?: string; score?: number; plate?: string } | undefined,
+): string {
+  const stats = [player?.chart, formatResultShort(player?.score, player?.plate)].filter(Boolean).join(" ");
+  if (!songTitle && !stats) return "";
+  const name = player?.raw_tag?.split("#")[0] ?? "";
+  const rest = [name, stats].filter(Boolean).join(" ");
+  // Shorten the song title rather than losing the result.
+  const title = songTitle.slice(0, Math.max(0, 99 - rest.length)).trim();
+  return [name, title, stats].filter(Boolean).join(" ");
+}
+
 export function trimTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
 }

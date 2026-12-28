@@ -393,8 +393,8 @@ func TestPIUPhoenix2StageResultAndSongTracking(t *testing.T) {
 	if len(songs) != 1 {
 		t.Fatalf("got %d songs, want 1: %+v", len(songs), songs)
 	}
-	if !songs[0].StartTime.Equal(t0) || !songs[0].EndTime.Equal(t2) {
-		t.Fatalf("song span = [%v, %v], want [%v, %v]", songs[0].StartTime, songs[0].EndTime, t0, t2)
+	if !songs[0].StartTime.Equal(t0) || !songs[0].EndTime.Equal(t2.Add(songTail)) {
+		t.Fatalf("song span = [%v, %v], want [%v, %v]", songs[0].StartTime, songs[0].EndTime, t0, t2.Add(songTail))
 	}
 	if songs[0].Players[0].Score != 912345 || songs[0].Players[0].Chart != "S21" {
 		t.Fatalf("expected merged song player score=912345 chart=S21, got %+v", songs[0].Players[0])

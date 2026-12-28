@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,7 +226,7 @@ func TestAutoSaveEndToEndAndDeduplication(t *testing.T) {
 	if !cl.AutoSaved || cl.Status != cloudstore.ClipStatusQueued {
 		t.Fatalf("unexpected clip status/flag: %+v", cl)
 	}
-	wantTitle := "Gargoyle - FULL SONG - S21 853k"
+	wantTitle := "ALICE Gargoyle - FULL SONG - S21 853k A"
 	if cl.Title != wantTitle {
 		t.Fatalf("clip title = %q, want %q", cl.Title, wantTitle)
 	}
@@ -398,10 +399,10 @@ func TestAutoSaveTwoPlayerCapAndFallbacks(t *testing.T) {
 	env.postTimeline(t, chunks, nil, []cloudstore.DVRSongAnnotation{song2P})
 	aliceClips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10)
 	bobClips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-bob", env.arcade.Slug, 10)
-	if len(aliceClips) != 1 || aliceClips[0].Title != "Dignity S22 901k" {
+	if len(aliceClips) != 1 || aliceClips[0].Title != "ALICE Dignity S22 901k A+" {
 		t.Fatalf("unexpected alice 2P clip: %+v", aliceClips)
 	}
-	if len(bobClips) != 1 || bobClips[0].Title != "Dignity D20 988k" {
+	if len(bobClips) != 1 || bobClips[0].Title != "BOB Dignity D20 988k SS+" {
 		t.Fatalf("unexpected bob 2P clip: %+v", bobClips)
 	}
 	if aliceClips[0].ID == bobClips[0].ID {
@@ -612,5 +613,68 @@ func TestAutoSaveAccessControlOptOutPriorityAndAPIs(t *testing.T) {
 	}
 	if !me.User.AutoSaveSessions || me.User.GameTags["piu_phoenix_2"] != "ALICE#1111" || len(me.SupportedGames) == 0 {
 		t.Fatalf("unexpected /me payload: %+v", me)
+	}
+}
+
+func TestAutoSaveSongOutcomesAndPaddedRanges(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", true, now.Add(-30*time.Minute))
+
+	players := []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S21"}}
+	failedEnd := now.Add(-8 * time.Minute)
+	unnamedEnd := now.Add(-2 * time.Minute)
+	songs := []cloudstore.DVRSongAnnotation{
+		{StartTime: failedEnd.Add(-time.Minute), EndTime: failedEnd, TailSec: 5, Outcome: cloudstore.SongOutcomeFailed, Title: "Halcyon", Players: players},
+		{StartTime: now.Add(-6 * time.Minute), EndTime: now.Add(-5 * time.Minute), Outcome: cloudstore.SongOutcomeEndedEarly, Title: "Reset", Players: players},
+		// No title or players, and recording stopped inside the padding.
+		{StartTime: unnamedEnd.Add(-time.Minute), EndTime: unnamedEnd, TailSec: 5, Outcome: cloudstore.SongOutcomeFailed},
+	}
+	anns := []cloudstore.DVRAnnotation{{StartTime: now.Add(-4 * time.Minute), EndTime: unnamedEnd.Add(-5 * time.Second), Side: 1, RawTags: []string{"ALICE#1234"}}}
+	chunkEnd := unnamedEnd.Add(-3 * time.Second)
+	chunks := []cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-15 * time.Minute), EndTime: chunkEnd}}
+	if err := env.store.UpdateCabHeartbeat(ctx, env.cab.ID, cloudstore.CabHeartbeat{OBSConnected: true, SeenAt: now}); err != nil {
+		t.Fatalf("UpdateCabHeartbeat: %v", err)
+	}
+	env.postTimeline(t, chunks, anns, songs)
+
+	tl, err := env.store.GetCabTimeline(ctx, env.cab.ID)
+	if err != nil || len(tl.Songs) != 3 || tl.Songs[1].Outcome != cloudstore.SongOutcomeEndedEarly || tl.Songs[0].TailSec != 5 {
+		t.Fatalf("stored songs = %+v, err %v", tl.Songs, err)
+	}
+	clips, err := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10)
+	if err != nil || len(clips) != 2 {
+		t.Fatalf("expected clips for the 2 failed songs only, got (%+v, %v)", clips, err)
+	}
+	for _, cl := range clips {
+		if cl.Title == "ALICE Halcyon S21" {
+			if !cl.EndTime.Equal(failedEnd) {
+				t.Fatalf("padded song was padded again: end %v, want %v", cl.EndTime, failedEnd)
+			}
+		} else if !cl.EndTime.Equal(chunkEnd) {
+			t.Fatalf("unexpected unnamed clip: %+v", cl)
+		}
+	}
+}
+
+func TestFormatAutoSaveClipTitle(t *testing.T) {
+	nova := cloudstore.DVRSongPlayer{RawTag: "NOVA#7410", Chart: "S21", Score: 946612, Plate: "ROUGH"}
+	bob := cloudstore.DVRSongPlayer{RawTag: "BOB#2222", Chart: "S21", Score: 333792}
+	perfect := cloudstore.DVRSongPlayer{RawTag: "NOVA#7410", Chart: "D9", Score: 1_000_000, Plate: "PERFECT"}
+	for _, tc := range []struct {
+		song   string
+		player cloudstore.DVRSongPlayer
+		want   string
+	}{
+		{"Gargoyle", nova, "NOVA Gargoyle S21 946k AA+ RG"},
+		{"Gargoyle", bob, "BOB Gargoyle S21 333k F"},
+		{"Gargoyle", perfect, "NOVA Gargoyle D9 PG"},
+		{"", nova, "NOVA S21 946k AA+ RG"},
+		{strings.Repeat("x", 120), nova, "NOVA " + strings.Repeat("x", 79) + " S21 946k AA+ RG"},
+	} {
+		if got := formatAutoSaveClipTitle(tc.song, tc.player, "Cab", time.Time{}, time.UTC); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
+		}
 	}
 }

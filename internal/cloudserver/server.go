@@ -1791,6 +1791,8 @@ type dvrSongPlayerView struct {
 	Side    int    `json:"side,omitempty"`
 	Chart   string `json:"chart,omitempty"`
 	Score   int    `json:"score,omitempty"`
+	Result  string `json:"result,omitempty"`
+	Plate   string `json:"plate,omitempty"`
 	Mapped  bool   `json:"mapped"`
 	IsMe    bool   `json:"is_me"`
 }
@@ -1798,6 +1800,7 @@ type dvrSongPlayerView struct {
 type dvrSongView struct {
 	StartTime time.Time           `json:"start_time"`
 	EndTime   time.Time           `json:"end_time"`
+	Outcome   string              `json:"outcome,omitempty"`
 	Title     string              `json:"title"`
 	Players   []dvrSongPlayerView `json:"players"`
 }
@@ -2380,6 +2383,8 @@ func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlu
 				Side:   sp.Side,
 				Chart:  strings.ToUpper(strings.TrimSpace(sp.Chart)),
 				Score:  sp.Score,
+				Result: sp.Result,
+				Plate:  sp.Plate,
 			}
 			if normTag != "" {
 				for _, p := range profiles {
@@ -2402,10 +2407,11 @@ func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlu
 			}
 			players = append(players, pv)
 		}
-		if strings.TrimSpace(song.Title) != "" || len(players) > 0 {
+		if strings.TrimSpace(song.Title) != "" || len(players) > 0 || song.Outcome != cloudstore.SongOutcomeFinished {
 			out = append(out, dvrSongView{
 				StartTime: song.StartTime.UTC(),
 				EndTime:   song.EndTime.UTC(),
+				Outcome:   song.Outcome,
 				Title:     strings.TrimSpace(song.Title),
 				Players:   players,
 			})
@@ -4322,6 +4328,14 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 				if score < 0 || score > 1_000_000 {
 					score = 0
 				}
+				result := sp.Result
+				if result != cloudstore.PlayerPassed && result != cloudstore.PlayerFailed {
+					result = ""
+				}
+				plate := sp.Plate
+				if !gamedetect.IsPlate(plate) {
+					plate = ""
+				}
 				side := sp.Side
 				if side != 1 && side != 2 {
 					side = 0
@@ -4334,9 +4348,15 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 					Side:   side,
 					Chart:  chart,
 					Score:  score,
+					Result: result,
+					Plate:  plate,
 				})
 			}
-			if title == "" && len(players) == 0 {
+			outcome := sng.Outcome
+			if outcome != cloudstore.SongOutcomeFailed && outcome != cloudstore.SongOutcomeEndedEarly {
+				outcome = cloudstore.SongOutcomeFinished
+			}
+			if title == "" && len(players) == 0 && outcome == cloudstore.SongOutcomeFinished {
 				continue
 			}
 			start := sng.StartTime.UTC()
@@ -4347,6 +4367,8 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			songs = append(songs, cloudstore.DVRSongAnnotation{
 				StartTime: start,
 				EndTime:   end,
+				TailSec:   min(max(sng.TailSec, 0), end.Sub(start).Seconds()),
+				Outcome:   outcome,
 				Title:     title,
 				Players:   players,
 			})
