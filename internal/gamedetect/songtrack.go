@@ -316,10 +316,11 @@ func (t *AnnotationTracker) recordOutcomeLocked(now time.Time, outcome string, s
 				}
 				*last = next
 				return true
-			case last.Outcome != outcome:
+			case last.Outcome == cloudstore.SongOutcomeFinished && outcome == cloudstore.SongOutcomeFailed:
 				// The first outcome screen decides how the song ended.
 				return false
 			}
+			// A Stage Result after a fail screen still has the scores of the failed song.
 			if next.EndTime.After(last.EndTime) {
 				last.EndTime = next.EndTime
 				last.TailSec = next.TailSec

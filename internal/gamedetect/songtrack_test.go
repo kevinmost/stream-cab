@@ -80,7 +80,6 @@ func TestStageTrackingFailedUsesSongSelect(t *testing.T) {
 	feedSelect(tr, 0, 30)
 	feed(tr, 40, 70, ScreenStage)
 	feed(tr, 71, 80, ScreenFail)
-	feed(tr, 81, 90, ScreenResult) // The fail screen already decided the outcome.
 	s := wantSongs(t, tr, 1)[0]
 	wantRange(t, s, at(30), at(80).Add(songTail), cloudstore.SongOutcomeFailed)
 	if s.Title != "Selected Song" || len(s.Players) != 1 {
@@ -88,6 +87,34 @@ func TestStageTrackingFailedUsesSongSelect(t *testing.T) {
 	}
 	if p := s.Players[0]; p.RawTag != "ALICE#1234" || p.Chart != "S21" || p.Score != 0 {
 		t.Fatalf("unexpected player: %+v", p)
+	}
+}
+
+func TestStageTrackingFailedThenResult(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feedSelect(tr, 0, 30)
+	feed(tr, 40, 70, ScreenStage)
+	feed(tr, 71, 80, ScreenFail)
+	feed(tr, 81, 90, ScreenResult)
+	for _, r := range [][2]int{{84, 210000}, {86, 333792}, {90, 333792}} {
+		tr.RecordFrame(at(r[0]), DetectionResult{IsStageResult: true, Song: &DetectedSongResult{
+			Players: []DetectedSongPlayer{{Side: 1, Chart: "S21", Score: r[1]}},
+		}})
+	}
+	feed(tr, 91, 92, ScreenFail)
+	s := wantSongs(t, tr, 1)[0]
+	if s.Outcome != cloudstore.SongOutcomeFailed || !s.StartTime.Equal(at(30)) || s.EndTime.Before(at(90).Add(songTail)) {
+		t.Fatalf("unexpected song: %+v", s)
+	}
+	if s.Title != "Selected Song" || len(s.Players) != 1 {
+		t.Fatalf("unexpected song info: %+v", s)
+	}
+	p := s.Players[0]
+	if p.RawTag != "ALICE#1234" || p.Chart != "S21" || p.Score != 333792 || p.Plate != "" {
+		t.Fatalf("unexpected player: %+v", p)
+	}
+	if got := FormatResultShort(p.Score, p.Plate); got != "333k F" {
+		t.Fatalf("label = %q", got)
 	}
 }
 
