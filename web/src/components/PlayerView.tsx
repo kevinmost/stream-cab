@@ -4,6 +4,7 @@ import { arcadeLoginURL } from "../lib/hub";
 import type { CabView, ClipItem, JobItem, PlayerAccess } from "../types";
 import { AccessGate } from "./AccessGate";
 import { ClipCard } from "./ClipCard";
+import { useConfirmDialog } from "./ConfirmDialog";
 import { LiveView } from "./LiveView";
 
 export interface PlayerViewProps {
@@ -65,6 +66,7 @@ export function PlayerView({
   onRefreshMe,
   onAlert,
 }: PlayerViewProps) {
+  const { confirm, dialog: confirmDialog } = useConfirmDialog();
   const [activeClipID, setActiveClipID] = useState<string | null>(null);
   const [visibleClipCount, setVisibleClipCount] = useState(CLIPS_PAGE_SIZE);
   const [uploadingClipIDs, setUploadingClipIDs] = useState<Set<string>>(() => new Set());
@@ -187,7 +189,12 @@ export function PlayerView({
   const handleDeleteClip = useCallback(
     async (clip: ClipItem) => {
       const title = clip.title || "this clip";
-      if (!window.confirm(`Delete "${title}"?`)) {
+      const confirmed = await confirm({
+        title: "Delete clip?",
+        message: `Delete "${title}"?`,
+        confirmLabel: "Delete clip",
+      });
+      if (!confirmed || !mountedRef.current) {
         return;
       }
       onAlert("");
@@ -211,7 +218,7 @@ export function PlayerView({
         }
       }
     },
-    [api, onAlert, onClipsUpdated],
+    [api, confirm, onAlert, onClipsUpdated],
   );
 
   const showCabName = cabs.length > 1;
@@ -309,6 +316,8 @@ export function PlayerView({
           onAlert={onAlert}
         />
       ) : null}
+
+      {confirmDialog}
     </div>
   );
 }

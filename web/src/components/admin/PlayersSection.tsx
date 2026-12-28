@@ -2,6 +2,7 @@ import { type FormEvent, useId, useState } from "react";
 import type { ArcadeAPI } from "../../lib/api";
 import { formatRelativeTime } from "../../lib/hub";
 import type { AdminPlayer, AdminUnmappedTag, GameProfile, PlayerRole } from "../../types";
+import { type ConfirmDialogOptions, useConfirmDialog } from "../ConfirmDialog";
 import {
   type Act,
   cardClass,
@@ -12,6 +13,7 @@ import {
   primaryButton,
   SectionHeading,
   Switch,
+  useIsGone,
 } from "./ui";
 
 const ROLE_LABEL: Record<PlayerRole, string> = {
@@ -33,6 +35,7 @@ export interface PlayersSectionProps {
 
 export function PlayersSection({ api, players, games, unlinkedTags, act }: PlayersSectionProps) {
   const headingId = useId();
+  const { confirm, dialog: confirmDialog } = useConfirmDialog();
   const byName = (a: AdminPlayer, b: AdminPlayer) => a.display_name.localeCompare(b.display_name);
   const requests = players
     .filter((p) => p.status === "pending")
@@ -63,7 +66,14 @@ export function PlayersSection({ api, players, games, unlinkedTags, act }: Playe
       <div className={cardClass}>
         <ul className="divide-y divide-border/70">
           {members.map((player) => (
-            <PlayerRow key={player.user_sub} api={api} player={player} games={games} act={act} />
+            <PlayerRow
+              key={player.user_sub}
+              api={api}
+              player={player}
+              games={games}
+              act={act}
+              confirm={confirm}
+            />
           ))}
         </ul>
         {approved.every((p) => p.role !== "player") && requests.length === 0 ? (
@@ -92,6 +102,7 @@ export function PlayersSection({ api, players, games, unlinkedTags, act }: Playe
           </ul>
         </details>
       ) : null}
+      {confirmDialog}
     </section>
   );
 }
@@ -173,13 +184,25 @@ function BlockedRow({ api, player, act }: RowProps) {
   );
 }
 
-function PlayerRow({ api, player, games, act }: RowProps & { games: GameProfile[] }) {
+function PlayerRow({
+  api,
+  player,
+  games,
+  act,
+  confirm,
+}: RowProps & {
+  games: GameProfile[];
+  confirm: (options: ConfirmDialogOptions) => Promise<boolean>;
+}) {
   const [busy, run] = useBusy(act);
+  const isGone = useIsGone();
   const { user_sub: sub, display_name: name, role } = player;
   const approved = player.status === "approved";
 
-  const ask = (question: string, change: () => Promise<unknown>) => () => {
-    if (window.confirm(question)) void run(change);
+  const ask = (options: ConfirmDialogOptions, change: () => Promise<unknown>) => () => {
+    void confirm(options).then((confirmed) => {
+      if (confirmed && !isGone()) void run(change);
+    });
   };
   const items: MenuItem[] =
     role === "admin"
@@ -187,8 +210,13 @@ function PlayerRow({ api, player, games, act }: RowProps & { games: GameProfile[
           {
             label: "Remove admin role",
             danger: true,
-            onSelect: ask(`Remove ${name} as an admin of this arcade?`, () =>
-              api.removeArcadeAdmin(sub),
+            onSelect: ask(
+              {
+                title: "Remove admin role?",
+                message: `Remove ${name} as an admin of this arcade?`,
+                confirmLabel: "Remove admin",
+              },
+              () => api.removeArcadeAdmin(sub),
             ),
           },
         ]
@@ -199,7 +227,12 @@ function PlayerRow({ api, player, games, act }: RowProps & { games: GameProfile[
                   {
                     label: "Make admin",
                     onSelect: ask(
-                      `Make ${name} an admin? They can then change everything on this page.`,
+                      {
+                        title: `Make ${name} an admin?`,
+                        message: "They can then change everything on this page.",
+                        confirmLabel: "Make admin",
+                        tone: "warn",
+                      },
                       () => api.addArcadeAdmin(sub),
                     ),
                   },
@@ -214,7 +247,11 @@ function PlayerRow({ api, player, games, act }: RowProps & { games: GameProfile[
               label: "Remove",
               danger: true,
               onSelect: ask(
-                `Remove ${name}? This also unlinks their AMPass. They can ask to join again.`,
+                {
+                  title: `Remove ${name}?`,
+                  message: "This also unlinks their AMPass. They can ask to join again.",
+                  confirmLabel: "Remove",
+                },
                 () => api.removePlayer(sub),
               ),
             },
