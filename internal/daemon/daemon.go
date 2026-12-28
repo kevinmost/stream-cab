@@ -571,7 +571,7 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 
 	// Full size frames are only needed for reading text, so gameplay is checked with small ones.
 	playing := g.lastScreen == gamedetect.ScreenStage || g.lastScreen == gamedetect.ScreenDemo
-	ocrDue := !playing && now.Sub(g.lastOCRAt) >= gameOCRInterval
+	ocrDue := !playing && !d.annotations.InBasicMode(now) && now.Sub(g.lastOCRAt) >= gameOCRInterval
 	full := ocrDue || g.lastScreen == gamedetect.ScreenSongSelect
 	width, height := gamedetect.ScreenCaptureWidth, gamedetect.ScreenCaptureHeight
 	if full {
@@ -603,7 +603,12 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 	}
 	g.lastScreen = screen
 
-	if !ocrDue || screen == gamedetect.ScreenStage || screen == gamedetect.ScreenDemo || screen == gamedetect.ScreenFail {
+	if !ocrDue {
+		return
+	}
+	switch screen {
+	case gamedetect.ScreenStage, gamedetect.ScreenDemo, gamedetect.ScreenFail,
+		gamedetect.ScreenBasicSelect, gamedetect.ScreenBasicResult:
 		return
 	}
 	// OCR can take longer than the sample interval, so it must not hold up screen checks.
@@ -1634,6 +1639,8 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 			detail = "Song in progress (STAGE indicator found)."
 		} else if res.Screen == gamedetect.ScreenDemo {
 			detail = "Demo play found. Demos are not recorded as songs."
+		} else if res.Screen == gamedetect.ScreenBasicSelect || res.Screen == gamedetect.ScreenBasicResult {
+			detail = "Basic Mode found (no player names). Basic Mode is not recorded as songs."
 		} else if res.Screen == gamedetect.ScreenFail {
 			detail = "Fail screen found."
 		}

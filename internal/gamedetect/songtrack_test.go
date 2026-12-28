@@ -275,3 +275,62 @@ func TestStageTrackingKeepsRealSongBeforeDemo(t *testing.T) {
 	feed(tr, 116, 150, ScreenDemo)
 	wantRange(t, wantSongs(t, tr, 1)[0], at(40).Add(-songLeadIn), at(100), cloudstore.SongOutcomeEndedEarly)
 }
+
+func TestStageTrackingIgnoresBasicMode(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 0, 20, ScreenBasicSelect)
+	feed(tr, 21, 25, ScreenUnknown)
+	feed(tr, 26, 120, ScreenStage)
+	feed(tr, 123, 140, ScreenBasicResult)
+	feed(tr, 145, 160, ScreenBasicSelect)
+	feed(tr, 165, 240, ScreenStage)
+	feed(tr, 243, 246, ScreenFail)
+	if !tr.InBasicMode(at(250)) || tr.RecordFrame(at(250), resultFrame) {
+		t.Error("not in Basic Mode")
+	}
+	wantSongs(t, tr, 0)
+
+	// A player with a name comes next.
+	feedSelect(tr, 280, 300)
+	feed(tr, 305, 400, ScreenStage)
+	feed(tr, 403, 410, ScreenFail)
+	if s := wantSongs(t, tr, 1)[0]; s.Title != "Selected Song" {
+		t.Errorf("got %+v", s)
+	}
+}
+
+// The daemon can start in the middle of a Basic Mode song.
+func TestStageTrackingDropsSongWithBasicResult(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 0, 60, ScreenStage)
+	feed(tr, 64, 80, ScreenBasicResult)
+	feed(tr, 81, 120, ScreenUnknown)
+	wantSongs(t, tr, 0)
+}
+
+func TestStageTrackingKeepsSongWhenNamesFadeIn(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 0, 1, ScreenBasicSelect)
+	feedSelect(tr, 2, 30)
+	feed(tr, 31, 31, ScreenBasicSelect)
+	feed(tr, 40, 160, ScreenStage)
+	feed(tr, 164, 165, ScreenBasicResult)
+	feed(tr, 166, 180, ScreenResult)
+	wantRange(t, wantSongs(t, tr, 1)[0], at(40).Add(-songLeadIn), at(180).Add(songTail), cloudstore.SongOutcomeFinished)
+}
+
+func TestStageTrackingKeepsRealSongBeforeBasicMode(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feedSelect(tr, 0, 30)
+	feed(tr, 40, 100, ScreenStage)
+	feed(tr, 115, 125, ScreenBasicSelect)
+	wantRange(t, wantSongs(t, tr, 1)[0], at(40).Add(-songLeadIn), at(100), cloudstore.SongOutcomeEndedEarly)
+}
+
+func TestBasicModeTimesOut(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 0, 10, ScreenBasicSelect)
+	feed(tr, 700, 800, ScreenStage)
+	feed(tr, 803, 806, ScreenFail)
+	wantSongs(t, tr, 1)
+}

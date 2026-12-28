@@ -34,6 +34,13 @@ const (
 	// because arrows and white flashes in the song's video can hide the words.
 	// Starting a real song takes longer than this.
 	demoGrace = 10 * time.Second
+	// basicConfirmSightings is how many screens in a row without player names mean Basic Mode.
+	basicConfirmSightings = 3
+	// basicConfirmGap is how far apart those sightings can be.
+	basicConfirmGap = 5 * time.Second
+	// basicModeTimeout ends Basic Mode if its screens have not been seen for this long. It is
+	// longer than any song.
+	basicModeTimeout = 10 * time.Minute
 	// minEndedEarlyPlay drops songs that were cut off after less play time than this.
 	minEndedEarlyPlay = 15 * time.Second
 	// preSongInfoWindow is how recent Song Select data and AMPass tags must be when STAGE appears.
@@ -96,6 +103,16 @@ func (t *AnnotationTracker) recordScreenLocked(now time.Time, screen Screen) boo
 	if t.inDemoLocked(now) {
 		return false
 	}
+	switch screen {
+	case ScreenBasicSelect, ScreenBasicResult:
+		return t.recordBasicLocked(now, screen)
+	case ScreenSongSelect, ScreenResult:
+		// A player's name is showing.
+		t.basicSightings = 0
+	}
+	if t.inBasicModeLocked(now) {
+		return false
+	}
 
 	changed := false
 	if t.open != nil {
@@ -142,6 +159,43 @@ func (t *AnnotationTracker) dropDemoSongLocked(now time.Time) bool {
 	t.open = nil
 	t.saveLocked()
 	return false
+}
+
+// recordBasicLocked handles a Song Select or Stage Result sighting without player names. It
+// returns true if a song was published.
+func (t *AnnotationTracker) recordBasicLocked(now time.Time, screen Screen) bool {
+	if !t.inBasicModeLocked(now) && now.Sub(t.basicAt) > basicConfirmGap {
+		t.basicSightings = 0
+	}
+	t.basicSightings++
+	t.basicAt = now
+	if t.basicSightings < basicConfirmSightings {
+		return false
+	}
+	t.pendingStageAt = time.Time{}
+	if t.open == nil {
+		return false
+	}
+	if screen == ScreenBasicSelect {
+		// An earlier player's song was cut off before this Basic Mode session.
+		return t.endOpenSongEarlyLocked()
+	}
+	// The result belongs to the open song, so that was played in Basic Mode.
+	t.open = nil
+	t.saveLocked()
+	return false
+}
+
+func (t *AnnotationTracker) inBasicModeLocked(now time.Time) bool {
+	return t.basicSightings >= basicConfirmSightings && now.Sub(t.basicAt) <= basicModeTimeout
+}
+
+// InBasicMode reports whether the cab is being played in Basic Mode, which has no player
+// accounts and is not tracked.
+func (t *AnnotationTracker) InBasicMode(now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.inBasicModeLocked(now.UTC())
 }
 
 func (t *AnnotationTracker) recordStageLocked(now time.Time) bool {

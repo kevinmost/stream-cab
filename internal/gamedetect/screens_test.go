@@ -30,7 +30,8 @@ func loadImage(t *testing.T, path string) *image.RGBA {
 	return out
 }
 
-// Files are real frames named after the screen they show.
+// Files are real frames named after the screen they show. Players' headers are replaced with a
+// gray banner and a blank white name plate.
 func TestScreenOnRealFrames(t *testing.T) {
 	paths, _ := filepath.Glob("testdata/screens/*.jpg")
 	if len(paths) == 0 {
@@ -39,7 +40,7 @@ func TestScreenOnRealFrames(t *testing.T) {
 	for _, p := range paths {
 		name := strings.TrimSuffix(filepath.Base(p), ".jpg")
 		want := ScreenUnknown
-		for _, s := range []Screen{ScreenSongSelect, ScreenStage, ScreenFail, ScreenResult, ScreenDemo} {
+		for _, s := range []Screen{ScreenSongSelect, ScreenStage, ScreenFail, ScreenResult, ScreenDemo, ScreenBasicSelect, ScreenBasicResult} {
 			if strings.HasPrefix(name, string(s)) {
 				want = s
 			}

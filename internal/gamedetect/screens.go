@@ -27,6 +27,9 @@ const (
 	songSelectMatchMin = 0.48
 	// A match must keep this share of the template's contrast, which rejects fades.
 	screenContrastMin = 0.5
+	// nameplateMin is the share of white in the area of a player's name when it is showing.
+	// It is at least 0.6 on recorded frames, and 0 in Basic Mode.
+	nameplateMin = 0.3
 	// Plates come in many colors, some darker than the template.
 	plateContrastMin = 0.15
 )
@@ -60,6 +63,8 @@ var (
 		mustTemplate("plate_game", screenGridW, screenGridH, image.Rect(91, 279, 96, 284)),
 		mustTemplate("plate_game", screenGridW, screenGridH, image.Rect(490, 279, 497, 284)),
 	}
+	// Where the white box with P1's or P2's name is on Song Select and Stage Result.
+	nameplateAreas = [2]image.Rectangle{image.Rect(140, 19, 226, 27), image.Rect(416, 19, 502, 27)}
 	// Whole fail screens, taken from the part of the animation that holds still.
 	failTemplates = []screenTemplate{
 		mustTemplate("fail_dance", 64, 36, image.Rect(0, 0, 1, 1)),
@@ -158,6 +163,28 @@ func (t screenTemplate) matchContrast(frame image.Image, contrastMin float64) fl
 	return best
 }
 
+// hasNameplate reports whether a player's name is showing on Song Select or Stage Result.
+func hasNameplate(frame image.Image) bool {
+	b := frame.Bounds()
+	for _, area := range nameplateAreas {
+		white := 0
+		for y := area.Min.Y; y < area.Max.Y; y++ {
+			for x := area.Min.X; x < area.Max.X; x++ {
+				// Read the middle of each cell.
+				px := b.Min.X + (2*x+1)*b.Dx()/(2*screenGridW)
+				py := b.Min.Y + (2*y+1)*b.Dy()/(2*screenGridH)
+				if isNeutralWhitePixel(frame.At(px, py)) {
+					white++
+				}
+			}
+		}
+		if float64(white) >= nameplateMin*float64(area.Dx()*area.Dy()) {
+			return true
+		}
+	}
+	return false
+}
+
 // Screen identifies the screen in frame without OCR. frame may be as small as
 // ScreenCaptureWidth x ScreenCaptureHeight.
 func (piuPhoenix2Detector) Screen(frame image.Image) Screen {
@@ -174,8 +201,14 @@ func (piuPhoenix2Detector) Screen(frame image.Image) Screen {
 	case stageTemplate.match(frame) >= screenMatchMin:
 		return ScreenStage
 	case resultTemplate.match(frame) >= screenMatchMin:
+		if !hasNameplate(frame) {
+			return ScreenBasicResult
+		}
 		return ScreenResult
 	case songSelectTemplate.match(frame) >= songSelectMatchMin:
+		if !hasNameplate(frame) {
+			return ScreenBasicSelect
+		}
 		return ScreenSongSelect
 	}
 	for _, t := range failTemplates {
