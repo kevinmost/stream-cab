@@ -37,11 +37,11 @@ import (
 )
 
 type songTheme struct {
-	name      string
-	bg        color.RGBA
-	accent    color.RGBA
-	accent2   color.RGBA
-	energy    float64
+	name    string
+	bg      color.RGBA
+	accent  color.RGBA
+	accent2 color.RGBA
+	energy  float64
 }
 
 var songThemes = []songTheme{
@@ -289,13 +289,15 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, spritesDir, c
 		return err
 	}
 
-	// Seed 2 existing approved regular members so the Admin dashboard looks lived-in.
-	for _, m := range []cloudstore.CabMember{
-		{CabID: cab.ID, ArcadeSlug: "neon-arcade", UserSub: "sub-reg-1", DisplayName: "Mika_S20", Status: cloudstore.MemberApproved, Role: cloudstore.RoleMember},
-		{CabID: cab.ID, ArcadeSlug: "neon-arcade", UserSub: "sub-reg-2", DisplayName: "RhythmKen", Status: cloudstore.MemberApproved, Role: cloudstore.RoleMember},
-	} {
-		_ = st.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{ArcadeSlug: "neon-arcade", UserSub: m.UserSub, DisplayName: m.DisplayName})
-		if err := st.UpsertCabMember(ctx, m); err != nil {
+	// Seed 2 approved players so the Admin dashboard looks lived-in.
+	for sub, name := range map[string]string{"sub-reg-1": "Mika_S20", "sub-reg-2": "RhythmKen"} {
+		if err := st.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{ArcadeSlug: "neon-arcade", UserSub: sub, DisplayName: name}); err != nil {
+			return err
+		}
+		if _, err := st.UpdateArcadeProfileAccess(ctx, "neon-arcade", sub, func(a *cloudstore.PlayerAccess) error {
+			*a = cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, AutoSave: true, LiveView: sub == "sub-reg-1"}
+			return nil
+		}); err != nil {
 			return err
 		}
 	}

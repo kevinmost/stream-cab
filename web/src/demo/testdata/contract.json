@@ -1,13 +1,7 @@
 {
   "addArcadeAdmin": {
     "body": {
-      "admin_users": [
-        {
-          "display_name": "string",
-          "is_owner": "boolean",
-          "user_sub": "string"
-        }
-      ]
+      "ok": "boolean"
     },
     "status": 200
   },
@@ -71,12 +65,6 @@
     },
     "status": 200
   },
-  "deleteMember": {
-    "body": {
-      "ok": "boolean"
-    },
-    "status": 200
-  },
   "disconnectYouTube": {
     "body": {
       "ok": "boolean"
@@ -108,13 +96,6 @@
   },
   "getAdminOverview": {
     "body": {
-      "admin_users": [
-        {
-          "display_name": "string",
-          "is_owner": "boolean",
-          "user_sub": "string"
-        }
-      ],
       "arcade": {
         "coadmin_count": "number",
         "name": "string",
@@ -125,7 +106,6 @@
       "cabs": [
         {
           "auto_save_disabled?": "boolean",
-          "can_delete": "boolean",
           "daemon_version?": "string",
           "dvr_chunk_count": "number",
           "dvr_retention_hours": "number",
@@ -134,18 +114,6 @@
           "id": "string",
           "last_seen_at": "string",
           "low_bitrate_preview?": "boolean",
-          "members": [
-            {
-              "arcade_slug": "string",
-              "cab_id": "string",
-              "created_at": "string",
-              "display_name": "string",
-              "role": "string",
-              "status": "string",
-              "updated_at": "string",
-              "user_sub": "string"
-            }
-          ],
           "name": "string",
           "obs_capture_source?": "string",
           "obs_connected": "boolean",
@@ -172,18 +140,21 @@
         }
       ],
       "desired_daemon_version": "string",
-      "game_tag_members": [
+      "is_arcade_owner": "boolean",
+      "players": [
         {
+          "auto_save": "boolean",
           "display_name": "string",
           "game_tags?": {
             "piu_phoenix_2": "string"
           },
+          "live_view": "boolean",
+          "requested_at?": "string",
+          "role": "string",
+          "status": "string",
           "user_sub": "string"
         }
       ],
-      "is_arcade_admin": "boolean",
-      "is_arcade_owner": "boolean",
-      "is_super_admin": "boolean",
       "public_url": "string",
       "recent_unmapped_tags": [
         {
@@ -233,8 +204,6 @@
       "cabs": [
         {
           "auto_save_disabled?": "boolean",
-          "can_admin": "boolean",
-          "display_name": "string",
           "dvr_chunk_count": "number",
           "dvr_retention_hours": "number",
           "dvr_span_sec": "number",
@@ -242,8 +211,6 @@
           "id": "string",
           "last_seen_at": "string",
           "low_bitrate_preview?": "boolean",
-          "membership_role": "string",
-          "membership_status": "string",
           "name": "string",
           "obs_capture_source?": "string",
           "obs_connected": "boolean",
@@ -290,11 +257,15 @@
         }
       ],
       "user": {
+        "access": {
+          "auto_save": "boolean",
+          "live_view": "boolean",
+          "status": "string"
+        },
         "display_name": "string",
         "game_tags": {
           "piu_phoenix_2": "string"
         },
-        "is_any_cab_admin": "boolean",
         "is_arcade_admin": "boolean",
         "needs_reconnect": "boolean",
         "sub": "string",
@@ -336,8 +307,6 @@
       ],
       "cab": {
         "auto_save_disabled?": "boolean",
-        "can_admin": "boolean",
-        "display_name": "string",
         "dvr_chunk_count": "number",
         "dvr_retention_hours": "number",
         "dvr_span_sec": "number",
@@ -345,8 +314,6 @@
         "id": "string",
         "last_seen_at": "string",
         "low_bitrate_preview?": "boolean",
-        "membership_role": "string",
-        "membership_status": "string",
         "name": "string",
         "obs_capture_source?": "string",
         "obs_connected": "boolean",
@@ -415,18 +382,14 @@
     },
     "status": 200
   },
-  "joinCab": {
+  "join": {
     "body": {
-      "membership": {
-        "arcade_slug": "string",
-        "cab_id": "string",
-        "created_at": "string",
-        "display_name": "string",
-        "role": "string",
-        "status": "string",
-        "updated_at": "string",
-        "user_sub": "string"
-      }
+      "access": {
+        "auto_save": "boolean",
+        "live_view": "boolean",
+        "status": "string"
+      },
+      "display_name": "string"
     },
     "status": 200
   },
@@ -438,13 +401,13 @@
   },
   "removeArcadeAdmin": {
     "body": {
-      "admin_users": [
-        {
-          "display_name": "string",
-          "is_owner": "boolean",
-          "user_sub": "string"
-        }
-      ]
+      "ok": "boolean"
+    },
+    "status": 200
+  },
+  "removePlayer": {
+    "body": {
+      "ok": "boolean"
     },
     "status": 200
   },
@@ -554,16 +517,18 @@
     },
     "status": 200
   },
-  "updateMember": {
+  "updatePlayer": {
     "body": {
-      "membership": {
-        "arcade_slug": "string",
-        "cab_id": "string",
-        "created_at": "string",
+      "player": {
+        "auto_save": "boolean",
         "display_name": "string",
+        "game_tags?": {
+          "piu_phoenix_2": "string"
+        },
+        "live_view": "boolean",
+        "requested_at?": "string",
         "role": "string",
         "status": "string",
-        "updated_at": "string",
         "user_sub": "string"
       }
     },

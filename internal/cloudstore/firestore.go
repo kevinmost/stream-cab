@@ -62,6 +62,7 @@ type fsArcadeProfileDoc struct {
 	GameTagLinkedAt        map[string]time.Time `firestore:"game_tag_linked_at,omitempty"`
 	AutoSaveSessions       bool                 `firestore:"auto_save_sessions,omitempty"`
 	AutoSaveEnabledAt      time.Time            `firestore:"auto_save_enabled_at,omitempty"`
+	Access                 PlayerAccess         `firestore:"access"`
 	YouTubeRefreshTokenEnc string               `firestore:"youtube_refresh_token_enc"`
 	YouTubeAccessTokenEnc  string               `firestore:"youtube_access_token_enc"`
 	YouTubeTokenExpiry     time.Time            `firestore:"youtube_token_expiry"`
@@ -527,6 +528,21 @@ func (s *FirestoreStore) DeleteArcade(ctx context.Context, slug string) error {
 		}
 		return err
 	}
+	// Firestore keeps a deleted document's subcollections, so the profiles go first.
+	it := ref.Collection("profiles").Documents(ctx)
+	defer it.Stop()
+	for {
+		snap, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := snap.Ref.Delete(ctx); err != nil && !isNotFoundErr(err) {
+			return err
+		}
+	}
 	_, err := ref.Delete(ctx)
 	if isNotFoundErr(err) {
 		return ErrNotFound
@@ -842,22 +858,6 @@ func (s *FirestoreStore) DeleteCab(ctx context.Context, cabID string) error {
 		return err
 	}
 
-	// Clean up members subcollection documents so no orphaned membership rows remain.
-	it := ref.Collection("members").Documents(ctx)
-	defer it.Stop()
-	for {
-		snap, err := it.Next()
-		if errors.Is(err, iterator.Done) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if _, err := snap.Ref.Delete(ctx); err != nil && !isNotFoundErr(err) {
-			return err
-		}
-	}
-
 	// Clean up timeline document.
 	if _, err := s.client.Collection("cab_timelines").Doc(cabID).Delete(ctx); err != nil && !isNotFoundErr(err) {
 		return err
@@ -1038,6 +1038,7 @@ func (s *FirestoreStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userS
 		GameTags:            doc.GameTags,
 		GameTagLinkedAt:     normalizeGameTagLinkedAt(doc.GameTagLinkedAt),
 		AutoSaveSessions:    doc.AutoSaveSessions,
+		Access:              normalizePlayerAccess(doc.Access),
 		YouTubeRefreshToken: refresh,
 		YouTubeAccessToken:  access,
 	}
@@ -1230,6 +1231,48 @@ func (s *FirestoreStore) ClearArcadeProfileYouTubeTokens(ctx context.Context, ar
 	return err
 }
 
+func normalizePlayerAccess(a PlayerAccess) PlayerAccess {
+	if !a.RequestedAt.IsZero() {
+		a.RequestedAt = a.RequestedAt.UTC()
+	}
+	return a
+}
+
+func (s *FirestoreStore) UpdateArcadeProfileAccess(ctx context.Context, arcadeSlug, userSub string, update func(*PlayerAccess) error) (PlayerAccess, error) {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	if arcadeSlug == "" || userSub == "" {
+		return PlayerAccess{}, ErrNotFound
+	}
+	ref := s.client.Collection("arcades").Doc(arcadeSlug).Collection("profiles").Doc(userSub)
+	var access PlayerAccess
+	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(ref)
+		if isNotFoundErr(err) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		var doc fsArcadeProfileDoc
+		if err := snap.DataTo(&doc); err != nil {
+			return err
+		}
+		access = normalizePlayerAccess(doc.Access)
+		if err := update(&access); err != nil {
+			return err
+		}
+		return tx.Update(ref, []firestore.Update{
+			{Path: "access", Value: access},
+			{Path: "updated_at", Value: time.Now().UTC()},
+		})
+	})
+	if err != nil {
+		return PlayerAccess{}, err
+	}
+	return access, nil
+}
+
 func (s *FirestoreStore) ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error) {
 	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
 	if arcadeSlug == "" {
@@ -1256,6 +1299,7 @@ func (s *FirestoreStore) ListArcadeProfiles(ctx context.Context, arcadeSlug stri
 			p.UserSub = snap.Ref.ID
 		}
 		p.GameTagLinkedAt = normalizeGameTagLinkedAt(p.GameTagLinkedAt)
+		p.Access = normalizePlayerAccess(p.Access)
 		if !p.AutoSaveEnabledAt.IsZero() {
 			p.AutoSaveEnabledAt = p.AutoSaveEnabledAt.UTC()
 		}
@@ -1274,138 +1318,6 @@ func (s *FirestoreStore) ListArcadeProfiles(ctx context.Context, arcadeSlug stri
 		return out[i].UserSub < out[j].UserSub
 	})
 	return out, nil
-}
-
-// --- Cab members ---
-
-func (s *FirestoreStore) UpsertCabMember(ctx context.Context, m CabMember) error {
-	m.CabID = strings.TrimSpace(m.CabID)
-	m.UserSub = strings.TrimSpace(m.UserSub)
-	if m.CabID == "" || m.UserSub == "" {
-		return errors.New("cab_id and user_sub are required")
-	}
-	now := time.Now().UTC()
-	if m.CreatedAt.IsZero() {
-		if existing, err := s.GetCabMember(ctx, m.CabID, m.UserSub); err == nil {
-			m.CreatedAt = existing.CreatedAt
-		} else if !errors.Is(err, ErrNotFound) {
-			return err
-		} else {
-			m.CreatedAt = now
-		}
-	}
-	if m.Status == "" {
-		m.Status = MemberPending
-	}
-	if m.Role == "" {
-		m.Role = RoleMember
-	}
-	m.CreatedAt = m.CreatedAt.UTC()
-	m.UpdatedAt = now
-	_, err := s.client.Collection("cabs").Doc(m.CabID).Collection("members").Doc(m.UserSub).Set(ctx, m)
-	return err
-}
-
-func (s *FirestoreStore) GetCabMember(ctx context.Context, cabID, userSub string) (CabMember, error) {
-	cabID = strings.TrimSpace(cabID)
-	userSub = strings.TrimSpace(userSub)
-	if cabID == "" || userSub == "" {
-		return CabMember{}, ErrNotFound
-	}
-	snap, err := s.client.Collection("cabs").Doc(cabID).Collection("members").Doc(userSub).Get(ctx)
-	if isNotFoundErr(err) {
-		return CabMember{}, ErrNotFound
-	}
-	if err != nil {
-		return CabMember{}, err
-	}
-	var m CabMember
-	if err := snap.DataTo(&m); err != nil {
-		return CabMember{}, err
-	}
-	return normalizeCabMember(m), nil
-}
-
-func (s *FirestoreStore) ListCabMembers(ctx context.Context, cabID string) ([]CabMember, error) {
-	it := s.client.Collection("cabs").Doc(cabID).Collection("members").Documents(ctx)
-	defer it.Stop()
-
-	var out []CabMember
-	for {
-		snap, err := it.Next()
-		if errors.Is(err, iterator.Done) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		var m CabMember
-		if err := snap.DataTo(&m); err != nil {
-			return nil, err
-		}
-		out = append(out, normalizeCabMember(m))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
-		}
-		return out[i].UserSub < out[j].UserSub
-	})
-	return out, nil
-}
-
-func (s *FirestoreStore) ListCabMembershipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string) ([]CabMember, error) {
-	userSub = strings.TrimSpace(userSub)
-	if userSub == "" {
-		return nil, nil
-	}
-	cabs, err := s.ListCabsByArcade(ctx, arcadeSlug)
-	if err != nil {
-		return nil, err
-	}
-	var out []CabMember
-	for _, c := range cabs {
-		m, err := s.GetCabMember(ctx, c.ID, userSub)
-		if errors.Is(err, ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CabID < out[j].CabID })
-	return out, nil
-}
-
-func (s *FirestoreStore) DeleteCabMember(ctx context.Context, cabID, userSub string) error {
-	cabID = strings.TrimSpace(cabID)
-	userSub = strings.TrimSpace(userSub)
-	if cabID == "" || userSub == "" {
-		return ErrNotFound
-	}
-	ref := s.client.Collection("cabs").Doc(cabID).Collection("members").Doc(userSub)
-	if _, err := ref.Get(ctx); err != nil {
-		if isNotFoundErr(err) {
-			return ErrNotFound
-		}
-		return err
-	}
-	_, err := ref.Delete(ctx)
-	if isNotFoundErr(err) {
-		return ErrNotFound
-	}
-	return err
-}
-
-func normalizeCabMember(m CabMember) CabMember {
-	if !m.CreatedAt.IsZero() {
-		m.CreatedAt = m.CreatedAt.UTC()
-	}
-	if !m.UpdatedAt.IsZero() {
-		m.UpdatedAt = m.UpdatedAt.UTC()
-	}
-	return m
 }
 
 // --- Cab timelines ---

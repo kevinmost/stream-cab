@@ -3,7 +3,6 @@ import { createRoot } from "react-dom/client";
 import { AccountMenu } from "../components/AccountMenu";
 import { AdminView } from "../components/AdminView";
 import { BrandHeader } from "../components/BrandHeader";
-import { isCabApproved } from "../components/CabAccessGate";
 import { DemoBanner } from "../components/DemoBanner";
 import { PastUploads } from "../components/PastUploads";
 import { PlayerView } from "../components/PlayerView";
@@ -40,10 +39,6 @@ function hasActiveClips(clips: ClipItem[]): boolean {
 
 function hasActiveJobs(jobs: JobItem[]): boolean {
   return jobs.some((j) => j.status === "queued" || j.status === "uploading");
-}
-
-function hasPendingMembership(cabs: CabView[]): boolean {
-  return cabs.some((c) => c.membership_status === "pending");
 }
 
 function upsertByID<T extends { id: string }>(list: T[], next: T): T[] {
@@ -133,13 +128,8 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     meAppliedRef.current = meSeqRef.current;
   }, []);
 
-  const canAccessAdmin = Boolean(user && (user.is_arcade_admin || user.is_any_cab_admin));
-  const sessionDisplayName = useMemo(() => {
-    const direct = user?.display_name?.trim();
-    if (direct) return direct;
-    const withName = cabs.find((c) => c.display_name && c.display_name.trim() !== "");
-    return withName ? withName.display_name.trim() : "";
-  }, [cabs, user?.display_name]);
+  const canAccessAdmin = Boolean(user?.is_arcade_admin);
+  const sessionDisplayName = user?.display_name?.trim() || "";
 
   const refreshMe = useCallback(
     async (isInitial: boolean) => {
@@ -180,11 +170,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
       if (isInitial) {
         if (cfg.mode === "admin") {
           setShowingAdmin(true);
-        } else if (
-          cfg.mode === "" &&
-          nextCabs.length === 0 &&
-          (data.user.is_arcade_admin || data.user.is_any_cab_admin)
-        ) {
+        } else if (cfg.mode === "" && nextCabs.length === 0 && data.user.is_arcade_admin) {
           setShowingAdmin(true);
         }
       }
@@ -242,11 +228,11 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
   }, [cfg.mode, cfg.name, cfg.slug, refreshMe, rememberArcade, slug]);
 
   // Poll /me every 3s while active/pending, or every 15s while approved so new auto-saved clips appear.
-  const hasFastPoll = hasActiveClips(clips) || hasActiveJobs(jobs) || hasPendingMembership(cabs);
-  const hasApprovedCab = cabs.some(isCabApproved);
+  const hasFastPoll = hasActiveClips(clips) || hasActiveJobs(jobs) || user?.access.status === "pending";
+  const approved = user?.access.status === "approved";
   const pollIntervalMs = hasFastPoll
     ? FAST_POLL_INTERVAL_MS
-    : hasApprovedCab
+    : approved
       ? IDLE_POLL_INTERVAL_MS
       : 0;
 
@@ -262,7 +248,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
 
   // Refresh immediately when returning to the tab.
   useEffect(() => {
-    if (!authenticated || (!hasApprovedCab && !hasFastPoll)) return;
+    if (!authenticated || (!approved && !hasFastPoll)) return;
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         void refreshMe(false).catch(() => {});
@@ -270,7 +256,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [authenticated, hasApprovedCab, hasFastPoll, refreshMe]);
+  }, [authenticated, approved, hasFastPoll, refreshMe]);
 
   const handleClipsUpdated = useCallback(
     (updater: ClipItem[] | ((prev: ClipItem[]) => ClipItem[])) => {
@@ -319,10 +305,6 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     setUser((prev) => (prev ? { ...prev, needs_reconnect: true } : prev));
   }, [bumpMutationSeq]);
 
-  const handleCabsChanged = useCallback(() => {
-    void refreshMe(false).catch(() => {});
-  }, [refreshMe]);
-
   const handleRefreshMe = useCallback(async () => {
     try {
       await refreshMe(false);
@@ -331,6 +313,17 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     }
   }, [refreshMe]);
 
+  const handleJoin = useCallback(
+    async (displayName: string) => {
+      const res = await api.join(displayName);
+      bumpMutationSeq();
+      setUser((prev) =>
+        prev ? { ...prev, display_name: res.display_name, access: res.access } : prev,
+      );
+    },
+    [api, bumpMutationSeq],
+  );
+
   const handleSaveDisplayName = useCallback(
     async (trimmed: string) => {
       setAlertMsg("");
@@ -338,9 +331,6 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
       const next = res.display_name || trimmed;
       bumpMutationSeq();
       setUser((prev) => (prev ? { ...prev, display_name: next } : prev));
-      setCabs((prev) =>
-        prev.map((c) => (c.membership_status !== "none" ? { ...c, display_name: next } : c)),
-      );
       void refreshMe(false).catch(() => {});
     },
     [api, bumpMutationSeq, refreshMe],
@@ -522,8 +512,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
             Your songs, clipped automatically
           </h2>
           <p className="mt-2.5 max-w-xl text-sm leading-relaxed text-muted">
-            Sign in with Google to view private clips of songs you play and grab clips from the
-            live timeline. Clips delete after 24 hours. Stream Cab never asks for your email, name,
+            Sign in with Google to get private clips of the songs you play. Clips delete after 24 hours. Stream Cab never asks for your email, name,
             or profile photo.
           </p>
 
@@ -554,13 +543,10 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
         canAccessAdmin ? (
           <AdminView
             api={api}
-            slug={slug}
             baseUrl={cfg.base_url}
             githubRepo={cfg.github_repo}
-            isArcadeAdmin={user.is_arcade_admin}
             onArcadeUpdated={handleArcadeUpdated}
-            onAlert={setAlertMsg}
-            onCabsChanged={handleCabsChanged}
+            onChanged={handleRefreshMe}
           />
         ) : (
           <section className="rounded-2xl border border-border bg-surface p-6 shadow-md shadow-black/20">
@@ -584,15 +570,12 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
       ) : showingAdmin && canAccessAdmin ? (
         <AdminView
           api={api}
-          slug={slug}
           baseUrl={cfg.base_url}
           githubRepo={cfg.github_repo}
-          isArcadeAdmin={user.is_arcade_admin}
           onArcadeUpdated={handleArcadeUpdated}
-          onAlert={setAlertMsg}
-          onCabsChanged={handleCabsChanged}
+          onChanged={handleRefreshMe}
         />
-      ) : cabs.length === 0 ? (
+      ) : approved && cabs.length === 0 ? (
         <section className="rounded-2xl border border-border bg-surface p-6 text-center shadow-md shadow-black/20">
           <h2 className="text-base font-semibold text-ink">No cabs yet</h2>
           <p className="mt-2 text-sm text-muted">
@@ -604,7 +587,9 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
           api={api}
           slug={slug}
           timezone={arcadeTimezone}
-          arcadeDisplayName={sessionDisplayName}
+          arcadeName={arcadeName}
+          displayName={sessionDisplayName}
+          access={user.access}
           cabs={cabs}
           clips={clips}
           jobs={jobs}
@@ -618,6 +603,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
           onJobsUpdated={handleJobsUpdated}
           onCabsUpdated={handleCabsUpdated}
           onNeedsReconnect={handleNeedsReconnect}
+          onJoin={handleJoin}
           onRefreshMe={handleRefreshMe}
           onAlert={setAlertMsg}
         />

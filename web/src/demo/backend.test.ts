@@ -127,7 +127,7 @@ describe("replies match the real server", () => {
     },
     updateProfile: ({ player }) => player.updateProfile({ display_name: "Me" }),
     logout: ({ player }) => player.logout(),
-    joinCab: ({ player }) => player.joinCab("demo-cab-2", { display_name: "Me" }),
+    join: ({ player }) => player.join("Me"),
     getTimeline: ({ player }) => player.getTimeline("demo-cab-1"),
     splitDVR: ({ player }) => player.splitDVR("demo-cab-1"),
     getCommand: async ({ admin }) => {
@@ -156,8 +156,8 @@ describe("replies match the real server", () => {
     testCabDetection: ({ admin }) => admin.testCabDetection("demo-cab-1"),
     restartCab: ({ admin }) => admin.restartCab("demo-cab-1"),
     setMemberGameTag: ({ admin }) => admin.setMemberGameTag("demo-member", footage.game_type, "a # 1"),
-    updateMember: ({ admin }) => admin.updateMember("demo-cab-1", "demo-request", { status: "approved" }),
-    deleteMember: ({ admin }) => admin.deleteMember("demo-cab-1", "demo-request"),
+    updatePlayer: ({ admin }) => admin.updatePlayer("demo-request", { status: "approved" }),
+    removePlayer: ({ admin }) => admin.removePlayer("demo-request"),
     rotateCabToken: ({ admin }) => admin.rotateCabToken("demo-cab-1"),
     deleteCab: ({ admin }) => admin.deleteCab("demo-cab-1"),
   };
@@ -211,26 +211,26 @@ describe("the demo arcade", () => {
     expect((await api.getMe()).clips!.map((c) => c.id)).toEqual(first.slice(1).map((c) => c.id));
   });
 
-  it("lets the visitor into cab 2 after 10 seconds, or when the admin page approves", async () => {
-    for (const viaAdmin of [true, false]) {
-      const storage = memoryStorage();
-      const { api } = visit("player", storage);
-      await expect(api.getTimeline("demo-cab-2")).rejects.toMatchObject({ status: 403 });
-      await api.joinCab("demo-cab-2", { display_name: "Me" });
-      pass(5_000);
-      await expect(api.getTimeline("demo-cab-2")).rejects.toMatchObject({ status: 403 });
-      if (viaAdmin) {
-        const { api: admin } = visit("admin", storage);
-        const cab = (await admin.getAdminOverview()).cabs[1];
-        const request = cab.members.find((m) => m.status === "pending")!;
-        expect(request.display_name).toBe("Me");
-        await admin.updateMember(cab.id, request.user_sub, { status: "approved" });
-      } else {
-        pass(5_000);
-      }
-      const timeline = await api.getTimeline("demo-cab-2");
-      expect(timeline.hls_playlist_url).toBe(footage.feeds["2"].hls_playlist_url);
-    }
+  it("follows what the admin page allows the visitor", async () => {
+    const storage = memoryStorage();
+    const { api } = visit("player", storage);
+    const { api: admin } = visit("admin", storage);
+    const access = async () => (await api.getMe()).user!.access;
+    expect(await access()).toEqual({ status: "approved", auto_save: true, live_view: true });
+    await admin.updatePlayer("demo-player", { live_view: false });
+    await expect(api.getTimeline("demo-cab-2")).rejects.toMatchObject({ status: 403 });
+    await admin.updatePlayer("demo-player", { status: "blocked" });
+    await expect(api.join("Me")).rejects.toMatchObject({ status: 403 });
+    await expect(admin.updatePlayer("demo-player", { live_view: true })).rejects.toMatchObject({ status: 400 });
+
+    // Asking again after a removal is approved after 10 seconds, without live view.
+    await admin.removePlayer("demo-player");
+    expect((await admin.getAdminOverview()).players.map((p) => p.user_sub)).not.toContain("demo-player");
+    expect((await api.join("Me")).access.status).toBe("pending");
+    pass(5_000);
+    expect((await access()).status).toBe("pending");
+    pass(5_000);
+    expect(await access()).toEqual({ status: "approved", auto_save: true, live_view: false });
   });
 
   it("keeps visitors apart, and reset only affects the visitor who asked", async () => {

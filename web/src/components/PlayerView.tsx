@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { APIError, type ArcadeAPI } from "../lib/api";
 import { arcadeLoginURL } from "../lib/hub";
-import type { CabView, ClipItem, JobItem } from "../types";
-import { CabAccessGate, cabOptionSuffix, isCabApproved } from "./CabAccessGate";
+import type { CabView, ClipItem, JobItem, PlayerAccess } from "../types";
+import { AccessGate } from "./AccessGate";
 import { ClipCard } from "./ClipCard";
 import { LiveView } from "./LiveView";
 
@@ -10,7 +10,9 @@ export interface PlayerViewProps {
   api: ArcadeAPI;
   slug: string;
   timezone: string;
-  arcadeDisplayName?: string;
+  arcadeName: string;
+  displayName: string;
+  access: PlayerAccess;
   cabs: CabView[];
   clips: ClipItem[];
   jobs: JobItem[];
@@ -24,6 +26,7 @@ export interface PlayerViewProps {
   onJobsUpdated: (updater: JobItem[] | ((prev: JobItem[]) => JobItem[])) => void;
   onCabsUpdated: (updater: (prev: CabView[]) => CabView[]) => void;
   onNeedsReconnect: () => void;
+  onJoin: (displayName: string) => Promise<void>;
   onRefreshMe: () => Promise<void>;
   onAlert: (msg: string) => void;
 }
@@ -42,7 +45,9 @@ export function PlayerView({
   api,
   slug,
   timezone,
-  arcadeDisplayName = "",
+  arcadeName,
+  displayName,
+  access,
   cabs,
   clips,
   jobs,
@@ -56,6 +61,7 @@ export function PlayerView({
   onJobsUpdated,
   onCabsUpdated,
   onNeedsReconnect,
+  onJoin,
   onRefreshMe,
   onAlert,
 }: PlayerViewProps) {
@@ -63,7 +69,6 @@ export function PlayerView({
   const [visibleClipCount, setVisibleClipCount] = useState(CLIPS_PAGE_SIZE);
   const [uploadingClipIDs, setUploadingClipIDs] = useState<Set<string>>(() => new Set());
   const [deletingClipIDs, setDeletingClipIDs] = useState<Set<string>>(() => new Set());
-  const [gateCabID, setGateCabID] = useState<string>(() => cabs[0]?.id || "");
 
   const mountedRef = useRef(true);
   const clipsSectionRef = useRef<HTMLElement | null>(null);
@@ -75,14 +80,6 @@ export function PlayerView({
     };
   }, []);
 
-  useEffect(() => {
-    if (cabs.length === 0) {
-      setGateCabID("");
-    } else if (!cabs.some((c) => c.id === gateCabID)) {
-      setGateCabID(cabs[0].id);
-    }
-  }, [cabs, gateCabID]);
-
   // Drop activeClipID only if that clip is gone or no longer ready.
   useEffect(() => {
     if (!activeClipID) return;
@@ -92,20 +89,14 @@ export function PlayerView({
     }
   }, [activeClipID, clips]);
 
-  const approvedCabs = useMemo(() => cabs.filter(isCabApproved), [cabs]);
-  const hasApprovedCab = approvedCabs.length > 0;
-  const gateCab = useMemo(
-    () => cabs.find((c) => c.id === gateCabID) || cabs[0] || null,
-    [cabs, gateCabID],
-  );
-
+  const approved = access.status === "approved";
   const hasLinkedTag = useMemo(
     () => Object.values(gameTags || {}).some((tag) => Boolean(tag?.trim())),
     [gameTags],
   );
   const autoClipsAvailable = useMemo(
-    () => approvedCabs.some((c) => Boolean(c.game_type?.trim()) && !c.auto_save_disabled),
-    [approvedCabs],
+    () => cabs.some((c) => Boolean(c.game_type?.trim()) && !c.auto_save_disabled),
+    [cabs],
   );
 
   const sortedClips = useMemo(
@@ -149,29 +140,6 @@ export function PlayerView({
         "youtube",
       ),
     [slug],
-  );
-
-  const handleJoinCab = useCallback(
-    async (cabID: string, displayName: string) => {
-      const { membership } = await api.joinCab(cabID, { display_name: displayName });
-      if (!mountedRef.current) return;
-      if (membership) {
-        onCabsUpdated((prev) =>
-          prev.map((c) =>
-            c.id === cabID
-              ? {
-                  ...c,
-                  membership_status: membership.status,
-                  membership_role: membership.role,
-                  display_name: membership.display_name,
-                }
-              : c,
-          ),
-        );
-      }
-      await onRefreshMe();
-    },
-    [api, onCabsUpdated, onRefreshMe],
   );
 
   const handleClipExtracted = useCallback(
@@ -247,18 +215,19 @@ export function PlayerView({
   );
 
   const showCabName = cabs.length > 1;
-  const noticeMessage = hasApprovedCab
-    ? !autoClipsAvailable
-      ? !hasLinkedTag || sortedClips.length === 0
-        ? "Automatic clips are not available here."
-        : ""
-      : !hasLinkedTag
-        ? "Ask an arcade admin to link your AMPass to get clips automatically."
-        : ""
-    : "";
+  // Why new songs are not saved, if they are not.
+  const noticeMessage = !approved
+    ? ""
+    : !autoClipsAvailable
+      ? "Automatic clips are not available here."
+      : !access.auto_save
+        ? "Automatic clips are turned off for you. Ask an arcade admin to turn them on."
+        : !hasLinkedTag
+          ? "Ask an arcade admin to link your AMPass to get clips automatically."
+          : "";
 
   const clipsSection =
-    hasApprovedCab || sortedClips.length > 0 ? (
+    approved || sortedClips.length > 0 ? (
       <section ref={clipsSectionRef} className="space-y-3">
         <div className="space-y-0.5">
           <h2 className="text-base font-semibold text-ink">Clips</h2>
@@ -316,55 +285,30 @@ export function PlayerView({
       </section>
     ) : null;
 
-  // No approved cab: request/pending/blocked screen is the whole page (plus existing clips if any).
-  if (!hasApprovedCab) {
-    return (
-      <div className="space-y-6">
-        {cabs.length > 1 && gateCab ? (
-          <select
-            aria-label="Select cab"
-            value={gateCab.id}
-            onChange={(e) => setGateCabID(e.target.value)}
-            className="min-h-11 w-full rounded-xl border border-border-strong bg-surface px-3.5 text-sm font-medium text-ink shadow-sm focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:w-auto"
-          >
-            {cabs.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-                {cabOptionSuffix(c)}
-              </option>
-            ))}
-          </select>
-        ) : null}
-
-        {gateCab ? (
-          <CabAccessGate
-            cab={gateCab}
-            initialDisplayName={arcadeDisplayName}
-            onJoin={handleJoinCab}
-            onRefresh={() => void onRefreshMe()}
-          />
-        ) : null}
-
-        {clipsSection}
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
+      {approved ? null : (
+        <AccessGate
+          status={access.status}
+          arcadeName={arcadeName}
+          displayName={displayName}
+          onJoin={onJoin}
+          onRefresh={() => void onRefreshMe()}
+        />
+      )}
+
       {clipsSection}
 
-      <LiveView
-        api={api}
-        timezone={timezone}
-        arcadeDisplayName={arcadeDisplayName}
-        cabs={cabs}
-        onJoinCab={handleJoinCab}
-        onClipExtracted={handleClipExtracted}
-        onCabsUpdated={onCabsUpdated}
-        onRefreshMe={onRefreshMe}
-        onAlert={onAlert}
-      />
+      {access.live_view ? (
+        <LiveView
+          api={api}
+          timezone={timezone}
+          cabs={cabs}
+          onClipExtracted={handleClipExtracted}
+          onCabsUpdated={onCabsUpdated}
+          onAlert={onAlert}
+        />
+      ) : null}
     </div>
   );
 }

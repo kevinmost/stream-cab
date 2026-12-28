@@ -24,7 +24,7 @@ Play extracted clips in the built-in player, send them straight to your YouTube 
 ![Clip playback, YouTube upload, and archiving](docs/demos/clip-upload-archive.webp)
 
 ### 3. Zero-PII Join Request & Admin Approval
-Players sign in with Google (`openid` only — no email or profile info), choose a display name, and request cab access. Arcade admins approve them in one click from `/admin/<slug>`.
+Players sign in with Google (`openid` only — no email or profile info), choose a display name, and request access to the arcade. Arcade admins approve them in one click from `/admin/<slug>`.
 
 ![Zero-PII player join request and admin approval](docs/demos/join-and-approve.webp)
 
@@ -36,7 +36,7 @@ Players sign in with Google (`openid` only — no email or profile info), choose
 Player's Phone ──HTTPS──▶ Stream Cab Server — Ubuntu VPS + Caddy + systemd (https://stream.cab/a/<slug>)
                             │  • Automatic HTTPS via Caddy + hardened systemd service
                             │  • openid + optional youtube.upload (zero Google PII)
-                            │  • Firestore: opaque sub, invites, memberships,
+                            │  • Firestore: opaque sub, invites, access,
                             │    timelines, clips & upload jobs (SQLite locally)
                             │  • Bounded 4 GB LRU disk cache + singleflight coalescing:
                             │    relays live HLS segments, 240×136 filmstrips & private MP4 clips
@@ -73,9 +73,9 @@ No app install or arcade PC login is required—everything runs in your phone's 
 
 1. **Open your arcade's link:** Visit `https://stream.cab/a/<slug>` (or `https://stream.cab/arcade/<slug>`), shared by your arcade or club organizer, or enter the slug at `https://stream.cab`. Your browser remembers recently visited arcades locally for quick access next time.
 2. **Sign in with Google:** Tap **Sign in with Google**. Stream Cab requests `openid` **only**—zero email address, display name, or profile photo is shared with Stream Cab or your arcade.
-3. **Select a cabinet & request access:** Pick the cabinet you are playing on and enter a **display name** (what the arcade admin will recognize).
-4. **Wait for arcade admin approval:** An arcade admin approves your display name once for that cabinet (Arcade Admins automatically have full access to every cab).
-5. **Watch & scrub the live timeline:** Play live DVR video across the **6-hour** buffer with audio waveform and filmstrip scrubbing right up to ~5–10 seconds behind live.
+3. **Request access:** Enter a **display name** (what the arcade admin will recognize).
+4. **Wait for arcade admin approval:** An arcade admin approves you once for every cab in the arcade. Songs played under your linked game tag are then saved for you automatically.
+5. **Watch & scrub the live timeline** (if an admin has given you **Live view**)**:** Play live DVR video across the **6-hour** buffer with audio waveform and filmstrip scrubbing right up to ~5–10 seconds behind live.
 6. **Extract a private MP4 clip:** Drag the **Start** and **End** handles (or tap **Set Start Here / Set End Here** or the **Last 2m / 5m / 15m / 30m** presets) and extract your clip. There is **no length cap**—clips longer than **14:55** show an amber warning in case your YouTube account isn't verified for uploads over 15 minutes.
 7. **Preview, download, or upload to YouTube:** Preview and download your private MP4 streamed directly from the cab PC (automatically deleted after 24 hours). Optionally connect **`youtube.upload`** to send the clip straight from the arcade PC to your personal YouTube channel as an **unlisted** video.
 
@@ -85,14 +85,14 @@ No app install or arcade PC login is required—everything runs in your phone's 
 
 ## For Arcade Operators
 
-A single arcade supports **multiple cabinets**, each with its own display name, per-cab member approvals, revocable daemon token, and live health dashboard.
+A single arcade supports **multiple cabinets**, each with its own display name, revocable daemon token, and live health dashboard.
 
 ### 1. Create Your Arcade & Invite Co-Admins
 
 1. Open **[`https://stream.cab/admin`](https://stream.cab/admin)** and sign in with Google (`openid` only).
 2. Redeem a **one-time invite code** from the instance operator to create your arcade (name, slug, timezone, and clip title prefix).
    - Players visit `https://stream.cab/a/<slug>` (or `/arcade/<slug>`)
-   - Operators manage cabs, members, and invites at `https://stream.cab/admin`
+   - Operators manage players, cabs, and invites at `https://stream.cab/admin`
 3. Optionally generate one-time **Co-Admin invite codes** inside your arcade settings to grant trusted staff admin access without collecting email addresses.
 
 ### 2. Create a Cabinet & Install the Windows Daemon (Auto-Configures OBS)
@@ -137,7 +137,13 @@ During setup, the daemon automatically:
 
 ### 3. Approve Players by Display Name
 
-When players submit a join request from `https://stream.cab/a/<slug>`, they appear in the cabinet's **Approved Cab Members** / **Pending Join Requests** list under their chosen **display name** (no email addresses are ever collected). Approve regulars, block bad actors, or promote trusted organizers to **Arcade Admin** in one click (giving them full access to every cab in the arcade automatically).
+When players request access from `https://stream.cab/a/<slug>`, they appear at the top of **Players** on `/admin/<slug>` under their chosen **display name** (no email addresses are ever collected). Approving or blocking a player covers every cab in the arcade.
+
+Each approved player has two switches that only admins can change:
+- **Auto-save** (on for new players): songs played under their linked game tag are saved as clips. Turning it off keeps existing clips until they expire.
+- **Live view** (off for new players): they can watch the live timeline and cut their own clips from it.
+
+Promote trusted organizers to **Arcade Admin** to give them full access.
 
 ### Logs & Troubleshooting
 

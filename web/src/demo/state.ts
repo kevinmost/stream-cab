@@ -1,4 +1,10 @@
-import type { ArcadeMode, DVRChunkItem, GameProfile, HLSGenerationItem } from "../types";
+import type {
+  ArcadeMode,
+  DVRChunkItem,
+  GameProfile,
+  HLSGenerationItem,
+  PlayerAccess,
+} from "../types";
 import type { ClipPiece } from "./clips";
 
 /** One recording in GET /demo/state. Tags are not yet matched to members. */
@@ -48,20 +54,13 @@ export interface DemoFootage {
   detection_url?: string;
 }
 
-export type MemberStatus = "pending" | "approved" | "blocked";
-
 export interface StoredProfile {
   sub: string;
   name: string;
   tags: Record<string, string>;
   linkedAt: Record<string, number>;
-}
-
-export interface StoredMember {
-  sub: string;
-  status: MemberStatus;
-  createdAt: number;
-  updatedAt: number;
+  access: PlayerAccess;
+  requestedAt?: number;
   /** When the demo approves the request by itself. */
   approveAt?: number;
 }
@@ -80,7 +79,6 @@ export interface StoredCab {
   lastSplitAt?: number;
   offlineFrom?: number;
   offlineUntil?: number;
-  members: StoredMember[];
 }
 
 export interface StoredClip {
@@ -134,6 +132,8 @@ export interface DemoStore {
 export const OWNER_SUB = "demo-owner";
 export const PLAYER_SUB = "demo-player";
 
+export const NO_ACCESS: PlayerAccess = { status: "none", auto_save: false, live_view: false };
+
 const DAY_MS = 24 * 60 * 60_000;
 
 /** The admin page is seen as the arcade's owner, and every other page as one of its players. */
@@ -143,19 +143,21 @@ export function subForMode(mode: ArcadeMode): string {
 
 export function newStore(footage: DemoFootage, now: number, timezone: string): DemoStore {
   const joined = now - 30 * DAY_MS;
-  const member = (sub: string, status: MemberStatus, at = joined): StoredMember => ({
-    sub,
-    status,
-    createdAt: at,
-    updatedAt: at,
-  });
-  const profile = (sub: string, name: string, tag = ""): StoredProfile => ({
+  const full: PlayerAccess = { status: "approved", auto_save: true, live_view: true };
+  const profile = (
+    sub: string,
+    name: string,
+    access: PlayerAccess,
+    tag = "",
+  ): StoredProfile => ({
     sub,
     name,
     tags: tag ? { [footage.game_type]: tag } : {},
     linkedAt: tag ? { [footage.game_type]: joined } : {},
+    access,
+    requestedAt: access.status === "pending" ? now - 12 * 60_000 : joined,
   });
-  const cab = (n: string, members: StoredMember[], autoSaveDisabled: boolean): StoredCab => ({
+  const cab = (n: string, autoSaveDisabled: boolean): StoredCab => ({
     id: `demo-cab-${n}`,
     name: `Demo Cab ${n}`,
     feed: n,
@@ -165,7 +167,6 @@ export function newStore(footage: DemoFootage, now: number, timezone: string): D
     lowBitratePreview: false,
     createdAt: joined,
     updatedAt: joined,
-    members,
   });
   return {
     rev: footage.rev,
@@ -174,24 +175,16 @@ export function newStore(footage: DemoFootage, now: number, timezone: string): D
     titlePrefix: "Demo Clip",
     adminSubs: ["demo-coadmin"],
     profiles: [
-      profile(OWNER_SUB, "Demo Owner"),
-      profile(PLAYER_SUB, "You", footage.viewer_tag),
-      profile("demo-coadmin", "Sam (sample)"),
-      profile("demo-member", "Riley (sample)", "SAMPLE#0001"),
-      profile("demo-request", "Alex (sample)"),
+      profile(OWNER_SUB, "Demo Owner", full),
+      profile(PLAYER_SUB, "You", full, footage.viewer_tag),
+      profile("demo-coadmin", "Sam (sample)", full),
+      profile("demo-member", "Riley (sample)", { ...full, live_view: false }, "SAMPLE#0001"),
+      profile("demo-request", "Alex (sample)", { ...NO_ACCESS, status: "pending" }),
     ],
     cabs: [
-      cab(
-        "1",
-        [
-          member(PLAYER_SUB, "approved"),
-          member("demo-member", "approved"),
-          member("demo-request", "pending", now - 12 * 60_000),
-        ],
-        false,
-      ),
+      cab("1", false),
       // Auto-save is off here, or every song would be saved once per cab.
-      cab("2", [member("demo-member", "approved")], true),
+      cab("2", true),
     ],
     clips: [],
     commands: [],
@@ -207,7 +200,7 @@ export interface StoreStorage {
   clear(): void;
 }
 
-const STORAGE_KEY = "stream_cab_demo";
+const STORAGE_KEY = "stream_cab_demo_2";
 
 /** Keeps the visitor's changes for this browser tab, across the demo's pages. */
 export function tabStorage(): StoreStorage {

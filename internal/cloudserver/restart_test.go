@@ -182,17 +182,8 @@ func TestAdminRestartCabRejectsOfflineCab(t *testing.T) {
 func TestAdminRestartCabAuthorization(t *testing.T) {
 	e := newAutoSaveTestEnv(t)
 
-	// Make Alice an approved player (not an admin) on this cab.
-	if err := e.store.UpsertCabMember(t.Context(), cloudstore.CabMember{
-		ArcadeSlug: e.arcade.Slug,
-		CabID:      e.cab.ID,
-		UserSub:    "sub-alice",
-		Status:     cloudstore.MemberApproved,
-		CreatedAt:  time.Now().UTC(),
-		UpdatedAt:  time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("UpsertCabMember: %v", err)
-	}
+	// Make Alice an approved player (not an admin).
+	e.approvePlayer(t, "sub-alice", "Alice", "", false, time.Time{})
 
 	// Create a second arcade owned by Bob (another arcade's admin).
 	otherArcade := cloudstore.Arcade{

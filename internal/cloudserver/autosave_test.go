@@ -210,16 +210,7 @@ func (e *autoSaveTestEnv) approvePlayer(t *testing.T, userSub, displayName, tag 
 			e.setLegacyProfileState(t, userSub, nil, autoSave, time.Time{})
 		}
 	}
-	if err := e.store.UpsertCabMember(ctx, cloudstore.CabMember{
-		CabID:       e.cab.ID,
-		ArcadeSlug:  e.arcade.Slug,
-		UserSub:     userSub,
-		DisplayName: displayName,
-		Status:      cloudstore.MemberApproved,
-		Role:        cloudstore.RoleMember,
-	}); err != nil {
-		t.Fatalf("UpsertCabMember %s: %v", userSub, err)
-	}
+	setAccess(t, e.store, e.arcade.Slug, userSub, cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, AutoSave: true})
 }
 
 func (e *autoSaveTestEnv) putJSON(t *testing.T, cl *http.Client, path string, payload any) (int, map[string]any) {
@@ -674,9 +665,7 @@ func TestAutoSaveAccessControlOptOutPriorityAndAPIs(t *testing.T) {
 	}
 	_ = env.store.SetArcadeProfileGameTag(ctx, env.arcade.Slug, "sub-bob", "piu_phoenix_2", "BOB#2222")
 	env.setLegacyProfileState(t, "sub-bob", map[string]time.Time{"piu_phoenix_2": now.Add(-30 * time.Minute)}, true, time.Time{})
-	_ = env.store.UpsertCabMember(ctx, cloudstore.CabMember{
-		CabID: env.cab.ID, ArcadeSlug: env.arcade.Slug, UserSub: "sub-bob", DisplayName: "Bob", Status: cloudstore.MemberPending, Role: cloudstore.RoleMember,
-	})
+	setAccess(t, env.store, env.arcade.Slug, "sub-bob", cloudstore.PlayerAccess{Status: cloudstore.AccessPending})
 
 	chunks := []cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-15 * time.Minute), EndTime: now}}
 	song := cloudstore.DVRSongAnnotation{
@@ -700,6 +689,17 @@ func TestAutoSaveAccessControlOptOutPriorityAndAPIs(t *testing.T) {
 	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 0 {
 		t.Fatalf("opted-out cab must not auto-save: %+v", clips)
 	}
+
+	// With the cab back on, Alice still gets nothing while her auto-save permission is off.
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, LiveView: true})
+	env.putJSON(t, env.ownerCl, "/api/arcades/"+env.arcade.Slug+"/admin/cabs/"+env.cab.ID, map[string]any{
+		"auto_save_disabled": false,
+	})
+	env.postTimeline(t, chunks, nil, []cloudstore.DVRSongAnnotation{song})
+	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 0 {
+		t.Fatalf("auto-saved without permission: %+v", clips)
+	}
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, AutoSave: true})
 
 	// Re-enable cab -> Alice gets clip, pending Bob does not.
 	env.putJSON(t, env.ownerCl, "/api/arcades/"+env.arcade.Slug+"/admin/cabs/"+env.cab.ID, map[string]any{

@@ -161,10 +161,20 @@ func (h *adminTestHarness) daemonHeartbeat(token string, body map[string]any) (*
 
 type overviewPayload struct {
 	Arcade         adminArcadeView         `json:"arcade"`
-	IsArcadeAdmin  bool                    `json:"is_arcade_admin"`
 	IsArcadeOwner  bool                    `json:"is_arcade_owner"`
 	CoAdminInvites []cloudstore.InviteCode `json:"coadmin_invites"`
 	Cabs           []adminCabView          `json:"cabs"`
+	Players        []adminPlayerView       `json:"players"`
+}
+
+// player returns the listed player, or a zero value if they are not listed.
+func (o overviewPayload) player(sub string) adminPlayerView {
+	for _, p := range o.Players {
+		if p.UserSub == sub {
+			return p
+		}
+	}
+	return adminPlayerView{}
 }
 
 func (h *adminTestHarness) getOverview(cl *http.Client, slug string) (int, overviewPayload, string) {
@@ -297,7 +307,7 @@ func TestInviteCodesCoAdminRedemptionAndArcadeLifecycle(t *testing.T) {
 
 	// Co-admin sees overview with is_arcade_admin=true, is_arcade_owner=false, coadmin_count=1.
 	ovCode, ovCo, ovRaw := h.getOverview(coAdminCl, "fresh-arc")
-	if ovCode != http.StatusOK || !ovCo.IsArcadeAdmin || ovCo.IsArcadeOwner || ovCo.Arcade.CoAdminCount != 1 {
+	if ovCode != http.StatusOK || ovCo.IsArcadeOwner || ovCo.Arcade.CoAdminCount != 1 {
 		t.Fatalf("coadmin overview unexpected: %d %+v", ovCode, ovCo)
 	}
 	if strings.Contains(ovRaw, "@example.com") {
@@ -326,7 +336,7 @@ func TestInviteCodesCoAdminRedemptionAndArcadeLifecycle(t *testing.T) {
 	}
 }
 
-func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
+func TestMultiTenantAdminIsolationAndPlayers(t *testing.T) {
 	h := newAdminTestHarness(t, nil)
 	superCl := h.loginAs("super")
 	opCl := h.loginAs("operator")
@@ -379,14 +389,14 @@ func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
 		t.Fatalf("cross-arcade PUT cab-b = %d, want 404", crossPutResp.StatusCode)
 	}
 
-	// Join cab-a as cabadmin & player-a; operator approves cabadmin as role=admin, player-a as role=member.
-	j1, _ := cabAdminCl.Post(h.server.URL+"/api/arcades/arcade-a/cabs/cab-a/join", "application/json", bytes.NewBufferString(`{"display_name":"Cab Boss"}`))
+	// Join arcade-a as cabadmin & player-a; operator approves cabadmin.
+	j1, _ := cabAdminCl.Post(h.server.URL+"/api/arcades/arcade-a/join", "application/json", bytes.NewBufferString(`{"display_name":"Cab Boss"}`))
 	_ = j1.Body.Close()
-	j2, _ := playerACl.Post(h.server.URL+"/api/arcades/arcade-a/cabs/cab-a/join", "application/json", bytes.NewBufferString(`{"display_name":"Player One"}`))
+	j2, _ := playerACl.Post(h.server.URL+"/api/arcades/arcade-a/join", "application/json", bytes.NewBufferString(`{"display_name":"Player One"}`))
 	_ = j2.Body.Close()
 
-	appCabAdm, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/members/sub-cabadmin",
-		bytes.NewBufferString(`{"status":"approved","role":"admin"}`))
+	appCabAdm, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/players/sub-cabadmin",
+		bytes.NewBufferString(`{"status":"approved"}`))
 	appCabAdmResp, _ := opCl.Do(appCabAdm)
 	_ = appCabAdmResp.Body.Close()
 	if appCabAdmResp.StatusCode != http.StatusOK {
@@ -398,9 +408,9 @@ func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
 		t.Fatalf("player overview = %d, want 403", code)
 	}
 
-	// Setting role=admin on a cab member no longer grants admin access (arcade-level admins only).
+	// Being approved does not make a player an admin.
 	if code, _, _ := h.getOverview(cabAdminCl, "arcade-a"); code != http.StatusForbidden {
-		t.Fatalf("legacy cab member role=admin overview = %d, want 403", code)
+		t.Fatalf("approved player overview = %d, want 403", code)
 	}
 
 	// Promote sub-cabadmin directly to Arcade Admin -> full access to arcade-a, still blocked from arcade-b.
@@ -412,7 +422,7 @@ func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
 	_ = promResp.Body.Close()
 
 	ovCode, ovCabAdm, ovRaw := h.getOverview(cabAdminCl, "arcade-a")
-	if ovCode != http.StatusOK || !ovCabAdm.IsArcadeAdmin || len(ovCabAdm.Cabs) != 1 || !ovCabAdm.Cabs[0].CanDelete || len(ovCabAdm.Cabs[0].Members) != 2 {
+	if ovCode != http.StatusOK || len(ovCabAdm.Cabs) != 1 || len(ovCabAdm.Players) != 3 {
 		t.Fatalf("promoted arcade admin overview unexpected: %d %+v", ovCode, ovCabAdm)
 	}
 	if !strings.Contains(ovRaw, `"coadmin_invites"`) {
@@ -425,15 +435,15 @@ func TestMultiTenantAdminIsolationAndCabMembers(t *testing.T) {
 		t.Fatalf("promoted arcade admin cross-arcade overview arcade-b = %d, want 403", code)
 	}
 
-	// Arcade admin can approve/remove members, edit cab + clear PIN, rotate token.
-	appPlayer, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/members/sub-player-a",
+	// Arcade admin can approve/remove players, edit cab, rotate token.
+	appPlayer, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/arcade-a/admin/players/sub-player-a",
 		bytes.NewBufferString(`{"status":"approved"}`))
 	appPlayerResp, _ := cabAdminCl.Do(appPlayer)
 	_ = appPlayerResp.Body.Close()
 	if appPlayerResp.StatusCode != http.StatusOK {
 		t.Fatalf("arcade admin approve player = %d, want 200", appPlayerResp.StatusCode)
 	}
-	delPlayer, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/members/sub-player-a", nil)
+	delPlayer, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/api/arcades/arcade-a/admin/players/sub-player-a", nil)
 	delPlayerResp, _ := cabAdminCl.Do(delPlayer)
 	_ = delPlayerResp.Body.Close()
 	if delPlayerResp.StatusCode != http.StatusOK {
@@ -863,23 +873,14 @@ func TestPerArcadeDisplayNameAndAutoGeneratedAdminHandle(t *testing.T) {
 		t.Fatalf("expected stable super-admin display_name, got %q then %q", superName1, superName2)
 	}
 
-	// 3. Player joins cab-1 with a display name, then joins cab-2 without one (reuses arcade name).
-	j1, _ := playerCl.Post(h.server.URL+"/api/arcades/name-arc/cabs/cab-1/join", "application/json", bytes.NewBufferString(`{"display_name":"ArrowFan"}`))
-	_ = j1.Body.Close()
-	if j1.StatusCode != http.StatusOK {
-		t.Fatalf("join cab-1 = %d", j1.StatusCode)
-	}
-	j2, _ := playerCl.Post(h.server.URL+"/api/arcades/name-arc/cabs/cab-2/join", "application/json", bytes.NewBufferString(`{}`))
-	var j2Out struct {
-		Membership cloudstore.CabMember `json:"membership"`
-	}
-	_ = json.NewDecoder(j2.Body).Decode(&j2Out)
-	_ = j2.Body.Close()
-	if j2.StatusCode != http.StatusOK || j2Out.Membership.DisplayName != "ArrowFan" {
-		t.Fatalf("join cab-2 = %d %+v, want DisplayName=ArrowFan", j2.StatusCode, j2Out)
+	// 3. Player joins the arcade once, for every cab.
+	join, _ := playerCl.Post(h.server.URL+"/api/arcades/name-arc/join", "application/json", bytes.NewBufferString(`{"display_name":"ArrowFan"}`))
+	_ = join.Body.Close()
+	if join.StatusCode != http.StatusOK {
+		t.Fatalf("join = %d", join.StatusCode)
 	}
 
-	// 4. PUT /profile validates length (400) and propagates rename across all cabs in admin overview.
+	// 4. PUT /profile validates length (400) and shows the new name in the admin overview.
 	badReq, _ := http.NewRequest(http.MethodPut, h.server.URL+"/api/arcades/name-arc/profile", bytes.NewBufferString(`{"display_name":"   "}`))
 	badResp, _ := playerCl.Do(badReq)
 	_ = badResp.Body.Close()
@@ -900,21 +901,138 @@ func TestPerArcadeDisplayNameAndAutoGeneratedAdminHandle(t *testing.T) {
 		t.Fatalf("valid profile update = %d, want 200", renResp.StatusCode)
 	}
 
-	ovResp, _ := ownerCl.Get(h.server.URL + "/api/arcades/name-arc/admin/overview")
-	var ov struct {
-		Cabs []struct {
-			ID      string                `json:"id"`
-			Members []cloudstore.CabMember `json:"members"`
-		} `json:"cabs"`
-	}
-	_ = json.NewDecoder(ovResp.Body).Decode(&ov)
-	_ = ovResp.Body.Close()
+	_, ov, _ := h.getOverview(ownerCl, "name-arc")
 	if len(ov.Cabs) != 2 {
 		t.Fatalf("expected 2 cabs in overview, got %d", len(ov.Cabs))
 	}
-	for _, c := range ov.Cabs {
-		if len(c.Members) != 1 || c.Members[0].DisplayName != "ProStomper" {
-			t.Fatalf("cab %s members = %+v, want [ProStomper]", c.ID, c.Members)
+	if p := ov.player("sub-player-a"); p.DisplayName != "ProStomper" || p.Status != "pending" {
+		t.Fatalf("player = %+v, want pending ProStomper", p)
+	}
+}
+
+func setAccess(t *testing.T, st cloudstore.Store, slug, sub string, access cloudstore.PlayerAccess) {
+	t.Helper()
+	if _, err := st.UpdateArcadeProfileAccess(context.Background(), slug, sub, func(a *cloudstore.PlayerAccess) error {
+		*a = access
+		return nil
+	}); err != nil {
+		t.Fatalf("set access of %s: %v", sub, err)
+	}
+}
+
+func TestPlayerPermissions(t *testing.T) {
+	h := newAdminTestHarness(t, nil)
+	ctx := context.Background()
+	const slug = "club"
+	if err := h.store.CreateArcade(ctx, cloudstore.Arcade{Slug: slug, Name: "Club", OwnerSub: "sub-operator"}); err != nil {
+		t.Fatal(err)
+	}
+	owner, player := h.loginAs("operator"), h.loginAs("player-a")
+	for _, id := range []string{"cab-1", "cab-2"} {
+		h.createCab(owner, slug, `{"id":"`+id+`"}`)
+	}
+	base := h.server.URL + "/api/arcades/" + slug
+	do := func(cl *http.Client, method, path, body string) int {
+		t.Helper()
+		req, _ := http.NewRequest(method, base+path, strings.NewReader(body))
+		resp, err := cl.Do(req)
+		if err != nil {
+			t.Fatal(err)
 		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	want := func(step string, got, code int) {
+		t.Helper()
+		if got != code {
+			t.Fatalf("%s = %d, want %d", step, got, code)
+		}
+	}
+	// Every route that shows or uses a recording, on every cab.
+	liveRoutes := func(step string, allowed bool) {
+		t.Helper()
+		for _, cab := range []string{"cab-1", "cab-2"} {
+			for route, method := range map[string]string{
+				"/dvr/timeline": "GET", "/dvr/hls/playlist.m3u8": "GET", "/dvr/hls/files/g-init.mp4": "GET",
+				"/dvr/chunks/c1/sprite": "GET", "/dvr/split": "POST", "/clips": "POST",
+			} {
+				if code := do(player, method, "/cabs/"+cab+route, "{}"); (code != http.StatusForbidden) != allowed {
+					t.Fatalf("%s: %s %s%s = %d, allowed should be %v", step, method, cab, route, code, allowed)
+				}
+			}
+		}
+	}
+	const target = "/admin/players/sub-player-a"
+	status := func() adminPlayerView {
+		t.Helper()
+		_, ov, _ := h.getOverview(owner, slug)
+		return ov.player("sub-player-a")
+	}
+
+	// Opening the page does not list someone as a player, and nobody can approve a stranger.
+	want("me", do(player, "GET", "/me", ""), http.StatusOK)
+	want("approve a stranger", do(owner, "PUT", target, `{"status":"approved"}`), http.StatusNotFound)
+	liveRoutes("before asking", false)
+
+	want("join", do(player, "POST", "/join", `{"display_name":"Ann"}`), http.StatusOK)
+	first := status()
+	if first.Status != "pending" || first.RequestedAt == nil || first.Role != "player" {
+		t.Fatalf("after joining: %+v", first)
+	}
+	want("join again", do(player, "POST", "/join", `{"display_name":"Ann"}`), http.StatusOK)
+	if again := status(); !again.RequestedAt.Equal(*first.RequestedAt) {
+		t.Fatalf("asking again moved the request from %v to %v", first.RequestedAt, again.RequestedAt)
+	}
+	liveRoutes("pending", false)
+	want("switch before approval", do(owner, "PUT", target, `{"live_view":true}`), http.StatusBadRequest)
+	want("player approves themselves", do(player, "PUT", target, `{"status":"approved"}`), http.StatusForbidden)
+
+	// Approval lets the player save their own songs, but not watch.
+	want("approve", do(owner, "PUT", target, `{"status":"approved"}`), http.StatusOK)
+	if p := status(); p.Status != "approved" || !p.AutoSave || p.LiveView {
+		t.Fatalf("after approval: %+v", p)
+	}
+	liveRoutes("approved without live view", false)
+	want("live view on", do(owner, "PUT", target, `{"live_view":true}`), http.StatusOK)
+	liveRoutes("with live view", true)
+	want("auto-save off", do(owner, "PUT", target, `{"auto_save":false}`), http.StatusOK)
+	if p := status(); p.AutoSave || !p.LiveView {
+		t.Fatalf("after auto-save off: %+v", p)
+	}
+	want("live view off", do(owner, "PUT", target, `{"live_view":false}`), http.StatusOK)
+	liveRoutes("live view off again", false)
+
+	// Blocking covers every cab and asking again does not undo it. Unblocking starts from the defaults.
+	want("live view on", do(owner, "PUT", target, `{"live_view":true}`), http.StatusOK)
+	want("block", do(owner, "PUT", target, `{"status":"blocked"}`), http.StatusOK)
+	liveRoutes("blocked", false)
+	want("blocked join", do(player, "POST", "/join", `{"display_name":"Ann"}`), http.StatusForbidden)
+	want("unblock", do(owner, "PUT", target, `{"status":"approved"}`), http.StatusOK)
+	if p := status(); !p.AutoSave || p.LiveView {
+		t.Fatalf("after unblocking: %+v", p)
+	}
+
+	// Admins have everything and must stop being admins before they can be blocked.
+	want("make admin", do(owner, "POST", "/admin/admins", `{"user_sub":"sub-player-a"}`), http.StatusOK)
+	if p := status(); p.Role != "admin" || !p.AutoSave || !p.LiveView {
+		t.Fatalf("as admin: %+v", p)
+	}
+	liveRoutes("admin", true)
+	want("block an admin", do(owner, "PUT", target, `{"status":"blocked"}`), http.StatusBadRequest)
+	want("remove an admin", do(owner, "DELETE", target, ""), http.StatusBadRequest)
+	want("stop being admin", do(owner, "DELETE", "/admin/admins/sub-player-a", ""), http.StatusOK)
+	liveRoutes("no longer admin", false)
+
+	// Removing also unlinks their game tag, and they can ask again.
+	if err := h.store.SetArcadeProfileGameTag(ctx, slug, "sub-player-a", "piu_phoenix_2", "ANN#1"); err != nil {
+		t.Fatal(err)
+	}
+	want("remove", do(owner, "DELETE", target, ""), http.StatusOK)
+	if p := status(); p.UserSub != "" {
+		t.Fatalf("still listed after removal: %+v", p)
+	}
+	want("rejoin", do(player, "POST", "/join", `{"display_name":"Ann"}`), http.StatusOK)
+	if p := status(); p.Status != "pending" || len(p.GameTags) != 0 {
+		t.Fatalf("after rejoining: %+v", p)
 	}
 }

@@ -118,6 +118,7 @@ type ArcadeProfile struct {
 	GameTagLinkedAt     map[string]time.Time `json:"game_tag_linked_at,omitempty" firestore:"game_tag_linked_at,omitempty"`
 	AutoSaveSessions    bool                 `json:"auto_save_sessions,omitempty" firestore:"auto_save_sessions,omitempty"`
 	AutoSaveEnabledAt   time.Time            `json:"auto_save_enabled_at,omitempty" firestore:"auto_save_enabled_at,omitempty"`
+	Access              PlayerAccess         `json:"access" firestore:"access"`
 	YouTubeRefreshToken string               `json:"-" firestore:"-"`
 	YouTubeAccessToken  string               `json:"-" firestore:"-"`
 	YouTubeTokenExpiry  time.Time            `json:"-" firestore:"youtube_token_expiry"`
@@ -125,34 +126,29 @@ type ArcadeProfile struct {
 	UpdatedAt           time.Time            `json:"updated_at" firestore:"updated_at"`
 }
 
-// MemberStatus enumerates per-cab membership approval states.
-type MemberStatus string
+// AccessStatus is where a player stands with an arcade. Empty means they never asked to join.
+type AccessStatus string
 
 const (
-	MemberPending  MemberStatus = "pending"
-	MemberApproved MemberStatus = "approved"
-	MemberBlocked  MemberStatus = "blocked"
+	AccessPending  AccessStatus = "pending"
+	AccessApproved AccessStatus = "approved"
+	AccessBlocked  AccessStatus = "blocked"
 )
 
-// MemberRole enumerates per-cab membership roles.
-type MemberRole string
-
-const (
-	RoleMember MemberRole = "member"
-	RoleAdmin  MemberRole = "admin"
-)
-
-// CabMember represents a player's per-cab membership and self-chosen display name.
-type CabMember struct {
-	CabID       string       `json:"cab_id" firestore:"cab_id"`
-	ArcadeSlug  string       `json:"arcade_slug" firestore:"arcade_slug"`
-	UserSub     string       `json:"user_sub" firestore:"user_sub"`
-	DisplayName string       `json:"display_name" firestore:"display_name"`
-	Status      MemberStatus `json:"status" firestore:"status"`
-	Role        MemberRole   `json:"role" firestore:"role"`
-	CreatedAt   time.Time    `json:"created_at" firestore:"created_at"`
-	UpdatedAt   time.Time    `json:"updated_at" firestore:"updated_at"`
+// PlayerAccess is what an arcade lets a player do on all of its cabs. AutoSave and LiveView count
+// only while Status is AccessApproved. Arcade admins can do everything whatever this says.
+type PlayerAccess struct {
+	Status      AccessStatus `json:"status" firestore:"status"`
+	AutoSave    bool         `json:"auto_save" firestore:"auto_save"` // Their own songs are saved as clips.
+	LiveView    bool         `json:"live_view" firestore:"live_view"` // They can watch cabs and cut clips from the recording.
+	RequestedAt time.Time    `json:"requested_at" firestore:"requested_at"`
 }
+
+// CanAutoSave reports whether the player's own songs are saved as clips.
+func (a PlayerAccess) CanAutoSave() bool { return a.Status == AccessApproved && a.AutoSave }
+
+// CanLiveView reports whether the player can watch cabs and cut clips from their recordings.
+func (a PlayerAccess) CanLiveView() bool { return a.Status == AccessApproved && a.LiveView }
 
 // CabHeartbeat reports live daemon, OBS continuous recording, and local DVR status.
 type CabHeartbeat struct {
@@ -420,11 +416,17 @@ type Store interface {
 	GetArcade(ctx context.Context, slug string) (Arcade, error)
 	ListArcades(ctx context.Context) ([]Arcade, error)
 	ListArcadesByAdminSub(ctx context.Context, userSub string) ([]Arcade, error)
+	// DeleteArcade also deletes its player profiles, so that a new arcade with the same slug starts
+	// with no players.
 	DeleteArcade(ctx context.Context, slug string) error
 
 	// Arcade profiles
 	UpsertArcadeProfile(ctx context.Context, p ArcadeProfile) error
 	GetArcadeProfile(ctx context.Context, arcadeSlug, userSub string) (ArcadeProfile, error)
+	// UpdateArcadeProfileAccess applies update to a player's access in a transaction and returns the
+	// result. update may run more than once, and an error from it cancels the change. It returns
+	// ErrNotFound if the player has no profile in the arcade.
+	UpdateArcadeProfileAccess(ctx context.Context, arcadeSlug, userSub string, update func(*PlayerAccess) error) (PlayerAccess, error)
 	ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error)
 	SetArcadeProfileGameTag(ctx context.Context, arcadeSlug, userSub, gameType, tag string) error
 	// EnsureArcadeProfileGameTagLinkedAt records at for gameType only if no linked-at timestamp
@@ -460,13 +462,6 @@ type Store interface {
 	UpdateCabHeartbeat(ctx context.Context, cabID string, hb CabHeartbeat) error
 	TouchCabActivity(ctx context.Context, cabID string, activeUntil time.Time) error
 	TouchCabSplit(ctx context.Context, cabID string, splitAt time.Time) error
-
-	// Cab members
-	UpsertCabMember(ctx context.Context, m CabMember) error
-	GetCabMember(ctx context.Context, cabID, userSub string) (CabMember, error)
-	ListCabMembers(ctx context.Context, cabID string) ([]CabMember, error)
-	ListCabMembershipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string) ([]CabMember, error)
-	DeleteCabMember(ctx context.Context, cabID, userSub string) error
 
 	// Cab timelines
 	UpsertCabTimeline(ctx context.Context, tl CabTimeline) error

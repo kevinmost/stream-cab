@@ -101,7 +101,7 @@ function AdminHomeApp() {
     <main className="mx-auto flex min-h-screen w-full max-w-3xl flex-col px-4 py-10 sm:px-6 sm:py-12">
       <BrandHeader
         title="Stream Cab Admin"
-        subtitle="Create and manage arcades, cabinets, and member requests"
+        subtitle="Create and manage arcades, cabinets, and players"
       />
 
       {error ? (

@@ -1,51 +1,30 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
-import type { CabView } from "../types";
+import type { AccessStatus } from "../types";
 
-export function isCabApproved(cab: CabView): boolean {
-  return cab.membership_status === "approved" || cab.can_admin;
-}
-
-export function cabOptionSuffix(cab: CabView): string {
-  if (cab.can_admin) return " · Admin";
-  switch (cab.membership_status) {
-    case "approved":
-      return " · Approved";
-    case "pending":
-      return " · Pending";
-    case "blocked":
-      return " · Blocked";
-    default:
-      return " · Request access";
-  }
-}
-
-export interface CabAccessGateProps {
-  cab: CabView;
-  initialDisplayName?: string;
-  onJoin: (cabID: string, displayName: string) => Promise<void>;
+export interface AccessGateProps {
+  status: AccessStatus;
+  arcadeName: string;
+  displayName: string;
+  onJoin: (displayName: string) => Promise<void>;
   onRefresh: () => void;
 }
 
-export function CabAccessGate({
-  cab,
-  initialDisplayName = "",
+/** What someone without access to the arcade sees: a way to ask for it, or where their request stands. */
+export function AccessGate({
+  status,
+  arcadeName,
+  displayName: savedName,
   onJoin,
   onRefresh,
-}: CabAccessGateProps) {
-  const [displayName, setDisplayName] = useState(initialDisplayName);
+}: AccessGateProps) {
+  const [displayName, setDisplayName] = useState(savedName);
   const editedRef = useRef(false);
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (!editedRef.current && initialDisplayName) {
-      setDisplayName(initialDisplayName);
-    }
-  }, [initialDisplayName]);
-
-  useEffect(() => {
-    setError("");
-  }, [cab.id]);
+    if (!editedRef.current && savedName) setDisplayName(savedName);
+  }, [savedName]);
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -58,7 +37,7 @@ export function CabAccessGate({
     }
     setJoining(true);
     try {
-      await onJoin(cab.id, clean);
+      await onJoin(clean);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not submit access request.");
     } finally {
@@ -66,18 +45,19 @@ export function CabAccessGate({
     }
   };
 
-  if (cab.membership_status === "pending") {
+  if (status === "pending") {
     return (
       <section className="rounded-2xl border border-warn/35 bg-warn/10 p-5 shadow-lg shadow-black/20 sm:p-6">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-amber-100">Access request pending</h2>
             <p className="mt-1.5 text-sm leading-relaxed text-amber-100/85">
-              Your request for <strong className="font-semibold text-white">{cab.name}</strong>
-              {cab.display_name ? (
+              Your request to join{" "}
+              <strong className="font-semibold text-white">{arcadeName}</strong>
+              {savedName ? (
                 <>
                   {" "}
-                  as <strong className="font-semibold text-white">{cab.display_name}</strong>
+                  as <strong className="font-semibold text-white">{savedName}</strong>
                 </>
               ) : null}{" "}
               is waiting for an arcade admin to approve it. This page refreshes automatically.
@@ -99,13 +79,13 @@ export function CabAccessGate({
     );
   }
 
-  if (cab.membership_status === "blocked") {
+  if (status === "blocked") {
     return (
       <section className="rounded-2xl border border-danger/35 bg-danger/10 p-5 shadow-lg shadow-black/20 sm:p-6">
         <h2 className="text-base font-semibold text-red-100">Access blocked</h2>
         <p className="mt-1.5 text-sm leading-relaxed text-red-100/85">
-          Your access to <strong className="font-semibold text-white">{cab.name}</strong> is
-          blocked by an arcade admin. Contact the arcade if you think this is a mistake.
+          An admin of <strong className="font-semibold text-white">{arcadeName}</strong> has blocked
+          your access. Contact the arcade if you think this is a mistake.
         </p>
       </section>
     );
@@ -113,10 +93,10 @@ export function CabAccessGate({
 
   return (
     <section className="rounded-2xl border border-border bg-surface p-5 shadow-xl shadow-black/25 sm:p-6">
-      <h2 className="text-lg font-semibold text-ink">Request access to {cab.name}</h2>
+      <h2 className="text-lg font-semibold text-ink">Request access to {arcadeName}</h2>
       <p className="mt-1.5 text-sm leading-relaxed text-muted">
-        Pick a display name for this arcade. Only arcade admins see it — never your Google email,
-        name, or photo.
+        Pick a display name. Admins and players at this arcade can see it, but never your Google
+        email, name, or photo.
       </p>
 
       {error ? (
