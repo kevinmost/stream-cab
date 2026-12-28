@@ -40,7 +40,7 @@ func TestScreenOnRealFrames(t *testing.T) {
 	for _, p := range paths {
 		name := strings.TrimSuffix(filepath.Base(p), ".jpg")
 		want := ScreenUnknown
-		for _, s := range []Screen{ScreenSongSelect, ScreenStage, ScreenFail, ScreenResult, ScreenDemo, ScreenBasicSelect, ScreenBasicResult} {
+		for _, s := range []Screen{ScreenSongSelect, ScreenStage, ScreenFail, ScreenResult, ScreenDemo, ScreenPlayResult, ScreenBasicSelect, ScreenBasicResult} {
 			if strings.HasPrefix(name, string(s)) {
 				want = s
 			}
@@ -113,6 +113,49 @@ func TestReadSongSelectOnRealFrames(t *testing.T) {
 			if tc.charts[p.Side] != p.Chart {
 				t.Errorf("%s: P%d chart = %q, want %q", tc.file, p.Side, p.Chart, tc.charts[p.Side])
 			}
+		}
+	}
+}
+
+func TestReadSongSelectWhileBrowsing(t *testing.T) {
+	for file, onlyChart := range map[string]string{
+		"select_browse_double_zone.jpg":  "D14",
+		"screens/song_select_browse.jpg": "",
+	} {
+		view := piuPhoenix2Detector{}.ReadSongSelect(loadImage(t, "testdata/"+file))
+		if !view.Browsing || view.OnlyChart != onlyChart || len(view.Players) != 0 {
+			t.Errorf("%s: browsing = %v, only chart = %q, players = %+v", file, view.Browsing, view.OnlyChart, view.Players)
+		}
+	}
+	for _, file := range []string{"select_1p", "select_2p", "select_doubles", "select_coop", "select_ready", "screens/song_select_channel"} {
+		if (piuPhoenix2Detector{}).ReadSongSelect(loadImage(t, "testdata/"+file+".jpg")).Browsing {
+			t.Errorf("%s: browsing", file)
+		}
+	}
+}
+
+func TestReadPlayResult(t *testing.T) {
+	img := loadImage(t, "testdata/play_result_3.jpg")
+	if got := (piuPhoenix2Detector{}).Screen(img); got != ScreenPlayResult {
+		t.Errorf("screen = %q", got)
+	}
+	got := piuPhoenix2Detector{}.ReadPlayResult(img)
+	if !slices.Equal(got[0], []string{"S19", "S15", "D18"}) || len(got[1]) != 0 {
+		t.Errorf("got %q", got)
+	}
+	// An unreadable level in the middle must not shift the others.
+	draw.Draw(img, image.Rect(470, 350, 545, 370), image.White, image.Point{}, draw.Src)
+	if got := (piuPhoenix2Detector{}).ReadPlayResult(img); len(got[0]) != 0 {
+		t.Errorf("got %q with an unreadable row", got)
+	}
+}
+
+func TestIsDoubles(t *testing.T) {
+	for file, want := range map[string]bool{
+		"stage_single": false, "stage_versus": false, "stage_02": false, "stage_doubles": true, "stage_coop": true,
+	} {
+		if got := (piuPhoenix2Detector{}).IsDoubles(loadImage(t, "testdata/screens/"+file+".jpg")); got != want {
+			t.Errorf("%s: got %v", file, got)
 		}
 	}
 }

@@ -86,7 +86,25 @@ var (
 		{0.87, 0.40, 0.94, 0.62},
 		{0.35, 0.78, 0.66, 0.86},
 	}
+
+	// The first two chart buttons under the song list. The row is slightly curved. It sits
+	// higher on the screen once a song has been picked.
+	browseSlots = [2]RegionSpec{
+		{X: 0.1135, Y: 0.8630, W: 0.0563, H: 0.1019},
+		{X: 0.1729, Y: 0.8519, W: 0.0563, H: 0.1019},
+	}
+
+	// The chart badges on Play Result. P2's mirror P1's.
+	playResultBadgeX       = [2]float64{0.2266, 0.7088}
+	playResultLevelArea    = [4]float64{0.22, 0.31, 0.92, 0.76}
+	playResultColorPatches = [][4]float64{
+		{0.10, 0.40, 0.24, 0.65},
+		{0.30, 0.76, 0.65, 0.87},
+	}
 )
+
+// playResultRows is how many songs fit on Play Result.
+const playResultRows = 6
 
 func (piuPhoenix2Detector) ID() string          { return GamePIUPhoenix2 }
 func (piuPhoenix2Detector) DisplayName() string { return "Pump It Up Phoenix 2" }
@@ -338,7 +356,55 @@ func (piuPhoenix2Detector) ReadSongSelect(frame image.Image) SongSelectView {
 			view.Players = append(view.Players, DetectedSongPlayer{Side: i + 1, Chart: chart})
 		}
 	}
+	if len(view.Players) == 0 {
+		if chart := readPIUChartAreas(cropNormalized(frame, browseSlots[0]), selectLevelArea, selectColorPatches); chart != "" {
+			view.Browsing = true
+			if detectChartBadgeColorMode(cropNormalized(frame, browseSlots[1]), selectColorPatches) == "" {
+				view.OnlyChart = chart
+			}
+		}
+	}
 	return view
+}
+
+// ReadPlayResult reads the chart badges next to the list of songs.
+func (piuPhoenix2Detector) ReadPlayResult(frame image.Image) [2][]string {
+	var out [2][]string
+	if frame == nil {
+		return out
+	}
+	for side, x := range playResultBadgeX {
+		var charts []string
+		for row := range playResultRows {
+			badge := cropNormalized(frame, RegionSpec{X: x, Y: 0.1481 + 0.1343*float64(row), W: 0.0646, H: 0.1130})
+			if whiteFrac(cropFraction(badge, playResultLevelArea)) < 0.05 {
+				break
+			}
+			chart := readPIUChartAreas(badge, playResultLevelArea, playResultColorPatches)
+			if chart == "" {
+				// Leaving out one row would shift the others.
+				charts = nil
+				break
+			}
+			charts = append(charts, chart)
+		}
+		out[side] = charts
+	}
+	return out
+}
+
+func whiteFrac(img image.Image) float64 {
+	b := img.Bounds()
+	white := 0
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			r, g, bl, _ := img.At(x, y).RGBA()
+			if min(r, g, bl)>>8 >= digitWhiteMin {
+				white++
+			}
+		}
+	}
+	return float64(white) / float64(max(1, b.Dx()*b.Dy()))
 }
 
 func yellowFrac(img image.Image) float64 {

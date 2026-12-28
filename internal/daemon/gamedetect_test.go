@@ -82,7 +82,7 @@ func TestGameDetectionLoopRecordsFailedSong(t *testing.T) {
 func TestGameDetectionLoopWithDemoAndBasicMode(t *testing.T) {
 	for name, screens := range map[string][]string{
 		"demo":       {"demo_play"},
-		"basic mode": {"basic_select_browse", "basic_select_chart", "unknown_loading", "stage_versus", "basic_result", "unknown_play_result"},
+		"basic mode": {"basic_select_browse", "basic_select_chart", "unknown_loading", "stage_versus", "basic_result", "play_result"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cab := &frameOBS{fakeOBS: newFakeOBS(obs.Status{Connected: true, RecordingActive: true})}

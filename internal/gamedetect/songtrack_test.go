@@ -420,3 +420,64 @@ func TestBasicModeTimesOut(t *testing.T) {
 	feed(tr, 803, 806, ScreenFail)
 	wantSongs(t, tr, 1)
 }
+
+func TestStageLayoutDropsWrongChart(t *testing.T) {
+	for doubles, want := range map[bool]string{false: "S21", true: ""} {
+		tr := NewAnnotationTracker("")
+		feedSelect(tr, 0, 30)
+		for s := 40; s <= 70; s++ {
+			tr.RecordScreen(at(s), ScreenStage)
+			tr.RecordStageLayout(doubles)
+		}
+		feed(tr, 71, 80, ScreenFail)
+		if p := wantSongs(t, tr, 1)[0].Players; len(p) != 1 || p[0].RawTag != "ALICE#1234" || p[0].Chart != want {
+			t.Errorf("doubles = %v: got %+v, want chart %q", doubles, p, want)
+		}
+	}
+}
+
+func TestOnlyChartOnSongSelect(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 0, 30, ScreenSongSelect)
+	tr.RecordFrame(at(30), DetectionResult{Tags: []string{"ALICE#1234"}, P1Tag: "ALICE#1234"})
+	tr.RecordSelection(at(30), DetectedSongResult{Title: "Full Moon", OnlyChart: "D14"})
+	feed(tr, 40, 70, ScreenStage)
+	feed(tr, 71, 80, ScreenFail)
+	if p := wantSongs(t, tr, 1)[0].Players; len(p) != 1 || p[0].Side != 1 || p[0].Chart != "D14" {
+		t.Errorf("got %+v", p)
+	}
+}
+
+func TestPlayResultCorrectsCharts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		charts  []string
+		sec     int
+		changed bool
+		want    [2]string
+	}{
+		"corrects the failed song":  {[]string{"S21", "D14"}, 285, true, [2]string{"S21", "D14"}},
+		"last song only":            {[]string{"D14"}, 285, true, [2]string{"S21", "D14"}},
+		"already right":             {[]string{"S21", "S21"}, 285, false, [2]string{"S21", "S21"}},
+		"other songs were played":   {[]string{"S18", "D14"}, 285, false, [2]string{"S21", "S21"}},
+		"more songs than were seen": {[]string{"S3", "S21", "D14"}, 285, false, [2]string{"S21", "S21"}},
+		"too late":                  {[]string{"S21", "D14"}, 400, false, [2]string{"S21", "S21"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr := NewAnnotationTracker("")
+			feedSelect(tr, 0, 30)
+			feed(tr, 40, 100, ScreenStage)
+			feed(tr, 103, 110, ScreenResult)
+			tr.RecordFrame(at(110), resultFrame)
+			feedSelect(tr, 120, 150)
+			feed(tr, 160, 270, ScreenStage)
+			feed(tr, 273, 280, ScreenFail)
+			if got := tr.RecordPlayResult(at(tc.sec), [2][]string{tc.charts, nil}); got != tc.changed {
+				t.Errorf("changed = %v", got)
+			}
+			songs := wantSongs(t, tr, 2)
+			if got := [2]string{songs[0].Players[0].Chart, songs[1].Players[0].Chart}; got != tc.want {
+				t.Errorf("charts = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

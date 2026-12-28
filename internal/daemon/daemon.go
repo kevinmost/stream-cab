@@ -80,6 +80,8 @@ type gameSampleState struct {
 	selectedAt      time.Time
 	selectedTitle   image.Image
 	selectedPlayers []gamedetect.DetectedSongPlayer
+	// selectedOnlyChart is set while the highlighted song has just one chart.
+	selectedOnlyChart string
 }
 
 type obsSourceCapturer interface {
@@ -593,7 +595,13 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 	// Full size frames are only needed for reading text, so gameplay is checked with small ones.
 	playing := g.lastScreen == gamedetect.ScreenStage || g.lastScreen == gamedetect.ScreenDemo
 	ocrDue := !playing && !d.annotations.InBasicMode(now) && now.Sub(g.lastOCRAt) >= gameOCRInterval
-	full := ocrDue || g.lastScreen == gamedetect.ScreenSongSelect
+	full := ocrDue
+	switch g.lastScreen {
+	case gamedetect.ScreenSongSelect, gamedetect.ScreenPlayResult,
+		// Play Result can follow these, and may be skipped within two seconds.
+		gamedetect.ScreenFail, gamedetect.ScreenResult:
+		full = true
+	}
 	width, height := gamedetect.ScreenCaptureWidth, gamedetect.ScreenCaptureHeight
 	if full {
 		width, height = gameFrameWidth, gameFrameHeight
@@ -608,6 +616,13 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 		d.markAnnotationsDirty()
 	}
 
+	if screen == gamedetect.ScreenStage {
+		d.annotations.RecordStageLayout(det.IsDoubles(frame))
+	}
+	if screen == gamedetect.ScreenPlayResult && full && d.annotations.RecordPlayResult(now, det.ReadPlayResult(frame)) {
+		d.markAnnotationsDirty()
+	}
+
 	if screen == gamedetect.ScreenSongSelect && full {
 		view := det.ReadSongSelect(frame)
 		g.selectedAt = now
@@ -616,11 +631,16 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 		}
 		if len(view.Players) > 0 {
 			g.selectedPlayers = view.Players
+			g.selectedOnlyChart = ""
+		} else if view.Browsing {
+			g.selectedPlayers = nil
+			g.selectedOnlyChart = view.OnlyChart
 		}
 	} else if screen != gamedetect.ScreenSongSelect && !g.selectedAt.IsZero() {
-		at, title, players := g.selectedAt, g.selectedTitle, g.selectedPlayers
-		g.selectedAt, g.selectedTitle, g.selectedPlayers = time.Time{}, nil, nil
-		d.gameReads.Go(func() { d.readSongSelection(ctx, at, title, players) })
+		at, title := g.selectedAt, g.selectedTitle
+		sel := gamedetect.DetectedSongResult{Players: g.selectedPlayers, OnlyChart: g.selectedOnlyChart}
+		g.selectedAt, g.selectedTitle, g.selectedPlayers, g.selectedOnlyChart = time.Time{}, nil, nil, ""
+		d.gameReads.Go(func() { d.readSongSelection(ctx, at, title, sel) })
 	}
 	g.lastScreen = screen
 
@@ -653,8 +673,7 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 }
 
 // readSongSelection records the song chosen on Song Select, reading its title with OCR.
-func (d *Daemon) readSongSelection(ctx context.Context, at time.Time, title image.Image, players []gamedetect.DetectedSongPlayer) {
-	sel := gamedetect.DetectedSongResult{Players: players}
+func (d *Daemon) readSongSelection(ctx context.Context, at time.Time, title image.Image, sel gamedetect.DetectedSongResult) {
 	if title != nil {
 		d.gameOCRMu.Lock()
 		ocrCtx, cancel := context.WithTimeout(ctx, gameOCRTimeout)

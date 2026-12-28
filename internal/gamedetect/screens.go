@@ -48,6 +48,10 @@ var (
 	// The STAGE plate is at the top: in the center for singles, and beside the lifebar for
 	// doubles. The number below it is left out because its color varies by player profile.
 	stageTemplate = mustTemplate("stage", screenGridW, screenGridH, image.Rect(0, 0, screenGridW, 3))
+	// The same plate where it is for doubles and co-op.
+	doublesTemplate = mustTemplate("stage", screenGridW, screenGridH, image.Rect(0, 0, screenGridW/4, 3))
+	// The words PLAY RESULT above the list of songs.
+	playResultTemplate = mustTemplate("play_result", screenGridW, screenGridH, image.Rect(260, 38, 265, 43))
 	// The words DEMO PLAY near the bottom of each side while the idle cab plays a song by itself.
 	// The text between them is left out because it depends on the cab's credit settings.
 	demoTemplates = [2]screenTemplate{
@@ -186,6 +190,11 @@ func hasNameplate(frame image.Image) bool {
 	return false
 }
 
+// IsDoubles reports whether a ScreenStage frame has the layout for doubles and co-op.
+func (piuPhoenix2Detector) IsDoubles(frame image.Image) bool {
+	return doublesTemplate.match(frame) >= screenMatchMin
+}
+
 // Screen identifies the screen in frame without OCR. frame may be as small as
 // ScreenCaptureWidth x ScreenCaptureHeight.
 func (piuPhoenix2Detector) Screen(frame image.Image) Screen {
@@ -211,6 +220,8 @@ func (piuPhoenix2Detector) Screen(frame image.Image) Screen {
 			return ScreenBasicSelect
 		}
 		return ScreenSongSelect
+	case playResultTemplate.match(frame) >= screenMatchMin:
+		return ScreenPlayResult
 	}
 	for _, t := range failTemplates {
 		if t.match(frame) >= screenMatchMin {

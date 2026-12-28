@@ -51,6 +51,8 @@ const (
 	// noPlateWait is how long a final score must show without a plate to count as a fail. The
 	// plate normally appears about half a second after the score.
 	noPlateWait = 2 * time.Second
+	// setSongGap is the longest time between two songs of a set.
+	setSongGap = 5 * time.Minute
 	// openSongSaveInterval limits how often an in-progress song is written to disk.
 	openSongSaveInterval = 5 * time.Second
 )
@@ -61,6 +63,10 @@ type openSong struct {
 	LastStage  time.Time                  `json:"last_stage"`
 	Title      string                     `json:"title,omitempty"`
 	Players    []cloudstore.DVRSongPlayer `json:"players,omitempty"`
+
+	// SinglesFrames and DoublesFrames count the frames seen with each layout.
+	SinglesFrames int `json:"singles_frames,omitempty"`
+	DoublesFrames int `json:"doubles_frames,omitempty"`
 
 	// blind is set when sampling stopped for a while since LastStage.
 	blind bool
@@ -91,6 +97,86 @@ func (t *AnnotationTracker) RecordSelection(at time.Time, sel DetectedSongResult
 		t.open.Title, t.open.Players = t.preSongInfoLocked(t.open.FirstStage)
 		t.saveLocked()
 	}
+}
+
+// RecordStageLayout records which layout a STAGE frame had, after RecordScreen.
+func (t *AnnotationTracker) RecordStageLayout(doubles bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch {
+	case t.open == nil:
+	case doubles:
+		t.open.DoublesFrames++
+	default:
+		t.open.SinglesFrames++
+	}
+}
+
+// chosenPlayers returns the players with the charts chosen on Song Select, leaving out charts
+// that do not fit the layout that was played.
+func (o *openSong) chosenPlayers() []cloudstore.DVRSongPlayer {
+	players := slices.Clone(o.Players)
+	for i := range players {
+		if o.SinglesFrames+o.DoublesFrames > 0 && players[i].Chart != "" {
+			single := strings.HasPrefix(players[i].Chart, "S")
+			if single != (o.SinglesFrames > o.DoublesFrames) {
+				players[i].Chart = ""
+			}
+		}
+	}
+	return players
+}
+
+// RecordPlayResult corrects the charts of the set that just ended with the ones listed on Play
+// Result, oldest first for each side. It returns true if any song changed.
+func (t *AnnotationTracker) RecordPlayResult(now time.Time, charts [2][]string) bool {
+	now = now.UTC()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.open != nil || t.inDemoLocked(now) || t.inBasicModeLocked(now) {
+		return false
+	}
+	changed := false
+	for i, played := range charts {
+		changed = t.correctChartsLocked(now, i+1, played) || changed
+	}
+	if changed {
+		t.saveLocked()
+	}
+	return changed
+}
+
+func (t *AnnotationTracker) correctChartsLocked(now time.Time, side int, charts []string) bool {
+	if len(charts) == 0 || len(charts) > len(t.songs) {
+		return false
+	}
+	songs := t.songs[len(t.songs)-len(charts):]
+	players := make([]*cloudstore.DVRSongPlayer, len(songs))
+	next, maxGap := now, defaultStageResultBridge
+	for i := len(songs) - 1; i >= 0; i-- {
+		if next.Sub(songs[i].EndTime) > maxGap {
+			return false
+		}
+		next, maxGap = songs[i].StartTime, setSongGap
+		for j := range songs[i].Players {
+			if songs[i].Players[j].Side == side {
+				players[i] = &songs[i].Players[j]
+			}
+		}
+		// Charts read from Stage Result are right, so a different one means that these are
+		// not the listed songs.
+		if p := players[i]; p == nil || (p.Score > 0 && p.Chart != "" && p.Chart != charts[i]) {
+			return false
+		}
+	}
+	changed := false
+	for i, p := range players {
+		if p.Chart != charts[i] {
+			p.Chart = charts[i]
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (t *AnnotationTracker) recordScreenLocked(now time.Time, screen Screen) bool {
@@ -285,9 +371,11 @@ func (t *AnnotationTracker) preSongInfoLocked(stageAt time.Time) (string, []clou
 	oldest := stageAt.Add(-preSongInfoWindow)
 	var title string
 	var players []cloudstore.DVRSongPlayer
+	onlyChart := ""
 	if t.selection != nil && !t.selectionAt.Before(oldest) && t.selectionAt.Before(stageAt) {
 		title = strings.TrimSpace(t.selection.Title)
 		players = normalizeSongPlayers(t.selection.Players)
+		onlyChart = t.selection.OnlyChart
 		for i := range players {
 			// Song Select can only show an earlier best score, not one for this play.
 			players[i].Score = 0
@@ -319,6 +407,11 @@ func (t *AnnotationTracker) preSongInfoLocked(stageAt time.Time) (string, []clou
 			players = append(players, cloudstore.DVRSongPlayer{RawTag: tag, Side: side})
 		}
 	}
+	for i := range players {
+		if players[i].Chart == "" {
+			players[i].Chart = onlyChart
+		}
+	}
 	sort.Slice(players, func(i, j int) bool { return players[i].Side < players[j].Side })
 	return title, players
 }
@@ -348,7 +441,7 @@ func (t *AnnotationTracker) recordOutcomeLocked(now time.Time, outcome string, s
 			return false
 		}
 		if outcome == cloudstore.SongOutcomeFailed {
-			next.Title, next.Players = t.open.Title, t.open.Players
+			next.Title, next.Players = t.open.Title, t.open.chosenPlayers()
 		}
 		next.StartTime = t.songStartLocked(t.open.FirstStage)
 		t.open = nil
@@ -450,7 +543,7 @@ func (t *AnnotationTracker) endOpenSongEarlyLocked() bool {
 		EndTime:   o.LastStage,
 		Outcome:   cloudstore.SongOutcomeEndedEarly,
 		Title:     o.Title,
-		Players:   o.Players,
+		Players:   o.chosenPlayers(),
 	})
 	t.saveLocked()
 	return true

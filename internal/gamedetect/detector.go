@@ -66,6 +66,9 @@ type DetectedSongPlayer struct {
 type DetectedSongResult struct {
 	Title   string               `json:"title,omitempty"`
 	Players []DetectedSongPlayer `json:"players,omitempty"`
+	// OnlyChart is set for a Song Select song with a single chart to choose from, which is
+	// then what every player plays.
+	OnlyChart string `json:"-"`
 }
 
 // Screen identifies which game screen a frame shows.
@@ -82,6 +85,8 @@ const (
 	ScreenFail Screen = "fail"
 	// ScreenResult is the per-song Stage Result screen.
 	ScreenResult Screen = "result"
+	// ScreenPlayResult lists the songs of a set after its last song.
+	ScreenPlayResult Screen = "play_result"
 	// ScreenBasicSelect and ScreenBasicResult are Song Select and Stage Result without any
 	// player's name, as in Basic Mode. The names also hide for a moment while a screen fades.
 	ScreenBasicSelect Screen = "basic_select"
@@ -107,6 +112,11 @@ type SongSelectView struct {
 	TitleImage image.Image
 	// Players holds each side's chosen chart. It is empty until a chart is being chosen.
 	Players []DetectedSongPlayer
+	// Browsing means no song has been picked yet, so earlier choices no longer count.
+	Browsing bool
+	// OnlyChart is the highlighted song's chart while browsing, if it has just one. That is
+	// how the channels for a single level work.
+	OnlyChart string
 }
 
 // Detector inspects raw game capture frames.
@@ -118,6 +128,11 @@ type Detector interface {
 	Screen(frame image.Image) Screen
 	// ReadSongSelect reads a full size Song Select frame.
 	ReadSongSelect(frame image.Image) SongSelectView
+	// IsDoubles reports whether a ScreenStage frame has the layout for doubles and co-op.
+	IsDoubles(frame image.Image) bool
+	// ReadPlayResult reads the charts P1 and P2 played, oldest first, from a full size
+	// ScreenPlayResult frame. A side is empty if it did not play or cannot be fully read.
+	ReadPlayResult(frame image.Image) [2][]string
 	// Detect reads player tags and Stage Result details with OCR.
 	Detect(ctx context.Context, frame image.Image, ocr OCREngine, includeDebug bool) (DetectionResult, error)
 }
