@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { type ArcadeAPI, platformAPI } from "../../lib/api";
+import type { ArcadeAPI } from "../../lib/api";
 import { formatExpiresIn, formatRelativeTime } from "../../lib/hub";
 import { ensureTimezoneOption, getSortedTimezones } from "../../lib/timezones";
 import type { AdminArcadeSettings, InviteCodeItem } from "../../types";
@@ -19,7 +19,6 @@ export interface SettingsCardProps {
   api: ArcadeAPI;
   arcade: AdminArcadeSettings;
   invites: InviteCodeItem[];
-  isOwner: boolean;
   publicURL: string;
   act: Act;
 }
@@ -28,14 +27,13 @@ function isRedeemed(invite: InviteCodeItem): boolean {
   return Boolean(invite.redeemed_at && !invite.redeemed_at.startsWith("0001-"));
 }
 
-export function SettingsCard({ api, arcade, invites, isOwner, publicURL, act }: SettingsCardProps) {
+export function SettingsCard({ api, arcade, invites, publicURL, act }: SettingsCardProps) {
   const [open, setOpen] = useState(false);
   // Only what was typed, so that a reload does not undo it.
   const [edits, setEdits] = useState<Partial<AdminArcadeSettings>>({});
   const [saving, setSaving] = useState(false);
   const [inviteLabel, setInviteLabel] = useState("");
   const [inviting, setInviting] = useState(false);
-  const [deleting, setDeleting] = useState(false);
 
   const form = { ...arcade, ...edits };
   const dirty =
@@ -71,22 +69,6 @@ export function SettingsCard({ api, arcade, invites, isOwner, publicURL, act }: 
     const made = await act(() => api.createCoAdminInvite(inviteLabel.trim()));
     setInviting(false);
     if (made) setInviteLabel("");
-  };
-
-  const deleteArcade = async () => {
-    if (
-      !window.confirm(
-        `Permanently delete "${arcade.name}" with all of its cabs and players? This cannot be undone.`,
-      )
-    ) {
-      return;
-    }
-    setDeleting(true);
-    const deleted = await act(async () => {
-      await platformAPI.deleteArcade(arcade.slug);
-      window.location.href = "/admin";
-    });
-    if (!deleted) setDeleting(false);
   };
 
   return (
@@ -210,22 +192,6 @@ export function SettingsCard({ api, arcade, invites, isOwner, publicURL, act }: 
             </p>
           ) : null}
         </div>
-
-        {isOwner ? (
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-5">
-            <p className="text-xs text-subtle">
-              Deleting the arcade also deletes its cabs and players.
-            </p>
-            <button
-              type="button"
-              disabled={deleting}
-              onClick={() => void deleteArcade()}
-              className={dangerButton}
-            >
-              {deleting ? "Deleting…" : "Delete arcade"}
-            </button>
-          </div>
-        ) : null}
       </div>
     </CollapsibleCard>
   );
