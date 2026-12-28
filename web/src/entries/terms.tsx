@@ -21,9 +21,9 @@ function TermsPage() {
           <p>
             By accessing or using Stream Cab, you agree to these Terms of Service. Stream Cab
             provides an unlisted web interface that automatically saves private 24-hour MP4 clips
-            for songs played under a linked AMPass or game tag, lets approved players watch live
-            DVR video previews and extract clips from the timeline, and lets players optionally
-            upload selected clips directly from participating arcade capture PCs to their own
+            for songs played under a linked AMPass or game tag, lets players an admin has given
+            live view watch live DVR video previews and extract clips from the timeline, and lets
+            players optionally upload selected clips directly from participating arcade capture PCs to their own
             YouTube channels.
           </p>
         </section>
@@ -73,8 +73,8 @@ function TermsPage() {
               <strong className="font-semibold text-ink">Arcade operators:</strong> You are solely
               responsible for your cabinet capture hardware and software, continuous recording
               storage and retention, camera placement, linking and unlinking player game tags,
-              per-cab automatic clip settings, and arcade-level administration (including arcade
-              settings, co-admins, and approving or moderating cabinet membership requests).
+              automatic clip settings, player permissions, and arcade-level
+              administration (including arcade settings, co-admins, and approving or moderating player access requests).
             </li>
           </ul>
         </section>
@@ -84,8 +84,8 @@ function TermsPage() {
           <p>
             Stream Cab relies on third-party infrastructure providers including Google Cloud
             Firestore (for opaque account identifiers, invite codes, arcades and arcade admin lists,
-            per-arcade display names, per-cabinet memberships, timeline manifests including audio
-            waveform peaks, clip/job metadata, and encrypted optional OAuth refresh tokens), the
+            per-arcade display names, player access and permissions, timeline manifests
+            including audio waveform peaks, clip/job metadata, and encrypted optional OAuth refresh tokens), the
             Stream Cab relay server&apos;s temporary disk cache (for on-demand live DVR segments,
             filmstrip thumbnails, and private clips streamed from the participating arcade&apos;s
             capture PC), and YouTube API Services (optional uploads directly from the arcade capture

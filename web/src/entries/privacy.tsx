@@ -18,9 +18,9 @@ function PrivacyPage() {
           <h2 className="text-base font-semibold text-ink">What Stream Cab does</h2>
           <p>
             Stream Cab automatically saves private 24-hour MP4 clips of songs you play once an
-            arcade admin links your AMPass or game tag, lets approved players open the live DVR
-            timeline to extract clips manually, and lets players optionally upload a chosen clip
-            directly from the arcade capture PC to their own YouTube channel as an{" "}
+            arcade admin links your AMPass or game tag, lets players an admin has given live
+            view open the live DVR timeline to extract clips manually, and lets players optionally
+            upload a chosen clip directly from the arcade capture PC to their own YouTube channel as an{" "}
             <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-xs text-ink">unlisted</code>{" "}
             video.
           </p>
@@ -57,7 +57,7 @@ function PrivacyPage() {
               <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">profile</code>{" "}
               scopes are never requested). We store only Google&apos;s opaque account identifier (
               <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">sub</code>) to
-              keep your session signed in, track cabinet membership approvals and arcade-level
+              keep your session signed in, track arcade access and permissions and arcade-level
               administration, and associate your private clips and optional YouTube upload jobs with
               your session.
             </li>
@@ -67,7 +67,7 @@ function PrivacyPage() {
               </strong>{" "}
               When requesting access to an arcade, you choose any display name once per arcade
               (1–40 characters). It is stored per arcade and shown only to that arcade&apos;s
-              administrators so they can approve or manage cabinet access without seeing your Google
+              administrators so they can approve or manage your access without seeing your Google
               identity.
             </li>
             <li>
@@ -162,7 +162,7 @@ function PrivacyPage() {
           </p>
           <p>
             Opaque account identifiers, invite codes, per-arcade display names and admin lists,
-            per-cabinet membership states, timeline manifests (including low-resolution audio
+            per-arcade access and permissions, timeline manifests (including low-resolution audio
             waveform peak arrays for timeline scrubbing), clip metadata, and upload job history are
             stored in Google Cloud Firestore.
           </p>
@@ -181,8 +181,8 @@ function PrivacyPage() {
             >
               Google Account Permissions
             </a>{" "}
-            page. To request removal of your display name, membership, or clip and upload metadata,
-            contact your arcade administrator directly or{" "}
+            page. To request removal of your display name, arcade access, or clip and upload
+            metadata, contact your arcade administrator directly or{" "}
             {contactEmail ? (
               <>
                 email{" "}

@@ -107,14 +107,22 @@ export interface UserProfile {
   sub: string;
   display_name?: string;
   is_arcade_admin: boolean;
-  is_any_cab_admin: boolean;
+  access: PlayerAccess;
   youtube_connected: boolean;
   needs_reconnect: boolean;
   game_tags?: Record<string, string>;
 }
 
-export type MembershipStatus = "none" | "pending" | "approved" | "blocked";
-export type MembershipRole = "" | "member" | "admin";
+export type AccessStatus = "none" | "pending" | "approved" | "blocked";
+
+/** What the arcade lets a player do on all of its cabs. */
+export interface PlayerAccess {
+  status: AccessStatus;
+  /** Their own songs are saved as clips. */
+  auto_save: boolean;
+  /** They can watch cabs and cut clips from the recording. */
+  live_view: boolean;
+}
 
 export interface CabView {
   id: string;
@@ -133,10 +141,6 @@ export interface CabView {
   dvr_retention_hours: number;
   dvr_span_sec: number;
   last_seen_at: string;
-  membership_status: MembershipStatus;
-  membership_role: MembershipRole;
-  display_name: string;
-  can_admin: boolean;
 }
 
 export interface GameProfile {
@@ -217,26 +221,9 @@ export interface TestDetectionResult {
   frame_data_url?: string;
 }
 
-export type CabMemberStatus = "pending" | "approved" | "blocked";
-export type CabMemberRole = "member" | "admin";
-
-export interface CabMemberView {
-  cab_id: string;
-  arcade_slug: string;
-  user_sub: string;
+export interface JoinResponse {
   display_name: string;
-  status: CabMemberStatus;
-  role: CabMemberRole;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface JoinCabRequest {
-  display_name: string;
-}
-
-export interface JoinCabResponse {
-  membership: CabMemberView;
+  access: PlayerAccess;
 }
 
 export interface DVRChunkItem {
@@ -381,19 +368,16 @@ export interface AdminCabSummary {
   obs_version?: string;
   daemon_version?: string;
   last_seen_at: string;
-  can_delete: boolean;
-  members: CabMemberView[];
 }
 
-export interface ArcadeAdminUser {
-  user_sub: string;
-  display_name: string;
-  is_owner: boolean;
-}
+/** Admins have every permission, whatever their own entry said before. */
+export type PlayerRole = "player" | "admin" | "owner" | "super_admin";
 
-export interface AdminGameTagMember {
+export interface AdminPlayer extends PlayerAccess {
   user_sub: string;
   display_name: string;
+  role: PlayerRole;
+  requested_at?: string;
   game_tags?: Record<string, string>;
 }
 
@@ -406,14 +390,11 @@ export interface AdminUnmappedTag {
 
 export interface AdminOverviewResponse {
   arcade: AdminArcadeSettings;
-  is_arcade_admin: boolean;
   is_arcade_owner: boolean;
-  is_super_admin?: boolean;
-  admin_users?: ArcadeAdminUser[];
-  coadmin_invites?: InviteCodeItem[];
-  supported_games?: GameProfile[];
-  game_tag_members?: AdminGameTagMember[];
-  recent_unmapped_tags?: AdminUnmappedTag[];
+  players: AdminPlayer[];
+  recent_unmapped_tags: AdminUnmappedTag[];
+  coadmin_invites: InviteCodeItem[];
+  supported_games: GameProfile[];
   server_version: string;
   desired_daemon_version: string;
   public_url: string;
@@ -452,12 +433,14 @@ export interface UpdateCabResponse {
   cab: AdminCabSummary;
 }
 
-export interface UpdateMemberRequest {
-  status: "approved" | "blocked";
+export interface UpdatePlayerRequest {
+  status?: "approved" | "blocked";
+  auto_save?: boolean;
+  live_view?: boolean;
 }
 
-export interface UpdateMemberResponse {
-  membership: CabMemberView;
+export interface UpdatePlayerResponse {
+  player: AdminPlayer;
 }
 
 export interface RotateTokenResponse {

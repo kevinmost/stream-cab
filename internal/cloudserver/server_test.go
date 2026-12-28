@@ -244,20 +244,21 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 		t.Fatal("expected cab_token")
 	}
 
-	// 4. Alice sees membership_status="none" and zero PII in /me.
+	// 4. Alice sees access status "none" and zero PII in /me.
 	meResp, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/me")
 	meRaw, _ := io.ReadAll(meResp.Body)
 	_ = meResp.Body.Close()
 	assertNoPII(t, "arcade/me", string(meRaw))
 	var meData struct {
 		User struct {
-			Sub              string `json:"sub"`
-			YouTubeConnected bool   `json:"youtube_connected"`
+			Sub              string     `json:"sub"`
+			YouTubeConnected bool       `json:"youtube_connected"`
+			Access           accessView `json:"access"`
 		} `json:"user"`
 		Cabs []cabView `json:"cabs"`
 	}
 	_ = json.Unmarshal(meRaw, &meData)
-	if meData.User.Sub != "sub-alice" || len(meData.Cabs) != 1 || meData.Cabs[0].MembershipStatus != "none" {
+	if meData.User.Sub != "sub-alice" || len(meData.Cabs) != 1 || meData.User.Access != (accessView{Status: "none"}) {
 		t.Fatalf("unexpected arcade/me: %s", string(meRaw))
 	}
 
@@ -269,28 +270,29 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	}
 
 	// 5. Join validation: bad display name -> 400, valid display name -> pending.
-	badName, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+	badName, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/join", "application/json",
 		bytes.NewBufferString(`{"display_name":"   "}`))
 	_ = badName.Body.Close()
 	if badName.StatusCode != http.StatusBadRequest {
 		t.Fatalf("blank display_name join = %d, want 400", badName.StatusCode)
 	}
 	longName := strings.Repeat("a", 41)
-	tooLong, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+	tooLong, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/join", "application/json",
 		bytes.NewBufferString(`{"display_name":"`+longName+`"}`))
 	_ = tooLong.Body.Close()
 	if tooLong.StatusCode != http.StatusBadRequest {
 		t.Fatalf("41-rune display_name join = %d, want 400", tooLong.StatusCode)
 	}
 
-	joinOK, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+	joinOK, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/join", "application/json",
 		bytes.NewBufferString(`{"display_name":"Alice"}`))
 	var joinOut struct {
-		Membership cloudstore.CabMember `json:"membership"`
+		DisplayName string     `json:"display_name"`
+		Access      accessView `json:"access"`
 	}
 	_ = json.NewDecoder(joinOK.Body).Decode(&joinOut)
 	_ = joinOK.Body.Close()
-	if joinOK.StatusCode != http.StatusOK || joinOut.Membership.Status != cloudstore.MemberPending || joinOut.Membership.Role != cloudstore.RoleMember {
+	if joinOK.StatusCode != http.StatusOK || joinOut.Access != (accessView{Status: "pending"}) {
 		t.Fatalf("valid join unexpected: %d %+v", joinOK.StatusCode, joinOut)
 	}
 
@@ -302,7 +304,7 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	}
 
 	// Bob also joins.
-	bobJoin, _ := bobCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+	bobJoin, _ := bobCl.Post(ts.URL+"/api/arcades/club-arcade/join", "application/json",
 		bytes.NewBufferString(`{"display_name":"Bob"}`))
 	_ = bobJoin.Body.Close()
 	if bobJoin.StatusCode != http.StatusOK {
@@ -311,8 +313,8 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 
 	// Admin approves Alice & Bob.
 	for _, sub := range []string{"sub-alice", "sub-bob"} {
-		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/arcades/club-arcade/admin/cabs/club-cab-1/members/"+sub,
-			bytes.NewBufferString(`{"status":"approved","role":"member"}`))
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/arcades/club-arcade/admin/players/"+sub,
+			bytes.NewBufferString(`{"status":"approved","live_view":true}`))
 		resp, err := ownerCl.Do(req)
 		if err != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("approve %s failed: status=%v err=%v", sub, resp.StatusCode, err)
@@ -321,14 +323,15 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	}
 
 	// Approved Alice can update display_name without PIN.
-	renameResp, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+	renameResp, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/join", "application/json",
 		bytes.NewBufferString(`{"display_name":"Alice PIU"}`))
 	var renameOut struct {
-		Membership cloudstore.CabMember `json:"membership"`
+		DisplayName string     `json:"display_name"`
+		Access      accessView `json:"access"`
 	}
 	_ = json.NewDecoder(renameResp.Body).Decode(&renameOut)
 	_ = renameResp.Body.Close()
-	if renameResp.StatusCode != http.StatusOK || renameOut.Membership.Status != cloudstore.MemberApproved || renameOut.Membership.DisplayName != "Alice PIU" {
+	if renameResp.StatusCode != http.StatusOK || renameOut.Access != (accessView{Status: "approved", AutoSave: true, LiveView: true}) || renameOut.DisplayName != "Alice PIU" {
 		t.Fatalf("approved rename unexpected: %d %+v", renameResp.StatusCode, renameOut)
 	}
 
@@ -662,8 +665,8 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	}
 
 	// Admin blocks Alice -> immediately denied timeline and re-join.
-	blkReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/arcades/club-arcade/admin/cabs/club-cab-1/members/sub-alice",
-		bytes.NewBufferString(`{"status":"blocked","role":"member"}`))
+	blkReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/arcades/club-arcade/admin/players/sub-alice",
+		bytes.NewBufferString(`{"status":"blocked"}`))
 	blkResp, _ := ownerCl.Do(blkReq)
 	_ = blkResp.Body.Close()
 	if blkResp.StatusCode != http.StatusOK {
@@ -674,28 +677,18 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	if blkTL.StatusCode != http.StatusForbidden {
 		t.Fatalf("blocked timeline = %d, want 403", blkTL.StatusCode)
 	}
-	blkJoin, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/join", "application/json",
+	blkJoin, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/join", "application/json",
 		bytes.NewBufferString(`{"display_name":"Alice Back"}`))
 	_ = blkJoin.Body.Close()
 	if blkJoin.StatusCode != http.StatusForbidden {
 		t.Fatalf("blocked rejoin = %d, want 403", blkJoin.StatusCode)
 	}
 
-	// Legacy per-cab admin role grants NO admin access; promote/remove works at arcade level only.
-	if err := st.UpsertCabMember(context.Background(), cloudstore.CabMember{
-		CabID:       "club-cab-1",
-		ArcadeSlug:  "club-arcade",
-		UserSub:     "sub-bob",
-		DisplayName: "Bob",
-		Status:      cloudstore.MemberApproved,
-		Role:        cloudstore.RoleAdmin,
-	}); err != nil {
-		t.Fatalf("seed legacy cab admin: %v", err)
-	}
-	legacyOverview, _ := bobCl.Get(ts.URL + "/api/arcades/club-arcade/admin/overview")
-	_ = legacyOverview.Body.Close()
-	if legacyOverview.StatusCode != http.StatusForbidden {
-		t.Fatalf("legacy cab admin overview = %d, want 403", legacyOverview.StatusCode)
+	// An approved player is not an admin; promote/remove works at arcade level.
+	playerOverview, _ := bobCl.Get(ts.URL + "/api/arcades/club-arcade/admin/overview")
+	_ = playerOverview.Body.Close()
+	if playerOverview.StatusCode != http.StatusForbidden {
+		t.Fatalf("player overview = %d, want 403", playerOverview.StatusCode)
 	}
 
 	// Promote Bob to Arcade Admin directly.
@@ -1539,16 +1532,7 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpsertCabMember(ctx, cloudstore.CabMember{
-		CabID:       "cab-piu",
-		ArcadeSlug:  "piu-arc",
-		UserSub:     "sub-alice",
-		DisplayName: "Alice",
-		Status:      cloudstore.MemberApproved,
-		Role:        cloudstore.RoleMember,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	setAccess(t, st, "piu-arc", "sub-alice", fullAccess)
 
 	ownerCl, _ := loginClient(t, ts.URL, "owner-a", "return_to=/a/piu-arc")
 	aliceCl, _ := loginClient(t, ts.URL, "alice", "return_to=/a/piu-arc")

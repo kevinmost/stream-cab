@@ -226,23 +226,11 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 		s.cfg.Logger.Warn("GetArcade failed during auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "err", err)
 		return
 	}
-	members, err := s.store.ListCabMembers(ctx, cab.ID)
-	if err != nil {
-		s.cfg.Logger.Warn("ListCabMembers failed during auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "err", err)
-		return
-	}
 	superAdmins := s.superAdminSubs(ctx)
-	approved := make(map[string]struct{}, len(members))
-	for _, m := range members {
-		if m.Status == cloudstore.MemberApproved {
-			approved[m.UserSub] = struct{}{}
-		}
-	}
-
 	eligible := make([]cloudstore.ArcadeProfile, 0, len(linked))
 	stampFailed := false
 	for _, p := range linked {
-		if _, ok := approved[p.UserSub]; !ok && !arcade.CanAdmin(p.UserSub, superAdmins) {
+		if !p.Access.CanAutoSave() && !arcade.CanAdmin(p.UserSub, superAdmins) {
 			continue
 		}
 		if p.GameTagLinkedAt[cab.GameType].IsZero() {

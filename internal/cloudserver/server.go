@@ -45,12 +45,12 @@ func StaticFS() fs.FS {
 }
 
 const (
-	sessionCookieName    = "stream_cab_session"
-	oauthStateCookieName = "stream_cab_oauth"
-	defaultReleaseRepo   = "kevinmost/stream-cab"
-	defaultTitlePrefix   = "Cab Clip"
-	defaultTimezone      = "UTC"
-	robotsTxtBody        = "User-agent: *\nAllow: /$\nAllow: /privacy\nAllow: /terms\nAllow: /favicon.svg\nAllow: /.well-known/security.txt\nDisallow: /\n"
+	sessionCookieName      = "stream_cab_session"
+	oauthStateCookieName   = "stream_cab_oauth"
+	defaultReleaseRepo     = "kevinmost/stream-cab"
+	defaultTitlePrefix     = "Cab Clip"
+	defaultTimezone        = "UTC"
+	robotsTxtBody          = "User-agent: *\nAllow: /$\nAllow: /privacy\nAllow: /terms\nAllow: /favicon.svg\nAllow: /.well-known/security.txt\nDisallow: /\n"
 	oauthStateTTL          = 10 * time.Minute
 	splitCooldown          = 15 * time.Second
 	clipRetention          = 24 * time.Hour
@@ -379,7 +379,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/arcades/{slug}/me", s.handleArcadeMe)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/profile", s.handleUpdateArcadeProfile)
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/youtube", s.handleDisconnectArcadeYouTube)
-	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/join", s.handleCabJoin)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/join", s.handleArcadeJoin)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/timeline", s.handleDVRTimeline)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/hls/playlist.m3u8", s.handleDVRHLSPlaylist)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/hls/files/{name}", s.handleDVRHLSFile)
@@ -407,8 +407,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/test-detection", s.handleAdminTestCabDetection)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/restart", s.handleAdminRestartCab)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/game-tags", s.handleAdminSetGameTag)
-	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}/members/{userSub}", s.handleAdminUpdateCabMember)
-	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/cabs/{cabId}/members/{userSub}", s.handleAdminDeleteCabMember)
+	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/players/{userSub}", s.handleAdminUpdatePlayer)
+	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/players/{userSub}", s.handleAdminRemovePlayer)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/rotate-token", s.handleAdminRotateToken)
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/cabs/{cabId}", s.handleAdminDeleteCab)
 
@@ -618,21 +618,21 @@ func (s *Server) logBootstrapInvite(inv cloudstore.InviteCode) {
 	s.cfg.Logger.Warn("NO SUPER-ADMIN CONFIGURED — sign in at /super-admin and redeem this one-time bootstrap invite code", args...)
 }
 
-func (s *Server) cabAccess(ctx context.Context, arcade cloudstore.Arcade, cab cloudstore.Cab, sub string) (member cloudstore.CabMember, hasMember bool, isApproved bool, isCabAdmin bool) {
-	m, err := s.store.GetCabMember(ctx, cab.ID, sub)
-	if err == nil {
-		member = m
-		hasMember = true
-	} else if !errors.Is(err, cloudstore.ErrNotFound) {
-		s.cfg.Logger.Warn("GetCabMember failed during access check", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
-	}
+var fullAccess = cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, AutoSave: true, LiveView: true}
+
+// playerAccess returns what sub may do in the arcade. Admins always have everything.
+func (s *Server) playerAccess(ctx context.Context, arcade cloudstore.Arcade, sub string) cloudstore.PlayerAccess {
 	if s.isArcadeAdmin(ctx, arcade, sub) {
-		return member, hasMember, true, true
+		return fullAccess
 	}
-	if hasMember && member.Status == cloudstore.MemberApproved {
-		return member, true, true, false
+	p, err := s.store.GetArcadeProfile(ctx, arcade.Slug, sub)
+	if err != nil {
+		if !errors.Is(err, cloudstore.ErrNotFound) {
+			s.cfg.Logger.Warn("GetArcadeProfile failed during access check", "arcade", arcade.Slug, "err", err)
+		}
+		return cloudstore.PlayerAccess{}
 	}
-	return member, hasMember, false, false
+	return p.Access
 }
 
 func isValidSegmentID(id string) bool {
@@ -1309,7 +1309,7 @@ func (s *Server) handlePlatformCreateArcade(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create arcade."})
 		return
 	}
-	_ = s.resolveArcadeDisplayName(r.Context(), slug, u.GoogleSub, nil, true)
+	_ = s.resolveArcadeDisplayName(r.Context(), slug, u.GoogleSub, true)
 	s.cfg.Logger.Info("Created arcade", "slug", slug)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"arcade": s.toArcadeSummary(arcade),
@@ -1590,7 +1590,7 @@ func (s *Server) redeemCoAdminCode(ctx context.Context, code string, inv cloudst
 		s.cfg.Logger.Error("UpsertArcade failed during co-admin redeem", "arcade", arcade.Slug, "err", err)
 		return cloudstore.Arcade{}, http.StatusInternalServerError, "Failed to add co-admin to arcade."
 	}
-	_ = s.resolveArcadeDisplayName(ctx, arcade.Slug, userSub, nil, true)
+	_ = s.resolveArcadeDisplayName(ctx, arcade.Slug, userSub, true)
 	s.cfg.Logger.Info("Redeemed co-admin invite", "arcade", arcade.Slug)
 	return arcade, 0, ""
 }
@@ -1699,7 +1699,7 @@ func validateDisplayName(raw string) (string, error) {
 	return name, nil
 }
 
-func (s *Server) resolveArcadeDisplayName(ctx context.Context, arcadeSlug, userSub string, fallbackMembers []cloudstore.CabMember, autoCreate bool) string {
+func (s *Server) resolveArcadeDisplayName(ctx context.Context, arcadeSlug, userSub string, autoCreate bool) string {
 	slug := strings.ToLower(strings.TrimSpace(arcadeSlug))
 	sub := strings.TrimSpace(userSub)
 	if slug == "" || sub == "" {
@@ -1707,18 +1707,6 @@ func (s *Server) resolveArcadeDisplayName(ctx context.Context, arcadeSlug, userS
 	}
 	if p, err := s.store.GetArcadeProfile(ctx, slug, sub); err == nil && strings.TrimSpace(p.DisplayName) != "" {
 		return strings.TrimSpace(p.DisplayName)
-	}
-	for _, m := range fallbackMembers {
-		if dn := strings.TrimSpace(m.DisplayName); dn != "" {
-			if err := s.store.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{
-				ArcadeSlug:  slug,
-				UserSub:     sub,
-				DisplayName: dn,
-			}); err != nil {
-				s.cfg.Logger.Warn("Failed to backfill arcade profile from cab membership", "arcade", slug, "err", err)
-			}
-			return dn
-		}
 	}
 	if autoCreate {
 		dn := generateRandomDisplayName()
@@ -1749,22 +1737,6 @@ func (s *Server) setArcadeDisplayName(ctx context.Context, arcadeSlug, userSub, 
 	if err := s.store.UpsertArcadeProfile(ctx, profile); err != nil {
 		return cloudstore.ArcadeProfile{}, err
 	}
-	memberships, err := s.store.ListCabMembershipsByUserAndArcade(ctx, sub, slug)
-	if err != nil {
-		s.cfg.Logger.Warn("ListCabMembershipsByUserAndArcade failed syncing display name", "arcade", slug, "err", err)
-		return profile, nil
-	}
-	now := time.Now().UTC()
-	for _, m := range memberships {
-		if m.DisplayName == name {
-			continue
-		}
-		m.DisplayName = name
-		m.UpdatedAt = now
-		if err := s.store.UpsertCabMember(ctx, m); err != nil {
-			s.cfg.Logger.Warn("Failed syncing cab member display name", "arcade", slug, "cab_id", m.CabID, "err", err)
-		}
-	}
 	return profile, nil
 }
 
@@ -1785,10 +1757,6 @@ type cabView struct {
 	DVRRetentionHours int       `json:"dvr_retention_hours"`
 	DVRSpanSec        float64   `json:"dvr_span_sec"`
 	LastSeenAt        time.Time `json:"last_seen_at"`
-	MembershipStatus  string    `json:"membership_status"`
-	MembershipRole    string    `json:"membership_role"`
-	DisplayName       string    `json:"display_name"`
-	CanAdmin          bool      `json:"can_admin"`
 }
 
 type dvrAnnotationPlayerView struct {
@@ -1839,15 +1807,7 @@ type clipView struct {
 	ThumbnailURL string `json:"thumbnail_url,omitempty"`
 }
 
-func (s *Server) toCabView(c cloudstore.Cab, member cloudstore.CabMember, hasMember bool, isCabAdmin bool, now time.Time) cabView {
-	status := "none"
-	role := ""
-	displayName := ""
-	if hasMember {
-		status = string(member.Status)
-		role = string(member.Role)
-		displayName = member.DisplayName
-	}
+func toCabView(c cloudstore.Cab, now time.Time) cabView {
 	return cabView{
 		ID:                c.ID,
 		Name:              c.Name,
@@ -1865,10 +1825,6 @@ func (s *Server) toCabView(c cloudstore.Cab, member cloudstore.CabMember, hasMem
 		DVRRetentionHours: c.DVRRetentionHours,
 		DVRSpanSec:        c.DVRSpanSec,
 		LastSeenAt:        c.LastSeenAt,
-		MembershipStatus:  status,
-		MembershipRole:    role,
-		DisplayName:       displayName,
-		CanAdmin:          isCabAdmin,
 	}
 }
 
@@ -1941,27 +1897,12 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cabs."})
 		return
 	}
-	memberships, err := s.store.ListCabMembershipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug)
-	if err != nil {
-		s.cfg.Logger.Warn("ListCabMembershipsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
-	}
-	memberByCab := make(map[string]cloudstore.CabMember, len(memberships))
-	for _, m := range memberships {
-		memberByCab[m.CabID] = m
-	}
-
 	now := time.Now().UTC()
 	isArcadeAdmin := s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub)
-	displayName := s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, memberships, isArcadeAdmin)
-	isAnyCabAdmin := isArcadeAdmin
+	displayName := s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, isArcadeAdmin)
 	cabViews := make([]cabView, 0, len(cabs))
 	for _, c := range cabs {
-		m, hasMember := memberByCab[c.ID]
-		if hasMember && displayName != "" {
-			m.DisplayName = displayName
-		}
-		isCabAdmin := isArcadeAdmin
-		cabViews = append(cabViews, s.toCabView(c, m, hasMember, isCabAdmin, now))
+		cabViews = append(cabViews, toCabView(c, now))
 	}
 
 	rawClips, err := s.store.ListClipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 150)
@@ -2001,6 +1942,11 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logger.Warn("GetArcadeProfile failed in handleArcadeMe", "arcade", arcade.Slug, "err", profErr)
 	}
 
+	access := profile.Access
+	if isArcadeAdmin {
+		access = fullAccess
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated":    true,
 		"oauth_configured": oauthReady,
@@ -2010,7 +1956,7 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 			"sub":               u.GoogleSub,
 			"display_name":      displayName,
 			"is_arcade_admin":   isArcadeAdmin,
-			"is_any_cab_admin":  isAnyCabAdmin,
+			"access":            toAccessView(access),
 			"youtube_connected": ytConnected,
 			"needs_reconnect":   needsReconnect,
 			"game_tags":         profile.GameTags,
@@ -2025,15 +1971,12 @@ type cabAuthResult struct {
 	arcade     cloudstore.Arcade
 	user       cloudstore.User
 	cab        cloudstore.Cab
-	member     cloudstore.CabMember
-	hasMember  bool
-	isApproved bool
-	isCabAdmin bool
 	statusCode int
 	errMsg     string
 }
 
-func (s *Server) authorizeCabAccess(r *http.Request) cabAuthResult {
+// authorizeLiveView guards everything that shows or uses a cab's recording.
+func (s *Server) authorizeLiveView(r *http.Request) cabAuthResult {
 	u, ok := s.currentUser(r)
 	if !ok {
 		return cabAuthResult{statusCode: http.StatusUnauthorized, errMsg: "Please sign in with Google first."}
@@ -2061,24 +2004,23 @@ func (s *Server) authorizeCabAccess(r *http.Request) cabAuthResult {
 		return cabAuthResult{statusCode: http.StatusInternalServerError, errMsg: "Failed to load cab."}
 	}
 
-	member, hasMember, isApproved, isCabAdmin := s.cabAccess(r.Context(), arcade, cab, u.GoogleSub)
-	if !isApproved {
-		if hasMember && member.Status == cloudstore.MemberBlocked {
-			return cabAuthResult{statusCode: http.StatusForbidden, errMsg: "Your access to this cabinet has been blocked."}
+	access := s.playerAccess(r.Context(), arcade, u.GoogleSub)
+	if !access.CanLiveView() {
+		msg := "Ask this arcade for access first."
+		switch access.Status {
+		case cloudstore.AccessApproved:
+			msg = "Live view is turned off for you at this arcade."
+		case cloudstore.AccessPending:
+			msg = "Your request is waiting for an arcade admin."
+		case cloudstore.AccessBlocked:
+			msg = "This arcade has blocked your access."
 		}
-		if hasMember && member.Status == cloudstore.MemberPending {
-			return cabAuthResult{statusCode: http.StatusForbidden, errMsg: "Your join request for this cabinet is awaiting admin approval."}
-		}
-		return cabAuthResult{statusCode: http.StatusForbidden, errMsg: "Join this cabinet and wait for admin approval first."}
+		return cabAuthResult{statusCode: http.StatusForbidden, errMsg: msg}
 	}
 	return cabAuthResult{
 		arcade:     arcade,
 		user:       u,
 		cab:        cab,
-		member:     member,
-		hasMember:  hasMember,
-		isApproved: isApproved,
-		isCabAdmin: isCabAdmin,
 		statusCode: http.StatusOK,
 	}
 }
@@ -2139,7 +2081,23 @@ func (s *Server) handleDisconnectArcadeYouTube(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
+type accessView struct {
+	Status   string `json:"status"` // none, pending, approved, or blocked
+	AutoSave bool   `json:"auto_save"`
+	LiveView bool   `json:"live_view"`
+}
+
+func toAccessView(a cloudstore.PlayerAccess) accessView {
+	v := accessView{Status: string(a.Status), AutoSave: a.CanAutoSave(), LiveView: a.CanLiveView()}
+	if v.Status == "" {
+		v.Status = "none"
+	}
+	return v
+}
+
+var errPlayerBlocked = errors.New("player is blocked")
+
+func (s *Server) handleArcadeJoin(w http.ResponseWriter, r *http.Request) {
 	arcade, ok := s.loadArcade(w, r)
 	if !ok {
 		return
@@ -2149,18 +2107,6 @@ func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
 		return
 	}
-	cabID := r.PathValue("cabId")
-	cab, err := s.store.GetCab(r.Context(), cabID)
-	if errors.Is(err, cloudstore.ErrNotFound) || (err == nil && cab.ArcadeSlug != arcade.Slug) {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cab not found."})
-		return
-	}
-	if err != nil {
-		s.cfg.Logger.Error("GetCab failed during join", "arcade", arcade.Slug, "cab_id", cabID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
-		return
-	}
-
 	var req struct {
 		DisplayName string `json:"display_name"`
 	}
@@ -2168,86 +2114,47 @@ func (s *Server) handleCabJoin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
-	rawDisplayName := strings.TrimSpace(req.DisplayName)
-	if rawDisplayName == "" {
-		rawDisplayName = s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, nil, false)
-	}
-	displayName, err := validateDisplayName(rawDisplayName)
+	displayName, err := validateDisplayName(req.DisplayName)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-
-	var (
-		existing    cloudstore.CabMember
-		hasExisting bool
-	)
-	if m, err := s.store.GetCabMember(r.Context(), cab.ID, u.GoogleSub); err == nil {
-		existing = m
-		hasExisting = true
-	} else if !errors.Is(err, cloudstore.ErrNotFound) {
-		s.cfg.Logger.Error("GetCabMember failed during join", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to check membership."})
+	if s.playerAccess(r.Context(), arcade, u.GoogleSub).Status == cloudstore.AccessBlocked {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "This arcade has blocked your access."})
 		return
 	}
-
-	now := time.Now().UTC()
-	if hasExisting {
-		if existing.Status == cloudstore.MemberBlocked {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Your access to this cabinet has been blocked."})
-			return
-		}
-		if existing.Status == cloudstore.MemberApproved {
-			profile, err := s.setArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, displayName)
-			if err != nil {
-				s.cfg.Logger.Error("setArcadeDisplayName failed updating approved display name", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update display name."})
-				return
-			}
-			existing.DisplayName = profile.DisplayName
-			existing.UpdatedAt = now
-			writeJSON(w, http.StatusOK, map[string]any{"membership": existing})
-			return
-		}
-	}
-
 	profile, err := s.setArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, displayName)
 	if err != nil {
-		s.cfg.Logger.Error("setArcadeDisplayName failed during join", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		s.cfg.Logger.Error("setArcadeDisplayName failed during join", "arcade", arcade.Slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save display name."})
 		return
 	}
-
-	createdAt := now
-	role := cloudstore.RoleMember
-	if hasExisting {
-		if !existing.CreatedAt.IsZero() {
-			createdAt = existing.CreatedAt
+	access := s.playerAccess(r.Context(), arcade, u.GoogleSub)
+	if access.Status != cloudstore.AccessApproved {
+		access, err = s.store.UpdateArcadeProfileAccess(r.Context(), arcade.Slug, u.GoogleSub, func(a *cloudstore.PlayerAccess) error {
+			switch a.Status {
+			case cloudstore.AccessBlocked:
+				return errPlayerBlocked
+			case "":
+				*a = cloudstore.PlayerAccess{Status: cloudstore.AccessPending, RequestedAt: time.Now().UTC()}
+			}
+			return nil
+		})
+		if errors.Is(err, errPlayerBlocked) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "This arcade has blocked your access."})
+			return
 		}
-		if existing.Role != "" {
-			role = existing.Role
+		if err != nil {
+			s.cfg.Logger.Error("UpdateArcadeProfileAccess failed during join", "arcade", arcade.Slug, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to send your request."})
+			return
 		}
 	}
-	member := cloudstore.CabMember{
-		CabID:       cab.ID,
-		ArcadeSlug:  arcade.Slug,
-		UserSub:     u.GoogleSub,
-		DisplayName: profile.DisplayName,
-		Status:      cloudstore.MemberPending,
-		Role:        role,
-		CreatedAt:   createdAt,
-		UpdatedAt:   now,
-	}
-	if err := s.store.UpsertCabMember(r.Context(), member); err != nil {
-		s.cfg.Logger.Error("UpsertCabMember failed during join", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to submit join request."})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"membership": member})
+	writeJSON(w, http.StatusOK, map[string]any{"display_name": profile.DisplayName, "access": toAccessView(access)})
 }
 
 func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
-	authRes := s.authorizeCabAccess(r)
+	authRes := s.authorizeLiveView(r)
 	if authRes.statusCode != http.StatusOK {
 		writeJSON(w, authRes.statusCode, map[string]any{"error": authRes.errMsg})
 		return
@@ -2299,7 +2206,7 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 	songs := resolveTimelineSongs(r.Context(), s.store, authRes.arcade.Slug, authRes.cab.GameType, authRes.user.GoogleSub, tl.Songs)
 
 	resp := map[string]any{
-		"cab":              s.toCabView(authRes.cab, authRes.member, authRes.hasMember, authRes.isCabAdmin, now),
+		"cab":              toCabView(authRes.cab, now),
 		"chunks":           chunks,
 		"hls_generations":  hlsGens,
 		"hls_playlist_url": hlsPlaylistURL,
@@ -2461,7 +2368,7 @@ func (s *Server) invalidateCabTimelineCache(cabID string) {
 }
 
 func (s *Server) handleDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
-	authRes := s.authorizeCabAccess(r)
+	authRes := s.authorizeLiveView(r)
 	if authRes.statusCode != http.StatusOK {
 		http.Error(w, authRes.errMsg, authRes.statusCode)
 		return
@@ -2491,7 +2398,7 @@ func (s *Server) handleDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDVRHLSPlaylist(w http.ResponseWriter, r *http.Request) {
-	authRes := s.authorizeCabAccess(r)
+	authRes := s.authorizeLiveView(r)
 	if authRes.statusCode != http.StatusOK {
 		http.Error(w, authRes.errMsg, authRes.statusCode)
 		return
@@ -2603,7 +2510,7 @@ func hlsFileAllowed(gens []cloudstore.HLSGeneration, name string) (contentType s
 }
 
 func (s *Server) handleDVRHLSFile(w http.ResponseWriter, r *http.Request) {
-	authRes := s.authorizeCabAccess(r)
+	authRes := s.authorizeLiveView(r)
 	if authRes.statusCode != http.StatusOK {
 		http.Error(w, authRes.errMsg, authRes.statusCode)
 		return
@@ -2623,7 +2530,7 @@ func (s *Server) handleDVRHLSFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDVRSplit(w http.ResponseWriter, r *http.Request) {
-	authRes := s.authorizeCabAccess(r)
+	authRes := s.authorizeLiveView(r)
 	if authRes.statusCode != http.StatusOK {
 		writeJSON(w, authRes.statusCode, map[string]any{"error": authRes.errMsg})
 		return
@@ -2713,8 +2620,7 @@ func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
 		return
 	}
-	_, _, isApproved, _ := s.cabAccess(r.Context(), arcade, cab, u.GoogleSub)
-	if !isApproved && cmd.RequestedBySub != u.GoogleSub {
+	if cmd.RequestedBySub != u.GoogleSub && !s.playerAccess(r.Context(), arcade, u.GoogleSub).CanLiveView() {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "You do not have access to this command."})
 		return
 	}
@@ -2760,7 +2666,7 @@ func validateClipTitle(raw string) (string, error) {
 }
 
 func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
-	authRes := s.authorizeCabAccess(r)
+	authRes := s.authorizeLiveView(r)
 	if authRes.statusCode != http.StatusOK {
 		writeJSON(w, authRes.statusCode, map[string]any{"error": authRes.errMsg})
 		return
@@ -3147,32 +3053,87 @@ func (s *Server) toAdminArcadeView(a cloudstore.Arcade) adminArcadeView {
 }
 
 type adminCabView struct {
-	ID                string                 `json:"id"`
-	Name              string                 `json:"name"`
-	GameType          string                 `json:"game_type,omitempty"`
-	OBSCaptureSource  string                 `json:"obs_capture_source,omitempty"`
-	OBSSources        []string               `json:"obs_sources,omitempty"`
-	AutoSaveDisabled  bool                   `json:"auto_save_disabled,omitempty"`
-	LowBitratePreview bool                   `json:"low_bitrate_preview,omitempty"`
-	Online            bool                   `json:"online"`
-	OBSConnected      bool                   `json:"obs_connected"`
-	RecordingActive   bool                   `json:"recording_active"`
-	SplitSupported    bool                   `json:"split_supported"`
-	RecordingError    string                 `json:"recording_error,omitempty"`
-	DVRChunkCount     int                    `json:"dvr_chunk_count"`
-	DVRRetentionHours int                    `json:"dvr_retention_hours"`
-	DVRSpanSec        float64                `json:"dvr_span_sec"`
-	OBSVersion        string                 `json:"obs_version,omitempty"`
-	DaemonVersion     string                 `json:"daemon_version,omitempty"`
-	LastSeenAt        time.Time              `json:"last_seen_at"`
-	CanDelete         bool                   `json:"can_delete"`
-	Members           []cloudstore.CabMember `json:"members"`
+	ID                string    `json:"id"`
+	Name              string    `json:"name"`
+	GameType          string    `json:"game_type,omitempty"`
+	OBSCaptureSource  string    `json:"obs_capture_source,omitempty"`
+	OBSSources        []string  `json:"obs_sources,omitempty"`
+	AutoSaveDisabled  bool      `json:"auto_save_disabled,omitempty"`
+	LowBitratePreview bool      `json:"low_bitrate_preview,omitempty"`
+	Online            bool      `json:"online"`
+	OBSConnected      bool      `json:"obs_connected"`
+	RecordingActive   bool      `json:"recording_active"`
+	SplitSupported    bool      `json:"split_supported"`
+	RecordingError    string    `json:"recording_error,omitempty"`
+	DVRChunkCount     int       `json:"dvr_chunk_count"`
+	DVRRetentionHours int       `json:"dvr_retention_hours"`
+	DVRSpanSec        float64   `json:"dvr_span_sec"`
+	OBSVersion        string    `json:"obs_version,omitempty"`
+	DaemonVersion     string    `json:"daemon_version,omitempty"`
+	LastSeenAt        time.Time `json:"last_seen_at"`
 }
 
-type adminGameTagMember struct {
+type adminPlayerView struct {
 	UserSub     string            `json:"user_sub"`
 	DisplayName string            `json:"display_name"`
+	Role        string            `json:"role"`   // player, admin, owner, or super_admin
+	Status      string            `json:"status"` // none, pending, approved, or blocked
+	AutoSave    bool              `json:"auto_save"`
+	LiveView    bool              `json:"live_view"`
+	RequestedAt *time.Time        `json:"requested_at,omitempty"`
 	GameTags    map[string]string `json:"game_tags,omitempty"`
+}
+
+func arcadeRole(arcade cloudstore.Arcade, sub string, superAdmins []string) string {
+	switch {
+	case arcade.IsOwner(sub, nil):
+		return "owner"
+	case arcade.CanAdmin(sub, nil):
+		return "admin"
+	case arcade.CanAdmin(sub, superAdmins):
+		return "super_admin"
+	default:
+		return "player"
+	}
+}
+
+func toAdminPlayerView(p cloudstore.ArcadeProfile, role string) adminPlayerView {
+	access := p.Access
+	if role != "player" {
+		access = fullAccess
+	}
+	av := toAccessView(access)
+	v := adminPlayerView{
+		UserSub: p.UserSub, DisplayName: strings.TrimSpace(p.DisplayName), Role: role,
+		Status: av.Status, AutoSave: av.AutoSave, LiveView: av.LiveView, GameTags: p.GameTags,
+	}
+	if !p.Access.RequestedAt.IsZero() {
+		v.RequestedAt = &p.Access.RequestedAt
+	}
+	if v.DisplayName == "" {
+		v.DisplayName = "Unnamed player"
+	}
+	return v
+}
+
+// adminPlayers lists everyone an admin can manage. People who only opened the page are left out.
+func (s *Server) adminPlayers(ctx context.Context, arcade cloudstore.Arcade, profiles []cloudstore.ArcadeProfile) []adminPlayerView {
+	superAdmins := s.superAdminSubs(ctx)
+	out := []adminPlayerView{}
+	listed := map[string]bool{}
+	for _, p := range profiles {
+		v := toAdminPlayerView(p, arcadeRole(arcade, p.UserSub, superAdmins))
+		listed[p.UserSub] = true
+		if v.Role != "player" || v.Status != "none" || len(v.GameTags) > 0 {
+			out = append(out, v)
+		}
+	}
+	for _, sub := range cloudstore.NormalizeIDs(append([]string{arcade.OwnerSub}, arcade.AdminSubs...)) {
+		if !listed[sub] {
+			out = append(out, toAdminPlayerView(cloudstore.ArcadeProfile{UserSub: sub}, arcadeRole(arcade, sub, superAdmins)))
+		}
+	}
+	return out
 }
 
 type adminUnmappedTagView struct {
@@ -3192,6 +3153,10 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
+	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Admin access required."})
+		return
+	}
 
 	cabs, err := s.store.ListCabsByArcade(r.Context(), arcade.Slug)
 	if err != nil {
@@ -3200,20 +3165,12 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isArcadeAdmin := s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub)
-	isArcadeOwner := s.isArcadeOwner(r.Context(), arcade, u.GoogleSub)
-	_ = s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, nil, isArcadeAdmin)
-	profileBySub := make(map[string]string)
-	var profiles []cloudstore.ArcadeProfile
-	if pList, pErr := s.store.ListArcadeProfiles(r.Context(), arcade.Slug); pErr != nil {
-		s.cfg.Logger.Warn("ListArcadeProfiles failed in admin overview", "arcade", arcade.Slug, "err", pErr)
-	} else {
-		profiles = pList
-		for _, p := range profiles {
-			if dn := strings.TrimSpace(p.DisplayName); dn != "" {
-				profileBySub[p.UserSub] = dn
-			}
-		}
+	_ = s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, true)
+	profiles, err := s.store.ListArcadeProfiles(r.Context(), arcade.Slug)
+	if err != nil {
+		s.cfg.Logger.Error("ListArcadeProfiles failed in admin overview", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load players."})
+		return
 	}
 	now := time.Now().UTC()
 	activeUntil := now.Add(s.cfg.ActiveWindow)
@@ -3221,27 +3178,10 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	adminCabs := make([]adminCabView, 0)
 	unmappedByKey := map[string]adminUnmappedTagView{}
 	for _, c := range cabs {
-		_, _, _, isCabAdmin := s.cabAccess(r.Context(), arcade, c, u.GoogleSub)
-		if !isArcadeAdmin && !isCabAdmin {
-			continue
-		}
 		if err := s.store.TouchCabActivity(r.Context(), c.ID, activeUntil); err != nil {
 			s.cfg.Logger.Warn("TouchCabActivity failed in admin overview", "arcade", arcade.Slug, "cab_id", c.ID, "err", err)
 		}
-		members, err := s.store.ListCabMembers(r.Context(), c.ID)
-		if err != nil {
-			s.cfg.Logger.Warn("ListCabMembers failed in admin overview", "arcade", arcade.Slug, "cab_id", c.ID, "err", err)
-			members = nil
-		}
-		if members == nil {
-			members = []cloudstore.CabMember{}
-		}
-		for i := range members {
-			if dn := profileBySub[members[i].UserSub]; dn != "" {
-				members[i].DisplayName = dn
-			}
-		}
-		if isArcadeAdmin && c.GameType != "" {
+		if c.GameType != "" {
 			if tl, tlErr := s.store.GetCabTimeline(r.Context(), c.ID); tlErr == nil {
 				for _, ann := range tl.Annotations {
 					for _, rt := range ann.RawTags {
@@ -3292,13 +3232,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			OBSVersion:        c.OBSVersion,
 			DaemonVersion:     c.DaemonVersion,
 			LastSeenAt:        c.LastSeenAt,
-			CanDelete:         isArcadeAdmin,
-			Members:           members,
 		})
-	}
-	if !isArcadeAdmin && len(adminCabs) == 0 {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Admin access required."})
-		return
 	}
 
 	recentUnmapped := make([]adminUnmappedTagView, 0, len(unmappedByKey))
@@ -3309,99 +3243,25 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		return recentUnmapped[i].LastSeenAt.After(recentUnmapped[j].LastSeenAt)
 	})
 
-	gameTagMembers := make([]adminGameTagMember, 0, len(profiles))
-	for _, p := range profiles {
-		name := strings.TrimSpace(p.DisplayName)
-		if name == "" {
-			name = "Arcade Member"
-		}
-		gameTagMembers = append(gameTagMembers, adminGameTagMember{
-			UserSub:     p.UserSub,
-			DisplayName: name,
-			GameTags:    p.GameTags,
-		})
+	invites, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteArcadeCoAdmin, arcade.Slug)
+	if err != nil {
+		s.cfg.Logger.Warn("ListInviteCodes failed in admin overview", "arcade", arcade.Slug, "err", err)
 	}
-
-	resp := map[string]any{
+	if invites == nil {
+		invites = []cloudstore.InviteCode{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
 		"arcade":                 s.toAdminArcadeView(arcade),
-		"is_arcade_admin":        isArcadeAdmin,
-		"is_arcade_owner":        isArcadeOwner,
-		"is_super_admin":         s.isSuperAdmin(r.Context(), u.GoogleSub),
+		"is_arcade_owner":        s.isArcadeOwner(r.Context(), arcade, u.GoogleSub),
 		"server_version":         s.cfg.ServerVersion,
 		"desired_daemon_version": s.desiredDaemonVersion(r.Context()),
 		"public_url":             s.cfg.PublicBaseURL,
 		"supported_games":        gamedetect.SupportedGames(),
+		"players":                s.adminPlayers(r.Context(), arcade, profiles),
+		"recent_unmapped_tags":   recentUnmapped,
+		"coadmin_invites":        invites,
 		"cabs":                   adminCabs,
-	}
-	if isArcadeAdmin {
-		resp["admin_users"] = buildArcadeAdminUsers(arcade, profileBySub)
-		resp["game_tag_members"] = gameTagMembers
-		resp["recent_unmapped_tags"] = recentUnmapped
-		invites, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteArcadeCoAdmin, arcade.Slug)
-		if err != nil {
-			s.cfg.Logger.Warn("ListInviteCodes failed in admin overview", "arcade", arcade.Slug, "err", err)
-			invites = nil
-		}
-		if invites == nil {
-			invites = []cloudstore.InviteCode{}
-		}
-		resp["coadmin_invites"] = invites
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-type adminUserView struct {
-	UserSub     string `json:"user_sub"`
-	DisplayName string `json:"display_name"`
-	IsOwner     bool   `json:"is_owner"`
-}
-
-func buildArcadeAdminUsers(arcade cloudstore.Arcade, profileBySub map[string]string) []adminUserView {
-	out := make([]adminUserView, 0, 1+len(arcade.AdminSubs))
-	seen := make(map[string]struct{}, 1+len(arcade.AdminSubs))
-	add := func(sub string, isOwner bool) {
-		sub = strings.TrimSpace(sub)
-		if sub == "" {
-			return
-		}
-		if _, dup := seen[sub]; dup {
-			return
-		}
-		seen[sub] = struct{}{}
-		name := strings.TrimSpace(profileBySub[sub])
-		if name == "" {
-			if isOwner {
-				name = "Arcade Owner"
-			} else {
-				name = "Arcade Admin"
-			}
-		}
-		out = append(out, adminUserView{
-			UserSub:     sub,
-			DisplayName: name,
-			IsOwner:     isOwner,
-		})
-	}
-	add(arcade.OwnerSub, true)
-	for _, sub := range cloudstore.NormalizeIDs(arcade.AdminSubs) {
-		add(sub, false)
-	}
-	return out
-}
-
-func (s *Server) arcadeProfileMap(ctx context.Context, slug string) map[string]string {
-	m := make(map[string]string)
-	profiles, err := s.store.ListArcadeProfiles(ctx, slug)
-	if err != nil {
-		s.cfg.Logger.Warn("ListArcadeProfiles failed", "arcade", slug, "err", err)
-		return m
-	}
-	for _, p := range profiles {
-		if dn := strings.TrimSpace(p.DisplayName); dn != "" {
-			m[p.UserSub] = dn
-		}
-	}
-	return m
+	})
 }
 
 func (s *Server) handleAdminAddArcadeAdmin(w http.ResponseWriter, r *http.Request) {
@@ -3439,9 +3299,7 @@ func (s *Server) handleAdminAddArcadeAdmin(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"admin_users": buildArcadeAdminUsers(arcade, s.arcadeProfileMap(r.Context(), arcade.Slug)),
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAdminRemoveArcadeAdmin(w http.ResponseWriter, r *http.Request) {
@@ -3480,9 +3338,7 @@ func (s *Server) handleAdminRemoveArcadeAdmin(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to remove arcade admin."})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"admin_users": buildArcadeAdminUsers(arcade, s.arcadeProfileMap(r.Context(), arcade.Slug)),
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -3640,8 +3496,8 @@ func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		ID      string `json:"id"`
-		Name    string `json:"name"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		s.cfg.Logger.Warn("Invalid JSON in create cab", "arcade", arcade.Slug, "err", err)
@@ -3711,8 +3567,7 @@ func (s *Server) authorizeCabAdmin(w http.ResponseWriter, r *http.Request) (clou
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
 		return arcade, cloudstore.Cab{}, false
 	}
-	_, _, _, isCabAdmin := s.cabAccess(r.Context(), arcade, cab, u.GoogleSub)
-	if !isCabAdmin {
+	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
 		return arcade, cab, false
 	}
@@ -3942,64 +3797,115 @@ func (s *Server) handleAdminSetGameTag(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tag": tag})
 }
 
-func (s *Server) handleAdminUpdateCabMember(w http.ResponseWriter, r *http.Request) {
-	arcade, cab, ok := s.authorizeCabAdmin(w, r)
+// authorizePlayerAdmin loads the arcade and the player named in the path. Admins have full access
+// already, so their entries cannot be changed until they stop being admins.
+func (s *Server) authorizePlayerAdmin(w http.ResponseWriter, r *http.Request) (cloudstore.Arcade, string, bool) {
+	arcade, ok := s.loadArcade(w, r)
 	if !ok {
-		return
+		return arcade, "", false
 	}
-	targetSub := strings.TrimSpace(r.PathValue("userSub"))
-	if targetSub == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Member user_sub is required."})
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
+		return arcade, "", false
+	}
+	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
+		return arcade, "", false
+	}
+	sub := strings.TrimSpace(r.PathValue("userSub"))
+	if s.isArcadeAdmin(r.Context(), arcade, sub) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Remove their admin role first."})
+		return arcade, "", false
+	}
+	return arcade, sub, true
+}
+
+var errPlayerNotApproved = errors.New("player is not approved")
+
+func (s *Server) handleAdminUpdatePlayer(w http.ResponseWriter, r *http.Request) {
+	arcade, sub, ok := s.authorizePlayerAdmin(w, r)
+	if !ok {
 		return
 	}
 	var req struct {
-		Status string `json:"status"`
-		Role   string `json:"role"`
+		Status   cloudstore.AccessStatus `json:"status"`
+		AutoSave *bool                   `json:"auto_save"`
+		LiveView *bool                   `json:"live_view"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
-	status := cloudstore.MemberStatus(strings.ToLower(strings.TrimSpace(req.Status)))
-	if status != cloudstore.MemberApproved && status != cloudstore.MemberBlocked {
+	if req.Status != "" && req.Status != cloudstore.AccessApproved && req.Status != cloudstore.AccessBlocked {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Status must be approved or blocked."})
 		return
 	}
-
-	m, err := s.store.GetCabMember(r.Context(), cab.ID, targetSub)
-	if errors.Is(err, cloudstore.ErrNotFound) {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Member not found."})
+	_, err := s.store.UpdateArcadeProfileAccess(r.Context(), arcade.Slug, sub, func(a *cloudstore.PlayerAccess) error {
+		if req.Status != "" && req.Status != a.Status {
+			a.Status = req.Status
+			// New players can save their own songs but cannot watch the cabs.
+			a.AutoSave, a.LiveView = req.Status == cloudstore.AccessApproved, false
+		}
+		if a.Status != cloudstore.AccessApproved && (req.AutoSave != nil || req.LiveView != nil) {
+			return errPlayerNotApproved
+		}
+		if req.AutoSave != nil {
+			a.AutoSave = *req.AutoSave
+		}
+		if req.LiveView != nil {
+			a.LiveView = *req.LiveView
+		}
+		return nil
+	})
+	switch {
+	case errors.Is(err, cloudstore.ErrNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Player not found."})
+		return
+	case errors.Is(err, errPlayerNotApproved):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Approve this player first."})
+		return
+	case err != nil:
+		s.cfg.Logger.Error("UpdateArcadeProfileAccess failed", "arcade", arcade.Slug, "user_sub", sub, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update player."})
 		return
 	}
+	p, err := s.store.GetArcadeProfile(r.Context(), arcade.Slug, sub)
 	if err != nil {
-		s.cfg.Logger.Error("GetCabMember failed on update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load member."})
+		s.cfg.Logger.Error("GetArcadeProfile failed after player update", "arcade", arcade.Slug, "user_sub", sub, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load player."})
 		return
 	}
-	m.Status = status
-	m.Role = cloudstore.RoleMember
-	m.UpdatedAt = time.Now().UTC()
-	if err := s.store.UpsertCabMember(r.Context(), m); err != nil {
-		s.cfg.Logger.Error("UpsertCabMember failed on admin update", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update member."})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"membership": m})
+	writeJSON(w, http.StatusOK, map[string]any{"player": toAdminPlayerView(p, "player")})
 }
 
-func (s *Server) handleAdminDeleteCabMember(w http.ResponseWriter, r *http.Request) {
-	arcade, cab, ok := s.authorizeCabAdmin(w, r)
+// handleAdminRemovePlayer takes away a player's access and linked game tags. They keep their name
+// and clips, and may ask to join again.
+func (s *Server) handleAdminRemovePlayer(w http.ResponseWriter, r *http.Request) {
+	arcade, sub, ok := s.authorizePlayerAdmin(w, r)
 	if !ok {
 		return
 	}
-	targetSub := strings.TrimSpace(r.PathValue("userSub"))
-	if err := s.store.DeleteCabMember(r.Context(), cab.ID, targetSub); err != nil {
-		if errors.Is(err, cloudstore.ErrNotFound) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Member not found."})
-			return
+	_, err := s.store.UpdateArcadeProfileAccess(r.Context(), arcade.Slug, sub, func(a *cloudstore.PlayerAccess) error {
+		*a = cloudstore.PlayerAccess{}
+		return nil
+	})
+	if errors.Is(err, cloudstore.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Player not found."})
+		return
+	}
+	var p cloudstore.ArcadeProfile
+	if err == nil {
+		p, err = s.store.GetArcadeProfile(r.Context(), arcade.Slug, sub)
+	}
+	for gameType := range p.GameTags {
+		if err == nil {
+			err = s.store.SetArcadeProfileGameTag(r.Context(), arcade.Slug, sub, gameType, "")
 		}
-		s.cfg.Logger.Error("DeleteCabMember failed", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to remove member."})
+	}
+	if err != nil {
+		s.cfg.Logger.Error("Removing player failed", "arcade", arcade.Slug, "user_sub", sub, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to remove player."})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

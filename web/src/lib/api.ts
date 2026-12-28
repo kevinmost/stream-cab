@@ -1,6 +1,5 @@
 import type {
   AdminOverviewResponse,
-  ArcadeAdminUser,
   CabTimelineResponse,
   ClipItem,
   CommandStatus,
@@ -12,8 +11,7 @@ import type {
   DirectoryEntry,
   ExtractClipRequest,
   JobItem,
-  JoinCabRequest,
-  JoinCabResponse,
+  JoinResponse,
   MeResponse,
   PlatformMeResponse,
   RedeemCoAdminResponse,
@@ -24,8 +22,8 @@ import type {
   UpdateArcadeSettingsResponse,
   UpdateCabRequest,
   UpdateCabResponse,
-  UpdateMemberRequest,
-  UpdateMemberResponse,
+  UpdatePlayerRequest,
+  UpdatePlayerResponse,
 } from "../types";
 
 export class APIError extends Error {
@@ -173,11 +171,11 @@ export function createArcadeAPI(slug: string) {
       await fetchJSON<{ ok: boolean }>("/auth/logout", { method: "POST" });
     },
 
-    joinCab(cabID: string, payload: JoinCabRequest): Promise<JoinCabResponse> {
-      return fetchJSON<JoinCabResponse>(`${base}/cabs/${encodeURIComponent(cabID)}/join`, {
+    join(displayName: string): Promise<JoinResponse> {
+      return fetchJSON<JoinResponse>(`${base}/join`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ display_name: displayName }),
       });
     },
 
@@ -267,16 +265,16 @@ export function createArcadeAPI(slug: string) {
       );
     },
 
-    addArcadeAdmin(userSub: string): Promise<{ admin_users: ArcadeAdminUser[] }> {
-      return fetchJSON<{ admin_users: ArcadeAdminUser[] }>(`${base}/admin/admins`, {
+    addArcadeAdmin(userSub: string): Promise<{ ok: boolean }> {
+      return fetchJSON<{ ok: boolean }>(`${base}/admin/admins`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ user_sub: userSub }),
       });
     },
 
-    removeArcadeAdmin(userSub: string): Promise<{ admin_users: ArcadeAdminUser[] }> {
-      return fetchJSON<{ admin_users: ArcadeAdminUser[] }>(
+    removeArcadeAdmin(userSub: string): Promise<{ ok: boolean }> {
+      return fetchJSON<{ ok: boolean }>(
         `${base}/admin/admins/${encodeURIComponent(userSub)}`,
         { method: "DELETE" },
       );
@@ -324,13 +322,9 @@ export function createArcadeAPI(slug: string) {
       });
     },
 
-    updateMember(
-      cabID: string,
-      userSub: string,
-      payload: UpdateMemberRequest,
-    ): Promise<UpdateMemberResponse> {
-      return fetchJSON<UpdateMemberResponse>(
-        `${base}/admin/cabs/${encodeURIComponent(cabID)}/members/${encodeURIComponent(userSub)}`,
+    updatePlayer(userSub: string, payload: UpdatePlayerRequest): Promise<UpdatePlayerResponse> {
+      return fetchJSON<UpdatePlayerResponse>(
+        `${base}/admin/players/${encodeURIComponent(userSub)}`,
         {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
@@ -339,11 +333,10 @@ export function createArcadeAPI(slug: string) {
       );
     },
 
-    deleteMember(cabID: string, userSub: string): Promise<{ ok: boolean }> {
-      return fetchJSON<{ ok: boolean }>(
-        `${base}/admin/cabs/${encodeURIComponent(cabID)}/members/${encodeURIComponent(userSub)}`,
-        { method: "DELETE" },
-      );
+    removePlayer(userSub: string): Promise<{ ok: boolean }> {
+      return fetchJSON<{ ok: boolean }>(`${base}/admin/players/${encodeURIComponent(userSub)}`, {
+        method: "DELETE",
+      });
     },
 
     rotateCabToken(cabID: string): Promise<RotateTokenResponse> {

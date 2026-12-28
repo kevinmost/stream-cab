@@ -85,6 +85,10 @@ CREATE TABLE IF NOT EXISTS arcade_profiles (
 	game_tag_linked_at_json TEXT NOT NULL DEFAULT '',
 	auto_save_sessions INTEGER NOT NULL DEFAULT 0,
 	auto_save_enabled_at INTEGER NOT NULL DEFAULT 0,
+	access_status TEXT NOT NULL DEFAULT '',
+	access_auto_save INTEGER NOT NULL DEFAULT 0,
+	access_live_view INTEGER NOT NULL DEFAULT 0,
+	access_requested_at INTEGER NOT NULL DEFAULT 0,
 	youtube_refresh_token_enc TEXT NOT NULL DEFAULT '',
 	youtube_access_token_enc TEXT NOT NULL DEFAULT '',
 	youtube_token_expiry INTEGER NOT NULL DEFAULT 0,
@@ -137,19 +141,6 @@ CREATE TABLE IF NOT EXISTS cabs (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_cabs_token_hash ON cabs(daemon_token_hash);
 CREATE INDEX IF NOT EXISTS idx_cabs_arcade ON cabs(arcade_slug);
-
-CREATE TABLE IF NOT EXISTS cab_members (
-	cab_id TEXT NOT NULL REFERENCES cabs(id) ON DELETE CASCADE,
-	arcade_slug TEXT NOT NULL DEFAULT '',
-	user_sub TEXT NOT NULL,
-	display_name TEXT NOT NULL DEFAULT '',
-	status TEXT NOT NULL,
-	role TEXT NOT NULL,
-	created_at INTEGER NOT NULL,
-	updated_at INTEGER NOT NULL,
-	PRIMARY KEY (cab_id, user_sub)
-);
-CREATE INDEX IF NOT EXISTS idx_cab_members_user_arcade ON cab_members(user_sub, arcade_slug);
 
 CREATE TABLE IF NOT EXISTS cab_timelines (
 	cab_id TEXT PRIMARY KEY REFERENCES cabs(id) ON DELETE CASCADE,
@@ -244,6 +235,10 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE arcade_profiles ADD COLUMN game_tag_linked_at_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE arcade_profiles ADD COLUMN auto_save_sessions INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE arcade_profiles ADD COLUMN auto_save_enabled_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE arcade_profiles ADD COLUMN access_status TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE arcade_profiles ADD COLUMN access_auto_save INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE arcade_profiles ADD COLUMN access_live_view INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE arcade_profiles ADD COLUMN access_requested_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN game_type TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cabs ADD COLUMN obs_capture_source TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cabs ADD COLUMN obs_sources_json TEXT NOT NULL DEFAULT ''`,
@@ -621,7 +616,12 @@ func (s *SQLiteStore) DeleteArcade(ctx context.Context, slug string) error {
 	if key == "" {
 		return ErrNotFound
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM arcades WHERE slug = ?`, key)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `DELETE FROM arcades WHERE slug = ?`, key)
 	if err != nil {
 		return err
 	}
@@ -632,7 +632,10 @@ func (s *SQLiteStore) DeleteArcade(ctx context.Context, slug string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `DELETE FROM arcade_profiles WHERE arcade_slug = ?`, key); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // --- Users & sessions ---
@@ -1078,13 +1081,14 @@ func (s *SQLiteStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userSub 
 		gameTagLinkedAtJSON   string
 		autoSaveInt           int
 		autoSaveEnabledAt     int64
+		accessRequestedAt     int64
 		ytExpiry              int64
 		created, updated      int64
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json, auto_save_sessions, auto_save_enabled_at, youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry, created_at, updated_at
+SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json, auto_save_sessions, auto_save_enabled_at, access_status, access_auto_save, access_live_view, access_requested_at, youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry, created_at, updated_at
 FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSub).
-		Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON, &autoSaveInt, &autoSaveEnabledAt, &refreshEnc, &accessEnc, &ytExpiry, &created, &updated)
+		Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON, &autoSaveInt, &autoSaveEnabledAt, &p.Access.Status, &p.Access.AutoSave, &p.Access.LiveView, &accessRequestedAt, &refreshEnc, &accessEnc, &ytExpiry, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ArcadeProfile{}, ErrNotFound
 	}
@@ -1101,6 +1105,7 @@ FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSu
 	p.GameTagLinkedAt = decodeGameTagLinkedAtJSON(gameTagLinkedAtJSON)
 	p.AutoSaveSessions = autoSaveInt != 0
 	p.AutoSaveEnabledAt = fromUnixNano(autoSaveEnabledAt)
+	p.Access.RequestedAt = fromUnixNano(accessRequestedAt)
 	p.YouTubeTokenExpiry = fromUnixNano(ytExpiry)
 	p.CreatedAt = fromUnixNano(created)
 	p.UpdatedAt = fromUnixNano(updated)
@@ -1280,13 +1285,48 @@ WHERE arcade_slug = ? AND user_sub = ?`,
 	return nil
 }
 
+func (s *SQLiteStore) UpdateArcadeProfileAccess(ctx context.Context, arcadeSlug, userSub string, update func(*PlayerAccess) error) (PlayerAccess, error) {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PlayerAccess{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var access PlayerAccess
+	var requestedAt int64
+	err = tx.QueryRowContext(ctx, `
+SELECT access_status, access_auto_save, access_live_view, access_requested_at
+FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSub).
+		Scan(&access.Status, &access.AutoSave, &access.LiveView, &requestedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PlayerAccess{}, ErrNotFound
+	}
+	if err != nil {
+		return PlayerAccess{}, err
+	}
+	access.RequestedAt = fromUnixNano(requestedAt)
+	if err := update(&access); err != nil {
+		return PlayerAccess{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE arcade_profiles SET access_status = ?, access_auto_save = ?, access_live_view = ?, access_requested_at = ?, updated_at = ?
+WHERE arcade_slug = ? AND user_sub = ?`,
+		string(access.Status), boolToInt(access.AutoSave), boolToInt(access.LiveView), unixNanoOrZero(access.RequestedAt),
+		unixNanoOrZero(time.Now()), arcadeSlug, userSub); err != nil {
+		return PlayerAccess{}, err
+	}
+	return access, tx.Commit()
+}
+
 func (s *SQLiteStore) ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error) {
 	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
 	if arcadeSlug == "" {
 		return []ArcadeProfile{}, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json, auto_save_sessions, auto_save_enabled_at, created_at, updated_at
+SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json, auto_save_sessions, auto_save_enabled_at, access_status, access_auto_save, access_live_view, access_requested_at, created_at, updated_at
 FROM arcade_profiles WHERE arcade_slug = ? ORDER BY display_name ASC, user_sub ASC`, arcadeSlug)
 	if err != nil {
 		return nil, err
@@ -1300,129 +1340,22 @@ FROM arcade_profiles WHERE arcade_slug = ? ORDER BY display_name ASC, user_sub A
 			gameTagLinkedAtJSON string
 			autoSaveInt         int
 			autoSaveEnabledAt   int64
+			accessRequestedAt   int64
 			created, updated    int64
 		)
-		if err := rows.Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON, &autoSaveInt, &autoSaveEnabledAt, &created, &updated); err != nil {
+		if err := rows.Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON, &autoSaveInt, &autoSaveEnabledAt, &p.Access.Status, &p.Access.AutoSave, &p.Access.LiveView, &accessRequestedAt, &created, &updated); err != nil {
 			return nil, err
 		}
 		p.GameTags = decodeGameTagsJSON(gameTagsJSON)
 		p.GameTagLinkedAt = decodeGameTagLinkedAtJSON(gameTagLinkedAtJSON)
 		p.AutoSaveSessions = autoSaveInt != 0
 		p.AutoSaveEnabledAt = fromUnixNano(autoSaveEnabledAt)
+		p.Access.RequestedAt = fromUnixNano(accessRequestedAt)
 		p.CreatedAt = fromUnixNano(created)
 		p.UpdatedAt = fromUnixNano(updated)
 		out = append(out, p)
 	}
 	return out, rows.Err()
-}
-
-// --- Cab members ---
-
-func (s *SQLiteStore) UpsertCabMember(ctx context.Context, m CabMember) error {
-	m.CabID = strings.TrimSpace(m.CabID)
-	m.UserSub = strings.TrimSpace(m.UserSub)
-	if m.CabID == "" || m.UserSub == "" {
-		return errors.New("cab_id and user_sub are required")
-	}
-	now := time.Now().UTC()
-	created := m.CreatedAt
-	if created.IsZero() {
-		if existing, err := s.GetCabMember(ctx, m.CabID, m.UserSub); err == nil {
-			created = existing.CreatedAt
-		} else if !errors.Is(err, ErrNotFound) {
-			return err
-		} else {
-			created = now
-		}
-	}
-	if m.Status == "" {
-		m.Status = MemberPending
-	}
-	if m.Role == "" {
-		m.Role = RoleMember
-	}
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO cab_members (cab_id, arcade_slug, user_sub, display_name, status, role, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(cab_id, user_sub) DO UPDATE SET
-	arcade_slug=excluded.arcade_slug, display_name=excluded.display_name,
-	status=excluded.status, role=excluded.role, updated_at=excluded.updated_at`,
-		m.CabID, m.ArcadeSlug, m.UserSub, m.DisplayName, string(m.Status), string(m.Role),
-		unixNanoOrZero(created), unixNanoOrZero(now))
-	return err
-}
-
-func (s *SQLiteStore) GetCabMember(ctx context.Context, cabID, userSub string) (CabMember, error) {
-	cabID = strings.TrimSpace(cabID)
-	userSub = strings.TrimSpace(userSub)
-	if cabID == "" || userSub == "" {
-		return CabMember{}, ErrNotFound
-	}
-	return scanSQLiteCabMember(s.db.QueryRowContext(ctx, `
-SELECT cab_id, arcade_slug, user_sub, display_name, status, role, created_at, updated_at
-FROM cab_members WHERE cab_id = ? AND user_sub = ?`, cabID, userSub))
-}
-
-func (s *SQLiteStore) ListCabMembers(ctx context.Context, cabID string) ([]CabMember, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT cab_id, arcade_slug, user_sub, display_name, status, role, created_at, updated_at
-FROM cab_members WHERE cab_id = ? ORDER BY created_at ASC, user_sub ASC`, cabID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []CabMember
-	for rows.Next() {
-		m, err := scanSQLiteCabMember(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
-func (s *SQLiteStore) ListCabMembershipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string) ([]CabMember, error) {
-	userSub = strings.TrimSpace(userSub)
-	if userSub == "" {
-		return nil, nil
-	}
-	rows, err := s.db.QueryContext(ctx, `
-SELECT cab_id, arcade_slug, user_sub, display_name, status, role, created_at, updated_at
-FROM cab_members WHERE user_sub = ? AND arcade_slug = ? ORDER BY cab_id ASC`, userSub, arcadeSlug)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []CabMember
-	for rows.Next() {
-		m, err := scanSQLiteCabMember(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
-func (s *SQLiteStore) DeleteCabMember(ctx context.Context, cabID, userSub string) error {
-	cabID = strings.TrimSpace(cabID)
-	userSub = strings.TrimSpace(userSub)
-	if cabID == "" || userSub == "" {
-		return ErrNotFound
-	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM cab_members WHERE cab_id = ? AND user_sub = ?`, cabID, userSub)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
 }
 
 // --- Cab timelines ---
@@ -1989,26 +1922,6 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 	c.CreatedAt = fromUnixNano(created)
 	c.UpdatedAt = fromUnixNano(updated)
 	return c, nil
-}
-
-func scanSQLiteCabMember(sc rowScanner) (CabMember, error) {
-	var (
-		m                CabMember
-		status, role     string
-		created, updated int64
-	)
-	err := sc.Scan(&m.CabID, &m.ArcadeSlug, &m.UserSub, &m.DisplayName, &status, &role, &created, &updated)
-	if errors.Is(err, sql.ErrNoRows) {
-		return CabMember{}, ErrNotFound
-	}
-	if err != nil {
-		return CabMember{}, err
-	}
-	m.Status = MemberStatus(status)
-	m.Role = MemberRole(role)
-	m.CreatedAt = fromUnixNano(created)
-	m.UpdatedAt = fromUnixNano(updated)
-	return m, nil
 }
 
 func scanSQLiteClip(sc rowScanner) (Clip, error) {

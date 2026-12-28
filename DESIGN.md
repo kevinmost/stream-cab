@@ -15,8 +15,8 @@ Player's Phone ──HTTPS──▶ Stream Cab Server — Ubuntu VPS + Caddy + s
                             │  • Serves embedded React web UI (internal/webui)
                             │  • Firestore (or SQLite locally):
                             │      - invite_codes (super_admin, arcade_create, arcade_coadmin)
-                            │      - arcades, users (opaque sub + encrypted YT refresh token)
-                            │      - cabs, cabs/{id}/members (display_name, status, role)
+                            │      - arcades, arcades/{slug}/profiles (display_name, access), users
+                            │      - cabs
                             │      - cab_timelines (chunks, compact HLS generations, annotations)
                             │      - clips, jobs, commands
                             │  • Bounded 4 GB LRU disk cache (DATA_DIR/cache) + singleflight:
@@ -47,12 +47,13 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 1. **Single Multi-Tenant Service:**
    - One Go server (`cmd/server`) behind Caddy on an Ubuntu VPS serves every arcade on a single origin with first-party cookies (`HttpOnly; SameSite=Lax; Path=/`, `Secure` over HTTPS).
    - Arcades are unlisted by slug (`^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`, reserving app route names) with no public browse or list-all endpoint.
-   - All player, member, admin, and daemon routes strictly verify `arcade_slug` ownership to prevent cross-tenant access or key injection.
+   - All player, admin, and daemon routes strictly verify `arcade_slug` ownership to prevent cross-tenant access or key injection.
 
 2. **Zero Google PII (`openid` Only):**
    - Sign-in requests only `openid`, keying accounts by Google's opaque `sub` identifier. `email` and `profile` are never requested or stored.
    - Super-admins are stored in the database (`platform_config/singleton` in Firestore, `super_admins` table in SQLite). On startup with zero super-admins, the server logs a one-time `super_admin` bootstrap invite code (`SA-XXXX-XXXX`) redeemed via the `/super-admin` claim flow (`mise run vps:bootstrap-code`).
-   - Players choose a per-cab `display_name` when requesting access; cab admins approve/block/promote members by display name without seeing any Google account data.
+   - Players choose a per-arcade `display_name` when requesting access. One request covers every cab in the arcade. Arcade admins approve, block or promote players by display name without seeing any Google account data.
+   - Approved players have two admin-controlled permissions: `auto_save` (songs under their linked game tag are saved as clips; on for new players) and `live_view` (watch the live timeline and cut clips from it; off for new players). The server enforces both. Admins always have both.
    - `https://www.googleapis.com/auth/youtube.upload` is requested incrementally only when a user opts to send a clip directly to YouTube.
 
 3. **Invite Codes & Admin Approvals:**
@@ -69,7 +70,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - The web UI embeds a playable `<video>` (native HLS on iOS/Safari, `hls.js` elsewhere) synced bidirectionally with the zoomable waveform and compact `240×136` filmstrip (`EnsureStoryboard` + periodic live-edge refresh every ~25s).
    - When a player requests a clip whose `end_time` reaches into the active `.mkv`, the daemon automatically splits OBS first so `ExtractRange` can remux lossless `.mkv` footage (`-c copy -avoid_negative_ts make_zero -movflags +faststart`), falling back to `ExtractFromHLS` if OBS splitting is unavailable.
    - Extracted MP4s remain on the cab PC under `clips/<clipID>.mp4` alongside a 640px-wide JPEG preview at `clips/<clipID>.jpg` (captured ~6s before clip end, falling back to mid-clip; non-fatal if ffmpeg fails) and transition immediately to `ready` with zero cloud upload step.
-   - Approved players with a linked game tag matching a cab's `game_type` are auto-saved automatically for songs ending after `game_tag_linked_at` (no per-player opt-out; only admins can disable auto-save per cab via `auto_save_disabled`). Legacy links without a timestamp are lazily stamped on first timeline check (inheriting legacy `auto_save_enabled_at` when previously opted in, else `now`).
+   - Approved players with the `auto_save` permission and a linked game tag matching a cab's `game_type` are auto-saved automatically for songs ending after `game_tag_linked_at` (players cannot change this themselves; admins can turn it off per player, or per cab via `auto_save_disabled`). Legacy links without a timestamp are lazily stamped on first timeline check (inheriting legacy `auto_save_enabled_at` when previously opted in, else `now`).
 
 6. **VPS Relay Cache (4 GB LRU) & Direct YouTube Uploads (No R2):**
    - `TunnelCache` (`internal/cloudserver/cache.go`) caches HLS init/segment files, filmstrips, and clips up to 256 MiB in `DATA_DIR/cache` (default 4 GiB max, configurable via `CACHE_MAX_BYTES`) with per-key singleflight coalescing so multiple concurrent viewers pull each hot segment from the cab only once. Clips larger than 256 MiB stream directly with HTTP `Range` support over the tunnel.
@@ -78,7 +79,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 
 7. **Zero Custom Firestore Composite Indexes:**
    - Pending `clips`, `jobs`, and `commands` use a single indexed `cab_status_key` field (`"<cabId>:<status>"`) so queries work out of the box on a fresh Firestore database.
-   - Cab memberships live in `cabs/{cabId}/members/{userSub}`; per-user lookups iterate the arcade's cabs instead of requiring a collection-group index.
+   - Player access is a field on the arcade profile, so listing an arcade's players is a single collection read with no extra index.
    - Adaptive daemon polling (`15s` idle / `2s` active) minimizes server and Firestore usage.
 
 8. **Security Boundaries & Key Management:**

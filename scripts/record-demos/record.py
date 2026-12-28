@@ -290,7 +290,7 @@ def record_flow_3_join_and_approve(browser, binary_path: Path, tmp_dir: Path) ->
         # Prepare both player (newplayer) and admin (owner) sessions in advance.
         p_auth = browser.new_context(viewport=VIEWPORT)
         p_page = sign_in_context(p_auth, base_url, "newplayer", "/a/neon-arcade")
-        p_page.wait_for_selector("text=Request Access", timeout=10000)
+        p_page.wait_for_selector("text=Request access", timeout=10000)
         player_state = tmp_dir / "player_state.json"
         p_auth.storage_state(path=str(player_state))
         p_auth.close()
@@ -314,7 +314,7 @@ def record_flow_3_join_and_approve(browser, binary_path: Path, tmp_dir: Path) ->
         page_p = ctx_p.new_page()
         page_p.add_init_script(CURSOR_INIT_JS)
         page_p.goto(f"{base_url}/a/neon-arcade", wait_until="networkidle")
-        page_p.wait_for_selector("text=Request Access", timeout=10000)
+        page_p.wait_for_selector("text=Request access", timeout=10000)
         time.sleep(0.8)
 
         name_input = page_p.locator("input[placeholder*='name' i], input[type='text']").first
@@ -323,7 +323,7 @@ def record_flow_3_join_and_approve(browser, binary_path: Path, tmp_dir: Path) ->
         name_input.type("DDR_Alex", delay=45)
         time.sleep(0.35)
 
-        req_btn = page_p.get_by_role("button", name="Request Access")
+        req_btn = page_p.get_by_role("button", name="Request access")
         smooth_click(page_p, req_btn, pause_after=1.3)
         part_a_webm = Path(page_p.video.path())
         ctx_p.close()

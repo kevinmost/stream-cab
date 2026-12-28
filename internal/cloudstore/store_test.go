@@ -512,40 +512,6 @@ func TestSQLiteCabsMembersAndTimeline(t *testing.T) {
 		t.Fatalf("UpsertCab disturbed heartbeat: %+v, err=%v", got1, err)
 	}
 
-	// Cab members CRUD & arcade membership listing.
-	if err := st.UpsertCabMember(ctx, CabMember{
-		CabID: "cab-1", ArcadeSlug: "arcade-a", UserSub: "u1", DisplayName: "Kevin", Status: MemberPending, Role: RoleMember,
-	}); err != nil {
-		t.Fatalf("UpsertCabMember u1: %v", err)
-	}
-	if err := st.UpsertCabMember(ctx, CabMember{
-		CabID: "cab-1", ArcadeSlug: "arcade-a", UserSub: "u2", DisplayName: "Alex", Status: MemberApproved, Role: RoleAdmin,
-	}); err != nil {
-		t.Fatalf("UpsertCabMember u2: %v", err)
-	}
-	if err := st.UpsertCabMember(ctx, CabMember{
-		CabID: "cab-2", ArcadeSlug: "arcade-b", UserSub: "u1", DisplayName: "KevinB", Status: MemberApproved, Role: RoleMember,
-	}); err != nil {
-		t.Fatalf("UpsertCabMember u1 cab-2: %v", err)
-	}
-	m, err := st.GetCabMember(ctx, "cab-1", "u1")
-	if err != nil || m.Status != MemberPending || m.Role != RoleMember || m.DisplayName != "Kevin" {
-		t.Fatalf("GetCabMember u1 = (%+v, %v)", m, err)
-	}
-	m.Status = MemberApproved
-	m.Role = RoleAdmin
-	if err := st.UpsertCabMember(ctx, m); err != nil {
-		t.Fatalf("UpsertCabMember promote: %v", err)
-	}
-	members, err := st.ListCabMembers(ctx, "cab-1")
-	if err != nil || len(members) != 2 {
-		t.Fatalf("ListCabMembers = (%+v, %v)", members, err)
-	}
-	mineA, err := st.ListCabMembershipsByUserAndArcade(ctx, "u1", "arcade-a")
-	if err != nil || len(mineA) != 1 || mineA[0].CabID != "cab-1" || mineA[0].Role != RoleAdmin {
-		t.Fatalf("ListCabMembershipsByUserAndArcade = (%+v, %v)", mineA, err)
-	}
-
 	// Timeline upsert/get preserves SpriteFile internally while hiding it from JSON.
 	tl := CabTimeline{
 		CabID:      "cab-1",
@@ -592,18 +558,12 @@ func TestSQLiteCabsMembersAndTimeline(t *testing.T) {
 		t.Fatalf("SpriteFile leaked into JSON: %s", rawJSON)
 	}
 
-	// DeleteCabMember & DeleteCab cascade.
-	if err := st.DeleteCabMember(ctx, "cab-1", "u2"); err != nil {
-		t.Fatalf("DeleteCabMember: %v", err)
-	}
+	// DeleteCab cascade.
 	if err := st.DeleteCab(ctx, "cab-1"); err != nil {
 		t.Fatalf("DeleteCab: %v", err)
 	}
 	if _, err := st.GetCabTimeline(ctx, "cab-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected cascaded timeline delete, got %v", err)
-	}
-	if _, err := st.GetCabMember(ctx, "cab-1", "u1"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected cascaded member delete, got %v", err)
 	}
 }
 
@@ -1145,5 +1105,65 @@ UPDATE arcade_profiles SET auto_save_sessions = 1, auto_save_enabled_at = ? WHER
 	rawJSON, _ := json.Marshal(gotClip)
 	if !strings.Contains(string(rawJSON), `"auto_saved":true`) {
 		t.Fatalf("unexpected clip JSON: %s", rawJSON)
+	}
+}
+
+func TestSQLiteArcadeProfileAccess(t *testing.T) {
+	st := openTestSQLite(t)
+	ctx := context.Background()
+	approve := func(a *PlayerAccess) error {
+		a.Status, a.AutoSave, a.LiveView = AccessApproved, true, false
+		return nil
+	}
+	if _, err := st.UpdateArcadeProfileAccess(ctx, "arc", "u1", approve); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("access without a profile = %v, want ErrNotFound", err)
+	}
+	if err := st.CreateArcade(ctx, Arcade{Slug: "arc", Name: "Arc", OwnerSub: "owner"}); err != nil {
+		t.Fatal(err)
+	}
+	profile := ArcadeProfile{ArcadeSlug: "arc", UserSub: "u1", DisplayName: "Kevin"}
+	if err := st.UpsertArcadeProfile(ctx, profile); err != nil {
+		t.Fatal(err)
+	}
+	requested := time.Now().UTC()
+	if _, err := st.UpdateArcadeProfileAccess(ctx, "arc", "u1", func(a *PlayerAccess) error {
+		*a = PlayerAccess{Status: AccessPending, RequestedAt: requested}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateArcadeProfileAccess(ctx, "ARC", "u1", approve); err != nil {
+		t.Fatal(err)
+	}
+	// A failed update changes nothing, and neither does saving a name or a game tag.
+	boom := errors.New("boom")
+	if _, err := st.UpdateArcadeProfileAccess(ctx, "arc", "u1", func(a *PlayerAccess) error {
+		a.Status = AccessBlocked
+		return boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("failed update = %v, want boom", err)
+	}
+	if err := st.UpsertArcadeProfile(ctx, profile); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetArcadeProfileGameTag(ctx, "arc", "u1", "piu_phoenix_2", "KEVIN#1"); err != nil {
+		t.Fatal(err)
+	}
+	want := PlayerAccess{Status: AccessApproved, AutoSave: true, RequestedAt: requested}
+	got, err := st.GetArcadeProfile(ctx, "arc", "u1")
+	if err != nil || got.Access != want {
+		t.Fatalf("GetArcadeProfile access = (%+v, %v), want %+v", got.Access, err, want)
+	}
+	list, err := st.ListArcadeProfiles(ctx, "arc")
+	if err != nil || len(list) != 1 || list[0].Access != want || list[0].GameTags["piu_phoenix_2"] != "KEVIN#1" {
+		t.Fatalf("ListArcadeProfiles = (%+v, %v)", list, err)
+	}
+
+	// A new arcade with the same slug must not inherit players.
+	if err := st.DeleteArcade(ctx, "arc"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetArcadeProfile(ctx, "arc", "u1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("profile after deleting the arcade = %v, want ErrNotFound", err)
 	}
 }

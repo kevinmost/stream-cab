@@ -312,7 +312,7 @@ func TestDemoContractGolden(t *testing.T) {
 	}))
 	for _, m := range []string{sub, "sub-coadmin"} {
 		must(h.store.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{ArcadeSlug: slug, UserSub: m, DisplayName: m}))
-		must(h.store.UpsertCabMember(ctx, cloudstore.CabMember{CabID: "full-cab", ArcadeSlug: slug, UserSub: m, DisplayName: m, Status: cloudstore.MemberApproved, Role: cloudstore.RoleMember, CreatedAt: now, UpdatedAt: now}))
+		setAccess(t, h.store, slug, m, fullAccess)
 	}
 	must(h.store.SetArcadeProfileGameTag(ctx, slug, sub, game, "NAXY#7510"))
 	chunk := cloudstore.DVRChunkMeta{
@@ -378,7 +378,7 @@ func TestDemoContractGolden(t *testing.T) {
 	call(&http.Client{}, "getMe signed out", "GET", arcade+"/me", "")
 	call(alice, "getMe", "GET", arcade+"/me", "")
 	call(alice, "updateProfile", "PUT", arcade+"/profile", `{"display_name":"Alice"}`)
-	call(stranger, "joinCab", "POST", cab+"/join", `{"display_name":"New"}`)
+	call(stranger, "join", "POST", arcade+"/join", `{"display_name":"New"}`)
 	call(alice, "getTimeline", "GET", cab+"/dvr/timeline", "")
 	call(owner, "getTimeline", "GET", arcade+"/cabs/bare-cab/dvr/timeline", "")
 	call(alice, "splitDVR", "POST", cab+"/dvr/split", "")
@@ -390,6 +390,7 @@ func TestDemoContractGolden(t *testing.T) {
 	call(alice, "archiveAllJobs", "POST", arcade+"/jobs/archive-all", "")
 	call(alice, "disconnectYouTube", "DELETE", arcade+"/youtube", "")
 
+	setAccess(t, h.store, slug, "sub-coadmin", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, RequestedAt: now})
 	call(owner, "getAdminOverview", "GET", admin+"/overview", "")
 	call(owner, "updateSettings", "PUT", admin+"/settings", `{"name":"Club","timezone":"UTC","title_prefix":"Club"}`)
 	call(owner, "createCoAdminInvite", "POST", admin+"/coadmin-invites", `{"label":"Friend"}`)
@@ -410,8 +411,9 @@ func TestDemoContractGolden(t *testing.T) {
 	call(owner, "getCommand", "GET", arcade+"/commands/"+id, "")
 	call(owner, "restartCab", "POST", adminCab+"/restart", "")
 	call(owner, "setMemberGameTag", "PUT", admin+"/game-tags", `{"user_sub":"sub-player-a","game_type":"piu_phoenix_2","tag":"NAXY#7510"}`)
-	call(owner, "updateMember", "PUT", adminCab+"/members/sub-player-a", `{"status":"approved"}`)
-	call(owner, "deleteMember", "DELETE", adminCab+"/members/sub-player-a", "")
+	call(owner, "updatePlayer", "PUT", admin+"/players/sub-player-a", `{"live_view":true}`)
+	call(owner, "updatePlayer", "PUT", admin+"/players/sub-player-b", `{"status":"approved"}`)
+	call(owner, "removePlayer", "DELETE", admin+"/players/sub-player-a", "")
 	call(owner, "rotateCabToken", "POST", adminCab+"/rotate-token", "")
 	call(owner, "deleteCab", "DELETE", adminCab, "")
 	call(owner, "logout", "POST", "/auth/logout", "")

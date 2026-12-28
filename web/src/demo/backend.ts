@@ -3,7 +3,7 @@
 // them with replies recorded from the real server.
 
 import { formatResultShort, songClipTitle } from "../lib/hub";
-import type { ArcadeMode, TestDetectionResult } from "../types";
+import type { ArcadeMode, PlayerAccess, TestDetectionResult } from "../types";
 import type { BuiltClip, ClipBuilder, ClipPiece } from "./clips";
 import {
   type DemoFeed,
@@ -11,12 +11,13 @@ import {
   type DemoSong,
   type DemoStore,
   newStore,
+  NO_ACCESS,
   OWNER_SUB,
   PLAYER_SUB,
   type StoredCab,
   type StoredClip,
   type StoredCommand,
-  type StoredMember,
+  type StoredProfile,
   type StoreStorage,
   subForMode,
 } from "./state";
@@ -270,7 +271,7 @@ export class DemoBackend {
     const base = `/api/arcades/${encodeURIComponent(this.opts.slug)}/`;
     if (!path.startsWith(base)) throw new HTTPError(404, "Not found.");
     const parts = path.slice(base.length).split("/").map(decodeURIComponent);
-    const [p0, p1, p2, p3, p4] = parts;
+    const [p0, p1, p2, p3] = parts;
     const route = `${method} ${parts.length}:${p0}`;
 
     if (route === "GET 1:me") return { body: this.me(ctx) };
@@ -282,6 +283,8 @@ export class DemoBackend {
         this.setName(store, sub, name);
         return { body: { display_name: name } };
       }
+      case "POST 1:join":
+        return this.join(ctx, body);
       case "DELETE 1:youtube":
         throw new HTTPError(403, YOUTUBE_ERROR);
       case "GET 2:commands":
@@ -306,8 +309,7 @@ export class DemoBackend {
       const cab = store.cabs.find((c) => c.id === p1);
       if (!cab) throw new HTTPError(404, "Cab not found.");
       const action = `${method} ${parts.slice(2).join("/")}`;
-      if (action === "POST join") return this.join(ctx, cab, body);
-      this.requireAccess(ctx, cab);
+      this.requireLiveView(ctx);
       if (action === "GET dvr/timeline") return { body: this.timeline(ctx, cab) };
       if (action === "POST dvr/split") return this.split(ctx, cab);
       if (action === "POST clips") return this.createClip(ctx, cab, body);
@@ -332,12 +334,21 @@ export class DemoBackend {
           const target = str(body.user_sub);
           if (!target) throw new HTTPError(400, "user_sub is required.");
           if (target !== OWNER_SUB && !store.adminSubs.includes(target)) store.adminSubs.push(target);
-          return { body: { admin_users: this.adminUsers(store) } };
+          return { body: { ok: true } };
         }
         case "DELETE 2:admins":
           if (p2 === OWNER_SUB) throw new HTTPError(400, "Cannot remove the arcade owner.");
           store.adminSubs = store.adminSubs.filter((s) => s !== p2);
-          return { body: { admin_users: this.adminUsers(store) } };
+          return { body: { ok: true } };
+        case "PUT 2:players":
+          return this.updatePlayer(ctx, p2, body);
+        case "DELETE 2:players": {
+          const profile = this.managedPlayer(store, p2);
+          Object.assign(profile, { access: NO_ACCESS, tags: {}, linkedAt: {} });
+          delete profile.requestedAt;
+          delete profile.approveAt;
+          return { body: { ok: true } };
+        }
         case "PUT 1:game-tags":
           return this.setGameTag(ctx, body);
         case "POST 1:cabs":
@@ -360,24 +371,6 @@ export class DemoBackend {
             // The cab needs the new token. Somebody typed it in on the imaginary PC.
             this.goOffline(cab, ctx.now, ROTATE_OFFLINE_MS);
             return { body: { cab_token: fakeToken() } };
-          case "PUT 2:members": {
-            const status = str(body.status).toLowerCase();
-            if (status !== "approved" && status !== "blocked") {
-              throw new HTTPError(400, "Status must be approved or blocked.");
-            }
-            const member = cab.members.find((m) => m.sub === p4);
-            if (!member) throw new HTTPError(404, "Member not found.");
-            member.status = status;
-            member.updatedAt = ctx.now;
-            delete member.approveAt;
-            return { body: { membership: this.memberView(store, cab, member) } };
-          }
-          case "DELETE 2:members": {
-            const at = cab.members.findIndex((m) => m.sub === p4);
-            if (at < 0) throw new HTTPError(404, "Member not found.");
-            cab.members.splice(at, 1);
-            return { body: { ok: true } };
-          }
         }
       }
     }
@@ -388,14 +381,10 @@ export class DemoBackend {
 
   private advance(ctx: Context): void {
     const { store, now } = ctx;
-    for (const cab of store.cabs) {
-      for (const m of cab.members) {
-        if (m.status === "pending" && m.approveAt && now >= m.approveAt) {
-          m.status = "approved";
-          m.updatedAt = m.approveAt;
-          delete m.approveAt;
-        }
-      }
+    for (const p of store.profiles) {
+      if (p.access.status !== "pending" || !p.approveAt || now < p.approveAt) continue;
+      p.access = { status: "approved", auto_save: true, live_view: false };
+      delete p.approveAt;
     }
     for (const clip of store.clips.filter((c) => c.expiresAt <= now)) this.opts.clips.forget(clip.id);
     store.clips = store.clips.filter((c) => c.expiresAt > now);
@@ -410,7 +399,7 @@ export class DemoBackend {
     for (const sub of [PLAYER_SUB, OWNER_SUB]) {
       const profile = store.profiles.find((p) => p.sub === sub);
       const linkedAt = profile?.linkedAt[cab.gameType];
-      if (!profile || !linkedAt || !this.hasAccess(store, cab, sub)) continue;
+      if (!profile || !linkedAt || !this.access(store, sub).auto_save) continue;
       for (const song of feed.songs) {
         const start = Date.parse(song.start_time);
         const end = Date.parse(song.end_time);
@@ -455,20 +444,23 @@ export class DemoBackend {
     return sub === OWNER_SUB || store.adminSubs.includes(sub);
   }
 
-  private hasAccess(store: DemoStore, cab: StoredCab, sub: string): boolean {
-    return (
-      this.isAdmin(store, sub) || cab.members.some((m) => m.sub === sub && m.status === "approved")
-    );
+  private access(store: DemoStore, sub: string): PlayerAccess {
+    if (this.isAdmin(store, sub)) return { status: "approved", auto_save: true, live_view: true };
+    return store.profiles.find((p) => p.sub === sub)?.access ?? NO_ACCESS;
   }
 
-  private requireAccess({ store, sub }: Context, cab: StoredCab): void {
-    if (this.hasAccess(store, cab, sub)) return;
-    const status = cab.members.find((m) => m.sub === sub)?.status;
-    if (status === "blocked") throw new HTTPError(403, "Your access to this cabinet has been blocked.");
-    if (status === "pending") {
-      throw new HTTPError(403, "Your join request for this cabinet is awaiting admin approval.");
-    }
-    throw new HTTPError(403, "Join this cabinet and wait for admin approval first.");
+  private requireLiveView({ store, sub }: Context): void {
+    const access = this.access(store, sub);
+    if (access.live_view) return;
+    throw new HTTPError(
+      403,
+      {
+        none: "Ask this arcade for access first.",
+        pending: "Your request is waiting for an arcade admin.",
+        approved: "Live view is turned off for you at this arcade.",
+        blocked: "This arcade has blocked your access.",
+      }[access.status],
+    );
   }
 
   private name(store: DemoStore, sub: string): string {
@@ -528,15 +520,7 @@ export class DemoBackend {
   }
 
   private cabView(ctx: Context, cab: StoredCab) {
-    const member = cab.members.find((m) => m.sub === ctx.sub);
-    return {
-      ...this.cabBase(ctx, cab),
-      online: this.isOnline(cab, ctx.now),
-      membership_status: member?.status ?? "none",
-      membership_role: member ? "member" : "",
-      display_name: member ? this.name(ctx.store, member.sub) : "",
-      can_admin: this.isAdmin(ctx.store, ctx.sub),
-    };
+    return { ...this.cabBase(ctx, cab), online: this.isOnline(cab, ctx.now) };
   }
 
   /** What the server stores for a cab, which some admin calls return as it is. */
@@ -551,16 +535,15 @@ export class DemoBackend {
     };
   }
 
-  private memberView(store: DemoStore, cab: StoredCab, m: StoredMember) {
+  private playerView(store: DemoStore, p: StoredProfile) {
+    const role = p.sub === OWNER_SUB ? "owner" : store.adminSubs.includes(p.sub) ? "admin" : "player";
     return {
-      cab_id: cab.id,
-      arcade_slug: this.opts.slug,
-      user_sub: m.sub,
-      display_name: this.name(store, m.sub),
-      status: m.status,
-      role: "member",
-      created_at: iso(m.createdAt),
-      updated_at: iso(m.updatedAt),
+      user_sub: p.sub,
+      display_name: p.name,
+      role,
+      ...this.access(store, p.sub),
+      ...(p.requestedAt ? { requested_at: iso(p.requestedAt) } : {}),
+      ...(Object.keys(p.tags).length > 0 ? { game_tags: p.tags } : {}),
     };
   }
 
@@ -577,17 +560,6 @@ export class DemoBackend {
     return { ...this.arcadeView(store), coadmin_count: store.adminSubs.length };
   }
 
-  private adminUsers(store: DemoStore) {
-    return [
-      { user_sub: OWNER_SUB, display_name: this.name(store, OWNER_SUB) || "Arcade Owner", is_owner: true },
-      ...store.adminSubs.map((sub) => ({
-        user_sub: sub,
-        display_name: this.name(store, sub) || "Arcade Admin",
-        is_owner: false,
-      })),
-    ];
-  }
-
   private me(ctx: Context) {
     const { footage, store, sub } = ctx;
     const common = { arcade: this.arcadeView(store), oauth_configured: true };
@@ -602,7 +574,7 @@ export class DemoBackend {
         sub,
         display_name: this.name(store, sub),
         is_arcade_admin: admin,
-        is_any_cab_admin: admin,
+        access: this.access(store, sub),
         youtube_connected: true,
         needs_reconnect: false,
         game_tags: { ...profile?.tags },
@@ -722,20 +694,20 @@ export class DemoBackend {
 
   // --- Player actions ---
 
-  private join({ store, sub, now }: Context, cab: StoredCab, body: Body): Reply {
-    const name = checkName(str(body.display_name) || this.name(store, sub));
-    let member = cab.members.find((m) => m.sub === sub);
-    if (member?.status === "blocked") {
-      throw new HTTPError(403, "Your access to this cabinet has been blocked.");
+  private join({ store, sub, now }: Context, body: Body): Reply {
+    const name = checkName(body.display_name);
+    const profile = store.profiles.find((p) => p.sub === sub);
+    if (!profile) throw new HTTPError(500, "Failed to send your request.");
+    if (profile.access.status === "blocked") {
+      throw new HTTPError(403, "This arcade has blocked your access.");
     }
-    this.setName(store, sub, name);
-    if (!member) {
-      member = { sub, status: "pending", createdAt: now, updatedAt: now };
-      cab.members.push(member);
+    profile.name = name;
+    if (profile.access.status === "none") {
+      profile.access = { ...NO_ACCESS, status: "pending" };
+      profile.requestedAt = now;
+      profile.approveAt = now + AUTO_APPROVE_MS;
     }
-    if (member.status === "pending") member.approveAt = now + AUTO_APPROVE_MS;
-    member.updatedAt = now;
-    return { body: { membership: this.memberView(store, cab, member) } };
+    return { body: { display_name: name, access: this.access(store, sub) } };
   }
 
   private createClip(ctx: Context, cab: StoredCab, body: Body): Reply {
@@ -892,9 +864,7 @@ export class DemoBackend {
     }
     return {
       arcade: this.adminArcadeView(store),
-      is_arcade_admin: true,
       is_arcade_owner: sub === OWNER_SUB,
-      is_super_admin: false,
       server_version: footage.server_version,
       desired_daemon_version: footage.server_version,
       public_url: this.opts.baseURL,
@@ -903,20 +873,44 @@ export class DemoBackend {
         ...this.cabBase(ctx, cab),
         ...this.versions(ctx, cab),
         online: this.isOnline(cab, ctx.now),
-        can_delete: true,
-        members: cab.members.map((m) => this.memberView(store, cab, m)),
       })),
-      admin_users: this.adminUsers(store),
-      game_tag_members: store.profiles.map((p) => ({
-        user_sub: p.sub,
-        display_name: p.name,
-        ...(Object.keys(p.tags).length > 0 ? { game_tags: p.tags } : {}),
-      })),
+      players: store.profiles
+        .map((p) => this.playerView(store, p))
+        .filter((p) => p.role !== "player" || p.status !== "none"),
       recent_unmapped_tags: [...unmapped.values()].sort(
         (a, b) => Date.parse(b.last_seen_at) - Date.parse(a.last_seen_at),
       ),
       coadmin_invites: store.invites.map((i) => this.inviteView(i)),
     };
+  }
+
+  /** Finds a player whose access can be changed. */
+  private managedPlayer(store: DemoStore, sub: string): StoredProfile {
+    if (this.isAdmin(store, sub)) throw new HTTPError(400, "Remove their admin role first.");
+    const profile = store.profiles.find((p) => p.sub === sub);
+    if (!profile) throw new HTTPError(404, "Player not found.");
+    return profile;
+  }
+
+  private updatePlayer({ store }: Context, sub: string, body: Body): Reply {
+    const profile = this.managedPlayer(store, sub);
+    const status = str(body.status);
+    if (status && status !== "approved" && status !== "blocked") {
+      throw new HTTPError(400, "Status must be approved or blocked.");
+    }
+    const access = { ...profile.access };
+    if ((status === "approved" || status === "blocked") && status !== access.status) {
+      Object.assign(access, { status, auto_save: status === "approved", live_view: false });
+    }
+    for (const key of ["auto_save", "live_view"] as const) {
+      const value = body[key];
+      if (typeof value !== "boolean") continue;
+      if (access.status !== "approved") throw new HTTPError(400, "Approve this player first.");
+      access[key] = value;
+    }
+    profile.access = access;
+    delete profile.approveAt;
+    return { body: { player: this.playerView(store, profile) } };
   }
 
   private inviteView(invite: DemoStore["invites"][number]) {
@@ -962,7 +956,7 @@ export class DemoBackend {
     if (runes(tag) > 32) throw new HTTPError(400, "Game tag must be 32 characters or fewer.");
     let profile = store.profiles.find((p) => p.sub === sub);
     if (!profile) {
-      profile = { sub, name: "Arcade Member", tags: {}, linkedAt: {} };
+      profile = { sub, name: "Unnamed player", tags: {}, linkedAt: {}, access: NO_ACCESS };
       store.profiles.push(profile);
     }
     if (!tag) {
@@ -991,7 +985,6 @@ export class DemoBackend {
       lowBitratePreview: false,
       createdAt: now,
       updatedAt: now,
-      members: [],
     };
     store.cabs.push(cab);
     return { status: 201, body: { cab: this.cabRecord(ctx, cab), cab_token: fakeToken() } };
