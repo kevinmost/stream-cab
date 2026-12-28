@@ -266,6 +266,11 @@ func TestPruneCachesAndClipPathSafety(t *testing.T) {
 
 	oldClip := filepath.Join(clipsDir, "old.mp4")
 	freshClip := filepath.Join(clipsDir, "fresh.mp4")
+	oldThumb := filepath.Join(clipsDir, "old.jpg")
+	freshThumb := filepath.Join(clipsDir, "fresh.jpg")
+	oldClipTmp := filepath.Join(clipsDir, "old.tmp.jpg")
+	oldGenericTmp := filepath.Join(clipsDir, "stale.tmp")
+	freshGenericTmp := filepath.Join(clipsDir, "fresh.tmp")
 	otherClipFile := filepath.Join(clipsDir, "keep.txt")
 	oldSprite := filepath.Join(spritesDir, "old.jpg")
 	freshSprite := filepath.Join(spritesDir, "fresh.jpg")
@@ -277,12 +282,15 @@ func TestPruneCachesAndClipPathSafety(t *testing.T) {
 	freshHLSPart := filepath.Join(tempDir, "hls-part-fresh-0.mp4")
 	otherTemp := filepath.Join(tempDir, "other.txt")
 
-	for _, f := range []string{oldClip, freshClip, otherClipFile, oldSprite, freshSprite, staleConcat, freshConcat, staleConcatHLS, freshConcatHLS, staleHLSPart, freshHLSPart, otherTemp} {
+	for _, f := range []string{oldClip, freshClip, oldThumb, freshThumb, oldClipTmp, oldGenericTmp, freshGenericTmp, otherClipFile, oldSprite, freshSprite, staleConcat, freshConcat, staleConcatHLS, freshConcatHLS, staleHLSPart, freshHLSPart, otherTemp} {
 		_ = os.WriteFile(f, []byte("x"), 0o644)
 	}
 
 	now := time.Now()
 	_ = os.Chtimes(oldClip, now.Add(-27*time.Hour), now.Add(-27*time.Hour))
+	_ = os.Chtimes(oldThumb, now.Add(-27*time.Hour), now.Add(-27*time.Hour))
+	_ = os.Chtimes(oldClipTmp, now.Add(-27*time.Hour), now.Add(-27*time.Hour))
+	_ = os.Chtimes(oldGenericTmp, now.Add(-27*time.Hour), now.Add(-27*time.Hour))
 	_ = os.Chtimes(otherClipFile, now.Add(-27*time.Hour), now.Add(-27*time.Hour))
 	_ = os.Chtimes(oldSprite, now.Add(-9*time.Hour), now.Add(-9*time.Hour))
 	_ = os.Chtimes(staleConcat, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
@@ -293,12 +301,12 @@ func TestPruneCachesAndClipPathSafety(t *testing.T) {
 	mgr := NewDVRManager("", 6*time.Hour, clipsDir, spritesDir, tempDir, "", "", "", nil)
 	mgr.PruneCaches(0) // default 26h
 
-	for _, removed := range []string{oldClip, oldSprite, staleConcat, staleConcatHLS, staleHLSPart} {
+	for _, removed := range []string{oldClip, oldThumb, oldClipTmp, oldGenericTmp, oldSprite, staleConcat, staleConcatHLS, staleHLSPart} {
 		if _, err := os.Stat(removed); !os.IsNotExist(err) {
 			t.Fatalf("expected %s to be pruned, err=%v", removed, err)
 		}
 	}
-	for _, kept := range []string{freshClip, otherClipFile, freshSprite, freshConcat, freshConcatHLS, freshHLSPart, otherTemp} {
+	for _, kept := range []string{freshClip, freshThumb, freshGenericTmp, otherClipFile, freshSprite, freshConcat, freshConcatHLS, freshHLSPart, otherTemp} {
 		if _, err := os.Stat(kept); err != nil {
 			t.Fatalf("expected %s to be kept, err=%v", kept, err)
 		}

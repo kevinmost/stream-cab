@@ -10,6 +10,8 @@ import {
 export interface ClipPlayerProps {
   src: string;
   title?: string;
+  poster?: string;
+  autoPlay?: boolean;
 }
 
 const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2] as const;
@@ -47,7 +49,7 @@ function formatRateLabel(rate: number): string {
   return `${rate}×`;
 }
 
-export function ClipPlayer({ src, title }: ClipPlayerProps) {
+export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<VideoWithRVFC | null>(null);
   const seekBarRef = useRef<HTMLDivElement | null>(null);
@@ -119,6 +121,16 @@ export function ClipPlayer({ src, title }: ClipPlayerProps) {
       }
     };
   }, [clearHideTimer]);
+
+  // Start playback immediately when mounted from a user tapping a clip thumbnail.
+  useEffect(() => {
+    if (!autoPlay) return;
+    const video = videoRef.current;
+    if (!video) return;
+    void video.play().catch(() => {
+      // Browser may block autoplay in edge cases; play button overlay stays ready.
+    });
+  }, [autoPlay, src]);
 
   // Measure actual frame duration when supported (e.g. 60fps vs 30fps arcade captures).
   useEffect(() => {
@@ -447,6 +459,8 @@ export function ClipPlayer({ src, title }: ClipPlayerProps) {
       <video
         ref={videoRef}
         src={src}
+        poster={poster}
+        autoPlay={autoPlay}
         playsInline
         preload="metadata"
         onClick={(e) => {

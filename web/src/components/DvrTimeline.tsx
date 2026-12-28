@@ -930,6 +930,9 @@ export function DvrTimeline({
         clearHlsTimers();
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
       };
     }
 
@@ -954,6 +957,7 @@ export function DvrTimeline({
         clearHlsTimers();
         video.removeEventListener("loadedmetadata", onLoaded);
         video.removeEventListener("error", onNativeError);
+        video.pause();
         video.removeAttribute("src");
         video.load();
       };

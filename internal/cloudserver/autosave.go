@@ -104,8 +104,26 @@ type autoSaveSongCandidate struct {
 	clipEnd   time.Time
 }
 
+func (s *Server) isCabAutoSaveStamped(cabID string) bool {
+	s.autoSaveStampMu.Lock()
+	defer s.autoSaveStampMu.Unlock()
+	return s.autoSaveStamped[cabID]
+}
+
+func (s *Server) markCabAutoSaveStamped(cabID string) {
+	s.autoSaveStampMu.Lock()
+	s.autoSaveStamped[cabID] = true
+	s.autoSaveStampMu.Unlock()
+}
+
 func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, tl cloudstore.CabTimeline, now time.Time) {
-	if cab.GameType == "" || cab.AutoSaveDisabled || len(tl.Songs) == 0 || len(tl.Chunks) == 0 {
+	if cab.GameType == "" || cab.AutoSaveDisabled {
+		return
+	}
+	// Stamp legacy linked profiles once per process per cab even before any song is reported,
+	// so the first song that ends after launch is not lost to a later stamp.
+	needsStampPass := !s.isCabAutoSaveStamped(cab.ID)
+	if !needsStampPass && (len(tl.Songs) == 0 || len(tl.Chunks) == 0) {
 		return
 	}
 	now = now.UTC()
@@ -132,47 +150,47 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 			latestChunkEnd = ce
 		}
 	}
-	if latestChunkEnd.IsZero() {
-		return
-	}
 
 	candidates := make([]autoSaveSongCandidate, 0, len(tl.Songs))
-	for _, song := range tl.Songs {
-		if song.Outcome == cloudstore.SongOutcomeEndedEarly {
-			continue
+	if !latestChunkEnd.IsZero() {
+		for _, song := range tl.Songs {
+			if song.Outcome == cloudstore.SongOutcomeEndedEarly {
+				continue
+			}
+			songStart := song.StartTime
+			songEnd := song.EndTime
+			if now.Sub(songEnd) < autoSaveSettleDelay {
+				continue
+			}
+			targetEnd := songEnd
+			if song.TailSec == 0 {
+				targetEnd = songEnd.Add(autoSaveTailBuffer)
+			}
+			var clipEnd time.Time
+			if !latestChunkEnd.Before(targetEnd) {
+				clipEnd = targetEnd
+			} else if (!cab.RecordingActive || now.Sub(songEnd) >= autoSaveFallbackChunkWait) && !latestChunkEnd.Before(song.SightedEnd()) {
+				clipEnd = latestChunkEnd
+			} else {
+				// Wait for the next natural OBS chunk rollover.
+				continue
+			}
+			clipStart := songStart
+			if !earliestChunkStart.IsZero() && clipStart.Before(earliestChunkStart) {
+				clipStart = earliestChunkStart
+			}
+			if clipEnd.Sub(clipStart) < time.Second {
+				continue
+			}
+			candidates = append(candidates, autoSaveSongCandidate{
+				song:      song,
+				clipStart: clipStart,
+				clipEnd:   clipEnd,
+			})
 		}
-		songStart := song.StartTime
-		songEnd := song.EndTime
-		if now.Sub(songEnd) < autoSaveSettleDelay {
-			continue
-		}
-		targetEnd := songEnd
-		if song.TailSec == 0 {
-			targetEnd = songEnd.Add(autoSaveTailBuffer)
-		}
-		var clipEnd time.Time
-		if !latestChunkEnd.Before(targetEnd) {
-			clipEnd = targetEnd
-		} else if (!cab.RecordingActive || now.Sub(songEnd) >= autoSaveFallbackChunkWait) && !latestChunkEnd.Before(song.SightedEnd()) {
-			clipEnd = latestChunkEnd
-		} else {
-			// Wait for the next natural OBS chunk rollover.
-			continue
-		}
-		clipStart := songStart
-		if !earliestChunkStart.IsZero() && clipStart.Before(earliestChunkStart) {
-			clipStart = earliestChunkStart
-		}
-		if clipEnd.Sub(clipStart) < time.Second {
-			continue
-		}
-		candidates = append(candidates, autoSaveSongCandidate{
-			song:      song,
-			clipStart: clipStart,
-			clipEnd:   clipEnd,
-		})
 	}
-	if len(candidates) == 0 {
+
+	if len(candidates) == 0 && !needsStampPass {
 		return
 	}
 
@@ -181,17 +199,25 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 		s.cfg.Logger.Warn("ListArcadeProfiles failed during auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "err", err)
 		return
 	}
-	eligible := make([]cloudstore.ArcadeProfile, 0, len(profiles))
+	linked := make([]cloudstore.ArcadeProfile, 0, len(profiles))
+	hasMissingStamp := false
 	for _, p := range profiles {
-		if !p.AutoSaveSessions || p.AutoSaveEnabledAt.IsZero() {
-			continue
-		}
 		if strings.TrimSpace(p.GameTags[cab.GameType]) == "" {
 			continue
 		}
-		eligible = append(eligible, p)
+		if p.GameTagLinkedAt[cab.GameType].IsZero() {
+			hasMissingStamp = true
+		}
+		linked = append(linked, p)
 	}
-	if len(eligible) == 0 {
+	if len(linked) == 0 {
+		if needsStampPass {
+			s.markCabAutoSaveStamped(cab.ID)
+		}
+		return
+	}
+	if len(candidates) == 0 && !hasMissingStamp {
+		s.markCabAutoSaveStamped(cab.ID)
 		return
 	}
 
@@ -213,14 +239,36 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 		}
 	}
 
-	kept := eligible[:0]
-	for _, p := range eligible {
-		if _, ok := approved[p.UserSub]; ok || arcade.CanAdmin(p.UserSub, superAdmins) {
-			kept = append(kept, p)
+	eligible := make([]cloudstore.ArcadeProfile, 0, len(linked))
+	stampFailed := false
+	for _, p := range linked {
+		if _, ok := approved[p.UserSub]; !ok && !arcade.CanAdmin(p.UserSub, superAdmins) {
+			continue
 		}
+		if p.GameTagLinkedAt[cab.GameType].IsZero() {
+			stampAt := now
+			if p.AutoSaveSessions && !p.AutoSaveEnabledAt.IsZero() {
+				stampAt = p.AutoSaveEnabledAt.UTC()
+			}
+			effective, err := s.store.EnsureArcadeProfileGameTagLinkedAt(ctx, cab.ArcadeSlug, p.UserSub, cab.GameType, stampAt)
+			if err != nil {
+				s.cfg.Logger.Warn("EnsureArcadeProfileGameTagLinkedAt failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "user_sub", p.UserSub, "err", err)
+				stampFailed = true
+				continue
+			}
+			nextLinked := make(map[string]time.Time, len(p.GameTagLinkedAt)+1)
+			for k, v := range p.GameTagLinkedAt {
+				nextLinked[k] = v
+			}
+			nextLinked[cab.GameType] = effective.UTC()
+			p.GameTagLinkedAt = nextLinked
+		}
+		eligible = append(eligible, p)
 	}
-	eligible = kept
-	if len(eligible) == 0 {
+	if needsStampPass && !stampFailed {
+		s.markCabAutoSaveStamped(cab.ID)
+	}
+	if len(candidates) == 0 || len(eligible) == 0 {
 		return
 	}
 
@@ -256,7 +304,8 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 		songEnd := cand.song.EndTime
 
 		for _, prof := range eligible {
-			if !songEnd.After(prof.AutoSaveEnabledAt) {
+			linkedAt := prof.GameTagLinkedAt[cab.GameType]
+			if linkedAt.IsZero() || !songEnd.After(linkedAt) {
 				continue
 			}
 			var matched *cloudstore.DVRSongPlayer

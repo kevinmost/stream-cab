@@ -68,7 +68,8 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 5. **Live Playback, Filmstrips & Lossless Live-Edge Clip Extraction:**
    - The web UI embeds a playable `<video>` (native HLS on iOS/Safari, `hls.js` elsewhere) synced bidirectionally with the zoomable waveform and compact `240×136` filmstrip (`EnsureStoryboard` + periodic live-edge refresh every ~25s).
    - When a player requests a clip whose `end_time` reaches into the active `.mkv`, the daemon automatically splits OBS first so `ExtractRange` can remux lossless `.mkv` footage (`-c copy -avoid_negative_ts make_zero -movflags +faststart`), falling back to `ExtractFromHLS` if OBS splitting is unavailable.
-   - Extracted MP4s remain on the cab PC under `clips/<clipID>.mp4` and transition immediately to `ready` with zero cloud upload step.
+   - Extracted MP4s remain on the cab PC under `clips/<clipID>.mp4` alongside a 640px-wide JPEG preview at `clips/<clipID>.jpg` (captured ~6s before clip end, falling back to mid-clip; non-fatal if ffmpeg fails) and transition immediately to `ready` with zero cloud upload step.
+   - Approved players with a linked game tag matching a cab's `game_type` are auto-saved automatically for songs ending after `game_tag_linked_at` (no per-player opt-out; only admins can disable auto-save per cab via `auto_save_disabled`). Legacy links without a timestamp are lazily stamped on first timeline check (inheriting legacy `auto_save_enabled_at` when previously opted in, else `now`).
 
 6. **VPS Relay Cache (4 GB LRU) & Direct YouTube Uploads (No R2):**
    - `TunnelCache` (`internal/cloudserver/cache.go`) caches HLS init/segment files, filmstrips, and clips up to 256 MiB in `DATA_DIR/cache` (default 4 GiB max, configurable via `CACHE_MAX_BYTES`) with per-key singleflight coalescing so multiple concurrent viewers pull each hot segment from the cab only once. Clips larger than 256 MiB stream directly with HTTP `Range` support over the tunnel.
@@ -93,7 +94,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 10. **Always-On Cab Tunnel (`internal/tunnel`):**
     - Every cab daemon automatically dials `GET /daemon/v1/tunnel` as a WebSocket with its `cab_token` and reconnects with jittered backoff (1s to 60s). HTTP/2 runs over it with roles reversed: the daemon serves, the server requests. This provides multiplexing, flow control, cancellation, and keepalive pings in pure Go.
     - The server can only read files, by flat name, from `hls/`, `sprites/`, `clips/`, and `dvr/` (video files only). Byte ranges are supported and files are streamed, never buffered whole.
-    - Player endpoints (`.../dvr/hls/files/{name}`, `.../dvr/chunks/{chunkId}/sprite`, `.../clips/{clipId}/video`) authorize the caller first, validate the requested filename against stored timeline/clip metadata, and stream via `TunnelCache` + `Server.OpenCabFile`.
+    - Player endpoints (`.../dvr/hls/files/{name}`, `.../dvr/chunks/{chunkId}/sprite`, `.../clips/{clipId}/video`, `.../clips/{clipId}/thumbnail`) authorize the caller first, validate the requested filename against stored timeline/clip metadata, and stream via `TunnelCache` + `Server.OpenCabFile`.
     - Rotating a token or deleting a cab drops its tunnel immediately; tokens are also re-checked every 60s to catch revocations made elsewhere.
     - For backwards compatibility during rolling daemon updates, `/daemon/v1/heartbeat` continues returning `"tunnel_enabled": true`.
 

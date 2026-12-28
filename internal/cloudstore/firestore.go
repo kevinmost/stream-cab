@@ -55,17 +55,18 @@ type fsUserDoc struct {
 }
 
 type fsArcadeProfileDoc struct {
-	ArcadeSlug             string            `firestore:"arcade_slug"`
-	UserSub                string            `firestore:"user_sub"`
-	DisplayName            string            `firestore:"display_name"`
-	GameTags               map[string]string `firestore:"game_tags,omitempty"`
-	AutoSaveSessions       bool              `firestore:"auto_save_sessions,omitempty"`
-	AutoSaveEnabledAt      time.Time         `firestore:"auto_save_enabled_at,omitempty"`
-	YouTubeRefreshTokenEnc string            `firestore:"youtube_refresh_token_enc"`
-	YouTubeAccessTokenEnc  string            `firestore:"youtube_access_token_enc"`
-	YouTubeTokenExpiry     time.Time         `firestore:"youtube_token_expiry"`
-	CreatedAt              time.Time         `firestore:"created_at"`
-	UpdatedAt              time.Time         `firestore:"updated_at"`
+	ArcadeSlug             string               `firestore:"arcade_slug"`
+	UserSub                string               `firestore:"user_sub"`
+	DisplayName            string               `firestore:"display_name"`
+	GameTags               map[string]string    `firestore:"game_tags,omitempty"`
+	GameTagLinkedAt        map[string]time.Time `firestore:"game_tag_linked_at,omitempty"`
+	AutoSaveSessions       bool                 `firestore:"auto_save_sessions,omitempty"`
+	AutoSaveEnabledAt      time.Time            `firestore:"auto_save_enabled_at,omitempty"`
+	YouTubeRefreshTokenEnc string               `firestore:"youtube_refresh_token_enc"`
+	YouTubeAccessTokenEnc  string               `firestore:"youtube_access_token_enc"`
+	YouTubeTokenExpiry     time.Time            `firestore:"youtube_token_expiry"`
+	CreatedAt              time.Time            `firestore:"created_at"`
+	UpdatedAt              time.Time            `firestore:"updated_at"`
 }
 
 type fsSessionDoc struct {
@@ -1035,6 +1036,7 @@ func (s *FirestoreStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userS
 		UserSub:             userSub,
 		DisplayName:         doc.DisplayName,
 		GameTags:            doc.GameTags,
+		GameTagLinkedAt:     normalizeGameTagLinkedAt(doc.GameTagLinkedAt),
 		AutoSaveSessions:    doc.AutoSaveSessions,
 		YouTubeRefreshToken: refresh,
 		YouTubeAccessToken:  access,
@@ -1062,61 +1064,113 @@ func (s *FirestoreStore) SetArcadeProfileGameTag(ctx context.Context, arcadeSlug
 	if arcadeSlug == "" || userSub == "" || gameType == "" {
 		return errors.New("arcade_slug, user_sub, and game_type are required")
 	}
-	now := time.Now().UTC()
-	created := now
-	tags := map[string]string{}
-	if existing, err := s.GetArcadeProfile(ctx, arcadeSlug, userSub); err == nil {
-		if !existing.CreatedAt.IsZero() {
-			created = existing.CreatedAt
+	ref := s.client.Collection("arcades").Doc(arcadeSlug).Collection("profiles").Doc(userSub)
+	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		now := time.Now().UTC()
+		created := now
+		tags := map[string]string{}
+		linkedAt := map[string]time.Time{}
+
+		snap, err := tx.Get(ref)
+		if err != nil && !isNotFoundErr(err) {
+			return err
 		}
-		for k, v := range existing.GameTags {
-			tags[k] = v
+		if err == nil {
+			var existing fsArcadeProfileDoc
+			if err := snap.DataTo(&existing); err != nil {
+				return err
+			}
+			if !existing.CreatedAt.IsZero() {
+				created = existing.CreatedAt.UTC()
+			}
+			for k, v := range existing.GameTags {
+				tags[k] = v
+			}
+			for k, v := range existing.GameTagLinkedAt {
+				if !v.IsZero() {
+					linkedAt[k] = v.UTC()
+				}
+			}
 		}
-	} else if !errors.Is(err, ErrNotFound) {
-		return err
-	}
-	if tag == "" {
-		delete(tags, gameType)
-	} else {
-		tags[gameType] = tag
-	}
-	_, err := s.client.Collection("arcades").Doc(arcadeSlug).Collection("profiles").Doc(userSub).Set(ctx, map[string]any{
-		"arcade_slug": arcadeSlug,
-		"user_sub":    userSub,
-		"game_tags":   tags,
-		"created_at":  created.UTC(),
-		"updated_at":  now,
-	}, firestore.MergeAll)
-	return err
+
+		if tag == "" {
+			delete(tags, gameType)
+			delete(linkedAt, gameType)
+		} else if tags[gameType] != tag {
+			tags[gameType] = tag
+			linkedAt[gameType] = now
+		}
+
+		// Use explicit field paths so Firestore replaces both maps whole instead of
+		// deep-merging deleted keys back in (as MergeAll would).
+		return tx.Set(ref, map[string]any{
+			"arcade_slug":        arcadeSlug,
+			"user_sub":           userSub,
+			"game_tags":          tags,
+			"game_tag_linked_at": linkedAt,
+			"created_at":         created,
+			"updated_at":         now,
+		}, firestore.Merge(
+			firestore.FieldPath{"arcade_slug"},
+			firestore.FieldPath{"user_sub"},
+			firestore.FieldPath{"game_tags"},
+			firestore.FieldPath{"game_tag_linked_at"},
+			firestore.FieldPath{"created_at"},
+			firestore.FieldPath{"updated_at"},
+		))
+	})
 }
 
-func (s *FirestoreStore) SetArcadeProfileAutoSave(ctx context.Context, arcadeSlug, userSub string, enabled bool, enabledAt time.Time) error {
+func (s *FirestoreStore) EnsureArcadeProfileGameTagLinkedAt(ctx context.Context, arcadeSlug, userSub, gameType string, at time.Time) (time.Time, error) {
 	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
 	userSub = strings.TrimSpace(userSub)
-	if arcadeSlug == "" || userSub == "" {
-		return errors.New("arcade_slug and user_sub are required")
+	gameType = strings.ToLower(strings.TrimSpace(gameType))
+	if arcadeSlug == "" || userSub == "" || gameType == "" {
+		return time.Time{}, errors.New("arcade_slug, user_sub, and game_type are required")
 	}
-	now := time.Now().UTC()
-	created := now
-	if existing, err := s.GetArcadeProfile(ctx, arcadeSlug, userSub); err == nil {
-		if !existing.CreatedAt.IsZero() {
-			created = existing.CreatedAt
+	if at.IsZero() {
+		at = time.Now().UTC()
+	} else {
+		at = at.UTC()
+	}
+	ref := s.client.Collection("arcades").Doc(arcadeSlug).Collection("profiles").Doc(userSub)
+	var effective time.Time
+	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(ref)
+		if isNotFoundErr(err) {
+			return ErrNotFound
 		}
-	} else if !errors.Is(err, ErrNotFound) {
-		return err
+		if err != nil {
+			return err
+		}
+		var existing fsArcadeProfileDoc
+		if err := snap.DataTo(&existing); err != nil {
+			return err
+		}
+		if prev := existing.GameTagLinkedAt[gameType]; !prev.IsZero() {
+			effective = prev.UTC()
+			return nil
+		}
+		linkedAt := map[string]time.Time{}
+		for k, v := range existing.GameTagLinkedAt {
+			if !v.IsZero() {
+				linkedAt[k] = v.UTC()
+			}
+		}
+		linkedAt[gameType] = at
+		effective = at
+		return tx.Set(ref, map[string]any{
+			"game_tag_linked_at": linkedAt,
+			"updated_at":         time.Now().UTC(),
+		}, firestore.Merge(
+			firestore.FieldPath{"game_tag_linked_at"},
+			firestore.FieldPath{"updated_at"},
+		))
+	})
+	if err != nil {
+		return time.Time{}, err
 	}
-	if !enabledAt.IsZero() {
-		enabledAt = enabledAt.UTC()
-	}
-	_, err := s.client.Collection("arcades").Doc(arcadeSlug).Collection("profiles").Doc(userSub).Set(ctx, map[string]any{
-		"arcade_slug":          arcadeSlug,
-		"user_sub":             userSub,
-		"auto_save_sessions":   enabled,
-		"auto_save_enabled_at": enabledAt,
-		"created_at":           created.UTC(),
-		"updated_at":           now,
-	}, firestore.MergeAll)
-	return err
+	return effective, nil
 }
 
 func (s *FirestoreStore) UpdateArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub, accessToken, refreshToken string, expiry time.Time) error {
@@ -1201,6 +1255,7 @@ func (s *FirestoreStore) ListArcadeProfiles(ctx context.Context, arcadeSlug stri
 		if p.UserSub == "" {
 			p.UserSub = snap.Ref.ID
 		}
+		p.GameTagLinkedAt = normalizeGameTagLinkedAt(p.GameTagLinkedAt)
 		if !p.AutoSaveEnabledAt.IsZero() {
 			p.AutoSaveEnabledAt = p.AutoSaveEnabledAt.UTC()
 		}

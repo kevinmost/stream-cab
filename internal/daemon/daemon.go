@@ -2208,6 +2208,10 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 		return
 	}
 
+	if _, thumbErr := d.dvr.EnsureClipThumbnail(ctx, claim.ClipID, res.Path, res.DurationSec); thumbErr != nil {
+		d.logger.Warn("Clip thumbnail generation failed; continuing without thumbnail", "clip_id", clipID, "err", thumbErr)
+	}
+
 	reportErr := d.reportClipProgressWithRetry(ctx, clipID, map[string]any{
 		"status":         cloudstore.ClipStatusReady,
 		"status_detail":  "Ready to preview & download",

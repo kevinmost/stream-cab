@@ -1,9 +1,11 @@
-import { type FormEvent, StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { AccountMenu } from "../components/AccountMenu";
 import { AdminView } from "../components/AdminView";
 import { BrandHeader } from "../components/BrandHeader";
+import { isCabApproved } from "../components/CabAccessGate";
 import { PlayerView } from "../components/PlayerView";
-import { createArcadeAPI } from "../lib/api";
+import { APIError, createArcadeAPI } from "../lib/api";
 import {
   RECENT_ADMIN_KEY,
   RECENT_PLAYER_KEY,
@@ -14,15 +16,16 @@ import {
 import type { CabView, ClipItem, GameProfile, JobItem, UserProfile } from "../types";
 import "../styles.css";
 
-const STATE_POLL_INTERVAL_MS = 3000;
+const FAST_POLL_INTERVAL_MS = 3_000;
+const IDLE_POLL_INTERVAL_MS = 15_000;
 
 const AUTH_ERROR_MESSAGES: Record<string, string> = {
   access_denied: "Google sign-in was canceled.",
-  expired_state: "Login session expired — please tap Sign in with Google again.",
-  invalid_state: "Login verification failed — please try signing in again.",
+  expired_state: "Login session expired — tap Sign in with Google again.",
+  invalid_state: "Login verification failed — try signing in again.",
   exchange_failed: "Could not complete Google sign-in. Check the server OAuth configuration.",
-  signin_required: "Please sign in with Google before connecting YouTube for this arcade.",
-  session_mismatch: "Your Stream Cab session changed while connecting YouTube — please try again.",
+  signin_required: "Sign in with Google before connecting YouTube for this arcade.",
+  session_mismatch: "Your Stream Cab session changed while connecting YouTube — try again.",
   invalid_arcade: "Could not determine which arcade to connect YouTube for.",
 };
 
@@ -38,6 +41,14 @@ function hasActiveJobs(jobs: JobItem[]): boolean {
 
 function hasPendingMembership(cabs: CabView[]): boolean {
   return cabs.some((c) => c.membership_status === "pending");
+}
+
+function upsertByID<T extends { id: string }>(list: T[], next: T): T[] {
+  const idx = list.findIndex((item) => item.id === next.id);
+  if (idx === -1) return [next, ...list];
+  const copy = list.slice();
+  copy[idx] = next;
+  return copy;
 }
 
 function GoogleIcon() {
@@ -69,6 +80,10 @@ function ArcadeApp() {
   const api = useMemo(() => createArcadeAPI(slug), [slug]);
   const returnTo = useMemo(() => window.location.pathname || `/a/${slug}`, [slug]);
   const authHref = useMemo(() => arcadeLoginURL(slug, returnTo, "signin"), [returnTo, slug]);
+  const connectHref = useMemo(
+    () => arcadeLoginURL(slug, returnTo, "youtube"),
+    [returnTo, slug],
+  );
   const adminLink = slug ? `/admin/${encodeURIComponent(slug)}` : "/admin";
   const playerLink = slug ? `/a/${encodeURIComponent(slug)}` : "/";
 
@@ -85,11 +100,20 @@ function ArcadeApp() {
   const [jobs, setJobs] = useState<JobItem[]>([]);
   const [showingAdmin, setShowingAdmin] = useState(cfg.mode === "admin");
   const [signingOut, setSigningOut] = useState(false);
-  const [editingName, setEditingName] = useState(false);
-  const [nameDraft, setNameDraft] = useState("");
-  const [savingName, setSavingName] = useState(false);
+  const [disconnectingYT, setDisconnectingYT] = useState(false);
+  const [retryingJobIDs, setRetryingJobIDs] = useState<Set<string>>(() => new Set());
+  const [archivingJobIDs, setArchivingJobIDs] = useState<Set<string>>(() => new Set());
+  const [archivingAllJobs, setArchivingAllJobs] = useState(false);
 
   const bootStartedRef = useRef(false);
+  // Monotonic sequence so stale /me responses never overwrite newer state or local mutations.
+  const meSeqRef = useRef(0);
+  const meAppliedRef = useRef(0);
+
+  const bumpMutationSeq = useCallback(() => {
+    meSeqRef.current += 1;
+    meAppliedRef.current = meSeqRef.current;
+  }, []);
 
   const canAccessAdmin = Boolean(user && (user.is_arcade_admin || user.is_any_cab_admin));
   const sessionDisplayName = useMemo(() => {
@@ -101,7 +125,11 @@ function ArcadeApp() {
 
   const refreshMe = useCallback(
     async (isInitial: boolean) => {
+      const reqID = ++meSeqRef.current;
       const data = await api.getMe();
+      if (reqID < meAppliedRef.current) return;
+      meAppliedRef.current = reqID;
+
       const nextName = data.arcade?.name || cfg.name || cfg.slug || "Stream Cab";
       setArcadeName(nextName);
       if (data.arcade?.timezone) setArcadeTimezone(data.arcade.timezone);
@@ -177,7 +205,7 @@ function ArcadeApp() {
         const authErr = searchParams.get("auth_error");
         if (authErr) {
           setAlertMsg(
-            AUTH_ERROR_MESSAGES[authErr] || `Sign-in failed (${authErr}). Please try again.`,
+            AUTH_ERROR_MESSAGES[authErr] || `Sign-in failed (${authErr}). Try again.`,
           );
           searchParams.delete("auth_error");
           const qs = searchParams.toString();
@@ -203,17 +231,60 @@ function ArcadeApp() {
     void run();
   }, [cfg.mode, cfg.name, cfg.slug, refreshMe, slug]);
 
-  // Poll /api/arcades/{slug}/me every 3s while any clip, job, or cab join request is active.
-  const shouldPoll = hasActiveClips(clips) || hasActiveJobs(jobs) || hasPendingMembership(cabs);
+  // Poll /me every 3s while active/pending, or every 15s while approved so new auto-saved clips appear.
+  const hasFastPoll = hasActiveClips(clips) || hasActiveJobs(jobs) || hasPendingMembership(cabs);
+  const hasApprovedCab = cabs.some(isCabApproved);
+  const pollIntervalMs = hasFastPoll
+    ? FAST_POLL_INTERVAL_MS
+    : hasApprovedCab
+      ? IDLE_POLL_INTERVAL_MS
+      : 0;
+
   useEffect(() => {
-    if (!authenticated || !shouldPoll) return;
+    if (!authenticated || pollIntervalMs <= 0) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         void refreshMe(false).catch(() => {});
       }
-    }, STATE_POLL_INTERVAL_MS);
+    }, pollIntervalMs);
     return () => window.clearInterval(timer);
-  }, [authenticated, refreshMe, shouldPoll]);
+  }, [authenticated, pollIntervalMs, refreshMe]);
+
+  // Refresh immediately when returning to the tab.
+  useEffect(() => {
+    if (!authenticated || (!hasApprovedCab && !hasFastPoll)) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshMe(false).catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [authenticated, hasApprovedCab, hasFastPoll, refreshMe]);
+
+  const handleClipsUpdated = useCallback(
+    (updater: ClipItem[] | ((prev: ClipItem[]) => ClipItem[])) => {
+      bumpMutationSeq();
+      setClips(updater);
+    },
+    [bumpMutationSeq],
+  );
+
+  const handleJobsUpdated = useCallback(
+    (updater: JobItem[] | ((prev: JobItem[]) => JobItem[])) => {
+      bumpMutationSeq();
+      setJobs(updater);
+    },
+    [bumpMutationSeq],
+  );
+
+  const handleCabsUpdated = useCallback(
+    (updater: (prev: CabView[]) => CabView[]) => {
+      bumpMutationSeq();
+      setCabs(updater);
+    },
+    [bumpMutationSeq],
+  );
 
   const handleSignOut = async () => {
     setSigningOut(true);
@@ -222,6 +293,7 @@ function ArcadeApp() {
     } catch {
       // Reload even if logout request fails so session state resets cleanly.
     } finally {
+      bumpMutationSeq();
       setAuthenticated(false);
       setUser(null);
       setCabs([]);
@@ -233,8 +305,9 @@ function ArcadeApp() {
   };
 
   const handleNeedsReconnect = useCallback(() => {
+    bumpMutationSeq();
     setUser((prev) => (prev ? { ...prev, needs_reconnect: true } : prev));
-  }, []);
+  }, [bumpMutationSeq]);
 
   const handleCabsChanged = useCallback(() => {
     void refreshMe(false).catch(() => {});
@@ -248,30 +321,103 @@ function ArcadeApp() {
     }
   }, [refreshMe]);
 
-  const handleSaveDisplayName = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const trimmed = nameDraft.trim();
-    if (!trimmed) {
-      setAlertMsg("Display name must be between 1 and 40 characters.");
-      return;
-    }
-    setSavingName(true);
-    setAlertMsg("");
-    try {
+  const handleSaveDisplayName = useCallback(
+    async (trimmed: string) => {
+      setAlertMsg("");
       const res = await api.updateProfile({ display_name: trimmed });
       const next = res.display_name || trimmed;
+      bumpMutationSeq();
       setUser((prev) => (prev ? { ...prev, display_name: next } : prev));
       setCabs((prev) =>
         prev.map((c) => (c.membership_status !== "none" ? { ...c, display_name: next } : c)),
       );
-      setEditingName(false);
+      void refreshMe(false).catch(() => {});
+    },
+    [api, bumpMutationSeq, refreshMe],
+  );
+
+  const handleDisconnectYouTube = useCallback(async () => {
+    if (disconnectingYT) return;
+    setAlertMsg("");
+    setDisconnectingYT(true);
+    try {
+      await api.disconnectYouTube();
+      bumpMutationSeq();
+      setUser((prev) =>
+        prev ? { ...prev, youtube_connected: false, needs_reconnect: false } : prev,
+      );
       await refreshMe(false);
     } catch (err) {
-      setAlertMsg(err instanceof Error ? err.message : "Could not update display name.");
+      setAlertMsg(err instanceof Error ? err.message : "Could not disconnect YouTube.");
     } finally {
-      setSavingName(false);
+      setDisconnectingYT(false);
     }
-  };
+  }, [api, bumpMutationSeq, disconnectingYT, refreshMe]);
+
+  const handleRetryJob = useCallback(
+    async (jobID: string) => {
+      setAlertMsg("");
+      setRetryingJobIDs((prev) => new Set(prev).add(jobID));
+      try {
+        const { job } = await api.retryJob(jobID);
+        if (job) {
+          handleJobsUpdated((prev) => upsertByID(prev, job));
+        }
+      } catch (err) {
+        if (
+          err instanceof APIError &&
+          (err.code === "reauth_required" || err.code === "youtube_not_connected")
+        ) {
+          handleNeedsReconnect();
+        }
+        setAlertMsg(err instanceof Error ? err.message : "Retry failed.");
+      } finally {
+        setRetryingJobIDs((prev) => {
+          const next = new Set(prev);
+          next.delete(jobID);
+          return next;
+        });
+      }
+    },
+    [api, handleJobsUpdated, handleNeedsReconnect],
+  );
+
+  const handleSetJobArchived = useCallback(
+    async (jobID: string, archived: boolean) => {
+      setAlertMsg("");
+      setArchivingJobIDs((prev) => new Set(prev).add(jobID));
+      try {
+        const { job } = await api.setJobArchived(jobID, archived);
+        if (job) {
+          handleJobsUpdated((prev) => upsertByID(prev, job));
+        }
+      } catch (err) {
+        setAlertMsg(err instanceof Error ? err.message : "Failed to update archive status.");
+      } finally {
+        setArchivingJobIDs((prev) => {
+          const next = new Set(prev);
+          next.delete(jobID);
+          return next;
+        });
+      }
+    },
+    [api, handleJobsUpdated],
+  );
+
+  const handleArchiveAllJobs = useCallback(async () => {
+    setAlertMsg("");
+    setArchivingAllJobs(true);
+    try {
+      await api.archiveAllJobs();
+      handleJobsUpdated((prev) =>
+        prev.map((j) => (j.status === "done" && !j.archived ? { ...j, archived: true } : j)),
+      );
+    } catch (err) {
+      setAlertMsg(err instanceof Error ? err.message : "Failed to archive uploads.");
+    } finally {
+      setArchivingAllJobs(false);
+    }
+  }, [api, handleJobsUpdated]);
 
   const handleArcadeUpdated = useCallback(
     (name: string) => {
@@ -292,29 +438,65 @@ function ArcadeApp() {
 
   const isAdminMode = cfg.mode === "admin";
   const isPlayerMode = cfg.mode === "player";
-  const headerSubtitle = isAdminMode
-    ? "Stream Cab · Admin Console"
-    : isPlayerMode
-      ? "Stream Cab · DVR timeline & clip extractor"
-      : "Scrub recent cabinet footage & save private clips";
-  const headerAction = isPlayerMode ? (
-    <a
-      href="/"
-      className="inline-flex items-center rounded-xl border border-border bg-surface px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
-    >
-      ← Switch Arcade
-    </a>
-  ) : isAdminMode ? (
-    <a
-      href="/admin"
-      className="inline-flex items-center rounded-xl border border-border bg-surface px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
-    >
-      ← All Arcades
-    </a>
-  ) : null;
+  const isViewingAdmin = isAdminMode || (showingAdmin && canAccessAdmin);
+
+  const adminMenuAction = canAccessAdmin
+    ? isPlayerMode
+      ? ({ kind: "link", label: "Manage cabs", href: adminLink } as const)
+      : isAdminMode
+        ? ({ kind: "link", label: "Player view", href: playerLink } as const)
+        : ({
+            kind: "button",
+            label: showingAdmin ? "Back to clips" : "Manage cabs",
+            onClick: () => setShowingAdmin((prev) => !prev),
+          } as const)
+    : undefined;
+
+  const headerSubtitle = isAdminMode ? "Admin console" : "";
+  const headerAction =
+    authenticated && user ? (
+      <AccountMenu
+        displayName={sessionDisplayName}
+        onSaveDisplayName={handleSaveDisplayName}
+        isAdminView={isViewingAdmin}
+        gameTags={user.game_tags}
+        supportedGames={supportedGames}
+        youtubeConnected={user.youtube_connected}
+        needsReconnect={user.needs_reconnect}
+        connectHref={connectHref}
+        disconnectingYT={disconnectingYT}
+        onDisconnectYouTube={() => void handleDisconnectYouTube()}
+        jobs={jobs}
+        retryingJobIDs={retryingJobIDs}
+        archivingJobIDs={archivingJobIDs}
+        archivingAllJobs={archivingAllJobs}
+        onRetryJob={(id) => void handleRetryJob(id)}
+        onSetJobArchived={(id, archived) => void handleSetJobArchived(id, archived)}
+        onArchiveAllJobs={() => void handleArchiveAllJobs()}
+        switchArcadeHref={isAdminMode ? "/admin" : "/"}
+        switchArcadeLabel={isAdminMode ? "All arcades" : "Switch arcade"}
+        adminAction={adminMenuAction}
+        signingOut={signingOut}
+        onSignOut={() => void handleSignOut()}
+      />
+    ) : isPlayerMode ? (
+      <a
+        href="/"
+        className="inline-flex min-h-11 items-center rounded-xl border border-border bg-surface px-3.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
+      >
+        Switch arcade
+      </a>
+    ) : isAdminMode ? (
+      <a
+        href="/admin"
+        className="inline-flex min-h-11 items-center rounded-xl border border-border bg-surface px-3.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
+      >
+        All arcades
+      </a>
+    ) : null;
 
   return (
-    <main className="mx-auto max-w-4xl px-4 py-6 sm:px-6 sm:py-8">
+    <main className="mx-auto max-w-4xl px-4 py-5 sm:px-6 sm:py-8">
       <BrandHeader title={arcadeName} subtitle={headerSubtitle} action={headerAction} />
 
       {alertMsg ? (
@@ -335,20 +517,17 @@ function ArcadeApp() {
 
       {loading ? (
         <div className="rounded-2xl border border-border bg-surface p-8 text-center text-sm text-muted">
-          Loading Stream Cab…
+          Loading…
         </div>
       ) : !authenticated || !user ? (
         <section className="rounded-2xl border border-border bg-surface p-6 shadow-xl shadow-black/30 sm:p-8">
           <h2 className="text-xl font-bold tracking-tight text-ink">
-            Grab your arcade clips in seconds
+            Your songs, clipped automatically
           </h2>
-          <p className="mt-2.5 max-w-2xl text-sm leading-relaxed text-muted">
-            Sign in with Google using{" "}
-            <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">openid</code>{" "}
-            only — Stream Cab never requests your email, name, or profile photo. Pick a cabinet,
-            choose a display name, scrub the 6-hour DVR timeline, extract private 24-hour MP4 clips,
-            and optionally connect YouTube to upload as{" "}
-            <strong className="font-semibold text-ink">Unlisted</strong>.
+          <p className="mt-2.5 max-w-xl text-sm leading-relaxed text-muted">
+            Sign in with Google to view private clips of songs you play and grab clips from the
+            live timeline. Clips delete after 24 hours. Stream Cab never asks for your email, name,
+            or profile photo.
           </p>
 
           {!oauthConfigured ? (
@@ -366,7 +545,7 @@ function ArcadeApp() {
             <div className="mt-6">
               <a
                 href={authHref}
-                className="inline-flex items-center gap-2.5 rounded-xl bg-white px-5 py-2.5 text-sm font-semibold text-slate-900 shadow-md transition hover:bg-slate-100"
+                className="inline-flex min-h-11 w-full items-center justify-center gap-2.5 rounded-xl bg-white px-5 text-sm font-semibold text-slate-900 shadow-md transition hover:bg-slate-100 sm:w-auto"
               >
                 <GoogleIcon />
                 <span>Sign in with Google</span>
@@ -374,179 +553,76 @@ function ArcadeApp() {
             </div>
           )}
         </section>
+      ) : isAdminMode ? (
+        canAccessAdmin ? (
+          <AdminView
+            api={api}
+            slug={slug}
+            baseUrl={cfg.base_url}
+            githubRepo={cfg.github_repo}
+            isArcadeAdmin={user.is_arcade_admin}
+            onArcadeUpdated={handleArcadeUpdated}
+            onAlert={setAlertMsg}
+            onCabsChanged={handleCabsChanged}
+          />
+        ) : (
+          <section className="rounded-2xl border border-border bg-surface p-6 shadow-md shadow-black/20">
+            <h2 className="text-base font-semibold text-ink">Admin access required</h2>
+            <p className="mt-2 text-sm text-muted">
+              This account isn&apos;t an admin for this arcade. Ask an arcade owner for a co-admin
+              invite code (redeemable at{" "}
+              <a href="/admin" className="text-indigo-300 underline hover:text-indigo-200">
+                /admin
+              </a>
+              ), or open the player view.
+            </p>
+            <a
+              href={playerLink}
+              className="mt-4 inline-flex min-h-11 items-center rounded-xl bg-accent px-4 text-xs font-semibold text-white transition hover:bg-accent-hover"
+            >
+              Open player view
+            </a>
+          </section>
+        )
+      ) : showingAdmin && canAccessAdmin ? (
+        <AdminView
+          api={api}
+          slug={slug}
+          baseUrl={cfg.base_url}
+          githubRepo={cfg.github_repo}
+          isArcadeAdmin={user.is_arcade_admin}
+          onArcadeUpdated={handleArcadeUpdated}
+          onAlert={setAlertMsg}
+          onCabsChanged={handleCabsChanged}
+        />
+      ) : cabs.length === 0 ? (
+        <section className="rounded-2xl border border-border bg-surface p-6 text-center shadow-md shadow-black/20">
+          <h2 className="text-base font-semibold text-ink">No cabs yet</h2>
+          <p className="mt-2 text-sm text-muted">
+            No cabs have been added to {arcadeName} yet. Ask an arcade admin to add one.
+          </p>
+        </section>
       ) : (
-        <div className="space-y-5">
-          {/* Zero-PII signed-in session bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-surface px-4 py-3 shadow-md shadow-black/20">
-            <div className="flex min-w-0 items-center gap-3">
-              <div
-                aria-hidden="true"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-indigo-400/35 bg-indigo-500/15 text-xs font-bold text-indigo-200"
-              >
-                {sessionDisplayName ? sessionDisplayName.charAt(0).toUpperCase() : "✓"}
-              </div>
-              <div className="min-w-0">
-                {editingName ? (
-                  <form
-                    onSubmit={(e) => void handleSaveDisplayName(e)}
-                    className="flex flex-wrap items-center gap-1.5"
-                  >
-                    <input
-                      type="text"
-                      required
-                      minLength={1}
-                      maxLength={40}
-                      autoFocus
-                      value={nameDraft}
-                      onChange={(e) => setNameDraft(e.target.value)}
-                      placeholder="Display name (1–40 chars)"
-                      aria-label="Display name"
-                      className="w-44 rounded-lg border border-border-strong bg-bg px-2.5 py-1 text-xs text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
-                    />
-                    <button
-                      type="submit"
-                      disabled={savingName}
-                      className="rounded-lg bg-accent px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
-                    >
-                      {savingName ? "Saving…" : "Save"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={savingName}
-                      onClick={() => setEditingName(false)}
-                      className="rounded-lg border border-border bg-bg px-2 py-1 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
-                    >
-                      Cancel
-                    </button>
-                  </form>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="truncate text-sm font-semibold text-ink">
-                      {sessionDisplayName || "Signed in"}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setNameDraft(sessionDisplayName);
-                        setEditingName(true);
-                      }}
-                      className="rounded-md border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
-                    >
-                      {sessionDisplayName ? "Edit" : "Set name"}
-                    </button>
-                  </div>
-                )}
-                <div className="truncate text-xs text-muted">
-                  Private session · Zero Google profile data shared
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {isPlayerMode && canAccessAdmin ? (
-                <a
-                  href={adminLink}
-                  className="rounded-xl border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-border"
-                >
-                  Manage Cabs →
-                </a>
-              ) : null}
-
-              {cfg.mode === "" && canAccessAdmin ? (
-                <button
-                  type="button"
-                  onClick={() => setShowingAdmin((prev) => !prev)}
-                  className="rounded-xl border border-border-strong bg-elevated px-3 py-1.5 text-xs font-semibold text-ink transition hover:bg-border"
-                >
-                  {showingAdmin ? "Back to Timeline" : "Admin"}
-                </button>
-              ) : null}
-
-              <button
-                type="button"
-                disabled={signingOut}
-                onClick={() => void handleSignOut()}
-                className="rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {signingOut ? "Signing out…" : "Sign out"}
-              </button>
-            </div>
-          </div>
-
-          {/* Main view selection */}
-          {isAdminMode ? (
-            canAccessAdmin ? (
-              <AdminView
-                api={api}
-                slug={slug}
-                baseUrl={cfg.base_url}
-                githubRepo={cfg.github_repo}
-                isArcadeAdmin={user.is_arcade_admin}
-                onArcadeUpdated={handleArcadeUpdated}
-                onAlert={setAlertMsg}
-                onCabsChanged={handleCabsChanged}
-              />
-            ) : (
-              <section className="rounded-2xl border border-border bg-surface p-6 shadow-md shadow-black/20">
-                <h2 className="text-base font-semibold text-ink">Admin Access Required</h2>
-                <p className="mt-2 text-sm text-muted">
-                  This account isn&apos;t an admin for this arcade. Ask an arcade owner for a
-                  Co-Admin invite code (redeemable at{" "}
-                  <a href="/admin" className="text-indigo-300 underline hover:text-indigo-200">
-                    /admin
-                  </a>
-                  ), or switch to the player view to browse cabinets.
-                </p>
-                <a
-                  href={playerLink}
-                  className="mt-4 inline-flex items-center rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white transition hover:bg-accent-hover"
-                >
-                  Open Player View
-                </a>
-              </section>
-            )
-          ) : showingAdmin && canAccessAdmin ? (
-            <AdminView
-              api={api}
-              slug={slug}
-              baseUrl={cfg.base_url}
-              githubRepo={cfg.github_repo}
-              isArcadeAdmin={user.is_arcade_admin}
-              onArcadeUpdated={handleArcadeUpdated}
-              onAlert={setAlertMsg}
-              onCabsChanged={handleCabsChanged}
-            />
-          ) : cabs.length === 0 ? (
-            <section className="rounded-2xl border border-border bg-surface p-6 text-center shadow-md shadow-black/20">
-              <h2 className="text-base font-semibold text-ink">No Cabinets Yet</h2>
-              <p className="mt-2 text-sm text-muted">
-                No capture cabinets have been added to {arcadeName} yet. Ask your arcade organizer
-                to add one from the Admin Console.
-              </p>
-            </section>
-          ) : (
-            <PlayerView
-              api={api}
-              slug={slug}
-              timezone={arcadeTimezone}
-              arcadeDisplayName={sessionDisplayName}
-              cabs={cabs}
-              clips={clips}
-              jobs={jobs}
-              youtubeConnected={user.youtube_connected}
-              needsReconnect={user.needs_reconnect}
-              autoSaveSessions={Boolean(user.auto_save_sessions)}
-              gameTags={user.game_tags}
-              supportedGames={supportedGames}
-              onClipsUpdated={setClips}
-              onJobsUpdated={setJobs}
-              onCabsUpdated={setCabs}
-              onNeedsReconnect={handleNeedsReconnect}
-              onRefreshMe={handleRefreshMe}
-              onAlert={setAlertMsg}
-            />
-          )}
-        </div>
+        <PlayerView
+          api={api}
+          slug={slug}
+          timezone={arcadeTimezone}
+          arcadeDisplayName={sessionDisplayName}
+          cabs={cabs}
+          clips={clips}
+          jobs={jobs}
+          youtubeConnected={user.youtube_connected}
+          needsReconnect={user.needs_reconnect}
+          gameTags={user.game_tags}
+          retryingJobIDs={retryingJobIDs}
+          onRetryJob={(id) => void handleRetryJob(id)}
+          onClipsUpdated={handleClipsUpdated}
+          onJobsUpdated={handleJobsUpdated}
+          onCabsUpdated={handleCabsUpdated}
+          onNeedsReconnect={handleNeedsReconnect}
+          onRefreshMe={handleRefreshMe}
+          onAlert={setAlertMsg}
+        />
       )}
 
       <footer className="mt-10 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 border-t border-border/60 pt-4 text-center text-xs text-subtle">

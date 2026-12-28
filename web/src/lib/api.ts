@@ -148,11 +148,8 @@ export function createArcadeAPI(slug: string) {
       return fetchJSON<MeResponse>(`${base}/me`);
     },
 
-    updateProfile(payload: {
-      display_name?: string;
-      auto_save_sessions?: boolean;
-    }): Promise<{ display_name: string; auto_save_sessions: boolean }> {
-      return fetchJSON<{ display_name: string; auto_save_sessions: boolean }>(`${base}/profile`, {
+    updateProfile(payload: { display_name: string }): Promise<{ display_name: string }> {
+      return fetchJSON<{ display_name: string }>(`${base}/profile`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),

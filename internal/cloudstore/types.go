@@ -111,17 +111,18 @@ type User struct {
 
 // ArcadeProfile stores a user's single chosen display name and optional YouTube OAuth tokens for an arcade location (zero Google PII).
 type ArcadeProfile struct {
-	ArcadeSlug          string            `json:"arcade_slug" firestore:"arcade_slug"`
-	UserSub             string            `json:"user_sub" firestore:"user_sub"`
-	DisplayName         string            `json:"display_name" firestore:"display_name"`
-	GameTags            map[string]string `json:"game_tags,omitempty" firestore:"game_tags,omitempty"`
-	AutoSaveSessions    bool              `json:"auto_save_sessions,omitempty" firestore:"auto_save_sessions,omitempty"`
-	AutoSaveEnabledAt   time.Time         `json:"auto_save_enabled_at,omitempty" firestore:"auto_save_enabled_at,omitempty"`
-	YouTubeRefreshToken string            `json:"-" firestore:"-"`
-	YouTubeAccessToken  string            `json:"-" firestore:"-"`
-	YouTubeTokenExpiry  time.Time         `json:"-" firestore:"youtube_token_expiry"`
-	CreatedAt           time.Time         `json:"created_at" firestore:"created_at"`
-	UpdatedAt           time.Time         `json:"updated_at" firestore:"updated_at"`
+	ArcadeSlug          string               `json:"arcade_slug" firestore:"arcade_slug"`
+	UserSub             string               `json:"user_sub" firestore:"user_sub"`
+	DisplayName         string               `json:"display_name" firestore:"display_name"`
+	GameTags            map[string]string    `json:"game_tags,omitempty" firestore:"game_tags,omitempty"`
+	GameTagLinkedAt     map[string]time.Time `json:"game_tag_linked_at,omitempty" firestore:"game_tag_linked_at,omitempty"`
+	AutoSaveSessions    bool                 `json:"auto_save_sessions,omitempty" firestore:"auto_save_sessions,omitempty"`
+	AutoSaveEnabledAt   time.Time            `json:"auto_save_enabled_at,omitempty" firestore:"auto_save_enabled_at,omitempty"`
+	YouTubeRefreshToken string               `json:"-" firestore:"-"`
+	YouTubeAccessToken  string               `json:"-" firestore:"-"`
+	YouTubeTokenExpiry  time.Time            `json:"-" firestore:"youtube_token_expiry"`
+	CreatedAt           time.Time            `json:"created_at" firestore:"created_at"`
+	UpdatedAt           time.Time            `json:"updated_at" firestore:"updated_at"`
 }
 
 // MemberStatus enumerates per-cab membership approval states.
@@ -426,7 +427,9 @@ type Store interface {
 	GetArcadeProfile(ctx context.Context, arcadeSlug, userSub string) (ArcadeProfile, error)
 	ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error)
 	SetArcadeProfileGameTag(ctx context.Context, arcadeSlug, userSub, gameType, tag string) error
-	SetArcadeProfileAutoSave(ctx context.Context, arcadeSlug, userSub string, enabled bool, enabledAt time.Time) error
+	// EnsureArcadeProfileGameTagLinkedAt records at for gameType only if no linked-at timestamp
+	// exists yet, returning the effective stored timestamp.
+	EnsureArcadeProfileGameTagLinkedAt(ctx context.Context, arcadeSlug, userSub, gameType string, at time.Time) (time.Time, error)
 	UpdateArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub, accessToken, refreshToken string, expiry time.Time) error
 	ClearArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub string) error
 

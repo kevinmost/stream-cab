@@ -3,6 +3,7 @@ package cloudserver
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ type autoSaveTestEnv struct {
 	ts       *httptest.Server
 	srv      *Server
 	store    cloudstore.Store
+	dbPath   string
 	arcade   cloudstore.Arcade
 	cab      cloudstore.Cab
 	cabToken string
@@ -44,7 +46,8 @@ func newAutoSaveTestEnv(t *testing.T) *autoSaveTestEnv {
 	if err != nil {
 		t.Fatalf("NewBox: %v", err)
 	}
-	st, err := cloudstore.OpenSQLite(filepath.Join(dir, "cloud.db"), box)
+	dbPath := filepath.Join(dir, "cloud.db")
+	st, err := cloudstore.OpenSQLite(dbPath, box)
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
@@ -104,6 +107,7 @@ func newAutoSaveTestEnv(t *testing.T) *autoSaveTestEnv {
 		ts:       ts,
 		srv:      srv,
 		store:    st,
+		dbPath:   dbPath,
 		arcade:   arcade,
 		cab:      cab,
 		cabToken: cabToken,
@@ -150,7 +154,43 @@ func (e *autoSaveTestEnv) postTimeline(t *testing.T, chunks []cloudstore.DVRChun
 	}
 }
 
-func (e *autoSaveTestEnv) approvePlayer(t *testing.T, userSub, displayName, tag string, autoSave bool, enabledAt time.Time) {
+func (e *autoSaveTestEnv) execProfileSQL(t *testing.T, query string, args ...any) {
+	t.Helper()
+	db, err := sql.Open("sqlite", e.dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatalf("execProfileSQL: %v", err)
+	}
+}
+
+func (e *autoSaveTestEnv) setLegacyProfileState(t *testing.T, userSub string, linkedAt map[string]time.Time, autoSave bool, enabledAt time.Time) {
+	t.Helper()
+	linkedJSON := ""
+	if len(linkedAt) > 0 {
+		b, err := json.Marshal(linkedAt)
+		if err != nil {
+			t.Fatalf("marshal linkedAt: %v", err)
+		}
+		linkedJSON = string(b)
+	}
+	autoInt := 0
+	if autoSave {
+		autoInt = 1
+	}
+	var enabledNano int64
+	if !enabledAt.IsZero() {
+		enabledNano = enabledAt.UTC().UnixNano()
+	}
+	e.execProfileSQL(t, `
+UPDATE arcade_profiles SET game_tag_linked_at_json = ?, auto_save_sessions = ?, auto_save_enabled_at = ?
+WHERE arcade_slug = ? AND user_sub = ?`,
+		linkedJSON, autoInt, enabledNano, e.arcade.Slug, userSub)
+}
+
+func (e *autoSaveTestEnv) approvePlayer(t *testing.T, userSub, displayName, tag string, autoSave bool, linkedAt time.Time) {
 	t.Helper()
 	ctx := context.Background()
 	if err := e.store.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{
@@ -164,9 +204,11 @@ func (e *autoSaveTestEnv) approvePlayer(t *testing.T, userSub, displayName, tag 
 		if err := e.store.SetArcadeProfileGameTag(ctx, e.arcade.Slug, userSub, "piu_phoenix_2", tag); err != nil {
 			t.Fatalf("SetArcadeProfileGameTag %s: %v", userSub, err)
 		}
-	}
-	if err := e.store.SetArcadeProfileAutoSave(ctx, e.arcade.Slug, userSub, autoSave, enabledAt); err != nil {
-		t.Fatalf("SetArcadeProfileAutoSave %s: %v", userSub, err)
+		if !linkedAt.IsZero() {
+			e.setLegacyProfileState(t, userSub, map[string]time.Time{"piu_phoenix_2": linkedAt.UTC()}, autoSave, time.Time{})
+		} else {
+			e.setLegacyProfileState(t, userSub, nil, autoSave, time.Time{})
+		}
 	}
 	if err := e.store.UpsertCabMember(ctx, cloudstore.CabMember{
 		CabID:       e.cab.ID,
@@ -319,61 +361,175 @@ func TestAutoSaveWaitForChunkRolloverSettleAndStopClamp(t *testing.T) {
 	}
 }
 
-func TestAutoSaveNonRetroactiveAndToggleReset(t *testing.T) {
+func TestAutoSaveAlwaysOnLinkLifecycleAndLazyStamp(t *testing.T) {
 	env := newAutoSaveTestEnv(t)
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", false, time.Time{})
-
-	// Enable via API (records AutoSaveEnabledAt ~= now).
-	code, res := env.putJSON(t, env.aliceCl, "/api/arcades/"+env.arcade.Slug+"/profile", map[string]any{
-		"auto_save_sessions": true,
-	})
-	if code != http.StatusOK || res["auto_save_sessions"] != true {
-		t.Fatalf("enable auto-save = (%d, %+v)", code, res)
-	}
-	prof1, err := env.store.GetArcadeProfile(ctx, env.arcade.Slug, "sub-alice")
-	if err != nil || prof1.AutoSaveEnabledAt.IsZero() {
-		t.Fatalf("expected AutoSaveEnabledAt set, got (%+v, %v)", prof1, err)
-	}
-
-	// Song ending before AutoSaveEnabledAt must be ignored.
-	chunks := []cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-15 * time.Minute), EndTime: now.Add(time.Minute)}}
-	oldSong := cloudstore.DVRSongAnnotation{
+	// 1. Linked player who never opted in, and previously opted-out player, both get clips.
+	//    Unlinked player does not.
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", false, now.Add(-20*time.Minute))
+	env.approvePlayer(t, "sub-optedout", "OptedOut", "OPTOUT#2222", false, now.Add(-20*time.Minute))
+	env.approvePlayer(t, "sub-unlinked", "Unlinked", "", false, time.Time{})
+	chunks := []cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-30 * time.Minute), EndTime: now.Add(time.Minute)}}
+	song := cloudstore.DVRSongAnnotation{
 		StartTime: now.Add(-5 * time.Minute),
 		EndTime:   now.Add(-2 * time.Minute),
-		Title:     "Old Song",
+		Title:     "Always On",
+		Players: []cloudstore.DVRSongPlayer{
+			{RawTag: "ALICE#1234", Side: 1, Chart: "S18", Score: 950000},
+			{RawTag: "OPTOUT#2222", Side: 2, Chart: "S18", Score: 940000},
+		},
+	}
+	env.postTimeline(t, chunks, nil, []cloudstore.DVRSongAnnotation{song})
+	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 1 {
+		t.Fatalf("expected never-opted-in linked player to get 1 clip, got %d", len(clips))
+	}
+	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-optedout", env.arcade.Slug, 10); len(clips) != 1 {
+		t.Fatalf("expected opted-out linked player to get 1 clip, got %d", len(clips))
+	}
+	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-unlinked", env.arcade.Slug, 10); len(clips) != 0 {
+		t.Fatalf("expected unlinked player to get 0 clips, got %d", len(clips))
+	}
+
+	// 2. Song ending before link is skipped; re-saving same tag preserves linkedAt;
+	//    changing tag resets linkedAt; clearing tag stops saving.
+	prof1, err := env.store.GetArcadeProfile(ctx, env.arcade.Slug, "sub-alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLink := prof1.GameTagLinkedAt["piu_phoenix_2"]
+	preLinkSong := cloudstore.DVRSongAnnotation{
+		StartTime: origLink.Add(-3 * time.Minute),
+		EndTime:   origLink.Add(-1 * time.Minute),
+		Title:     "Before Link",
 		Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S15", Score: 990000}},
 	}
-	env.postTimeline(t, chunks, nil, []cloudstore.DVRSongAnnotation{oldSong})
-	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 0 {
-		t.Fatalf("old song should not be backfilled: %+v", clips)
+	env.postTimeline(t, chunks, nil, []cloudstore.DVRSongAnnotation{preLinkSong})
+	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 1 {
+		t.Fatalf("pre-link song should not be saved: got %+v", clips)
 	}
 
-	// Toggling true again preserves existing AutoSaveEnabledAt.
-	code, _ = env.putJSON(t, env.aliceCl, "/api/arcades/"+env.arcade.Slug+"/profile", map[string]any{
-		"auto_save_sessions": true,
-	})
-	if code != http.StatusOK {
-		t.Fatalf("re-POST true status=%d", code)
-	}
-	prof2, _ := env.store.GetArcadeProfile(ctx, env.arcade.Slug, "sub-alice")
-	if !prof2.AutoSaveEnabledAt.Equal(prof1.AutoSaveEnabledAt) {
-		t.Fatalf("expected AutoSaveEnabledAt preserved (%v), got %v", prof1.AutoSaveEnabledAt, prof2.AutoSaveEnabledAt)
-	}
-
-	// Toggling OFF clears AutoSaveEnabledAt; toggling ON sets a fresh timestamp.
-	env.putJSON(t, env.aliceCl, "/api/arcades/"+env.arcade.Slug+"/profile", map[string]any{"auto_save_sessions": false})
-	profOff, _ := env.store.GetArcadeProfile(ctx, env.arcade.Slug, "sub-alice")
-	if profOff.AutoSaveSessions || !profOff.AutoSaveEnabledAt.IsZero() {
-		t.Fatalf("expected disabled profile with zero AutoSaveEnabledAt, got %+v", profOff)
-	}
 	time.Sleep(15 * time.Millisecond)
-	env.putJSON(t, env.aliceCl, "/api/arcades/"+env.arcade.Slug+"/profile", map[string]any{"auto_save_sessions": true})
-	profOn2, _ := env.store.GetArcadeProfile(ctx, env.arcade.Slug, "sub-alice")
-	if !profOn2.AutoSaveEnabledAt.After(prof1.AutoSaveEnabledAt) {
-		t.Fatalf("expected fresh timestamp after OFF->ON: first=%v second=%v", prof1.AutoSaveEnabledAt, profOn2.AutoSaveEnabledAt)
+	if err := env.store.SetArcadeProfileGameTag(ctx, env.arcade.Slug, "sub-alice", "piu_phoenix_2", "ALICE#1234"); err != nil {
+		t.Fatal(err)
+	}
+	profSame, _ := env.store.GetArcadeProfile(ctx, env.arcade.Slug, "sub-alice")
+	if !profSame.GameTagLinkedAt["piu_phoenix_2"].Equal(origLink) {
+		t.Fatalf("re-saving same tag changed linkedAt: want %v got %v", origLink, profSame.GameTagLinkedAt["piu_phoenix_2"])
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	if err := env.store.SetArcadeProfileGameTag(ctx, env.arcade.Slug, "sub-alice", "piu_phoenix_2", "ALICE#9999"); err != nil {
+		t.Fatal(err)
+	}
+	profChanged, _ := env.store.GetArcadeProfile(ctx, env.arcade.Slug, "sub-alice")
+	if !profChanged.GameTagLinkedAt["piu_phoenix_2"].After(origLink) {
+		t.Fatalf("changing tag did not reset linkedAt: orig=%v new=%v", origLink, profChanged.GameTagLinkedAt["piu_phoenix_2"])
+	}
+	// Song ending before the new tag's linkedAt must be skipped.
+	beforeChangeSong := cloudstore.DVRSongAnnotation{
+		StartTime: now.Add(-10 * time.Minute),
+		EndTime:   now.Add(-8 * time.Minute),
+		Title:     "Before Tag Change",
+		Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#9999", Side: 1, Chart: "S17", Score: 920000}},
+	}
+	env.postTimeline(t, chunks, nil, []cloudstore.DVRSongAnnotation{beforeChangeSong})
+	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 1 {
+		t.Fatalf("song before tag change should not be saved: got %+v", clips)
+	}
+
+	// Clearing tag removes linkedAt and stops saving.
+	if err := env.store.SetArcadeProfileGameTag(ctx, env.arcade.Slug, "sub-alice", "piu_phoenix_2", ""); err != nil {
+		t.Fatal(err)
+	}
+	profCleared, _ := env.store.GetArcadeProfile(ctx, env.arcade.Slug, "sub-alice")
+	if profCleared.GameTags["piu_phoenix_2"] != "" || !profCleared.GameTagLinkedAt["piu_phoenix_2"].IsZero() {
+		t.Fatalf("expected cleared tag and zero linkedAt, got %+v", profCleared)
+	}
+	env.postTimeline(t, chunks, nil, []cloudstore.DVRSongAnnotation{{
+		StartTime: now.Add(-4 * time.Minute),
+		EndTime:   now.Add(-2 * time.Minute),
+		Title:     "After Clear",
+		Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#9999", Side: 1, Chart: "S17", Score: 920000}},
+	}})
+	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 1 {
+		t.Fatalf("cleared tag must stop saving: got %+v", clips)
+	}
+
+	// 3. Lazy stamping on a fresh cab: stamps legacy links even when no song candidate has settled yet.
+	stampEnv := newAutoSaveTestEnv(t)
+	stampNow := time.Now().UTC().Truncate(time.Second)
+	legacyEnabledAt := stampNow.Add(-15 * time.Minute)
+	stampEnv.approvePlayer(t, "sub-legacy-on", "LegacyOn", "LEGON#1111", true, time.Time{})
+	stampEnv.setLegacyProfileState(t, "sub-legacy-on", nil, true, legacyEnabledAt)
+	stampEnv.approvePlayer(t, "sub-legacy-off", "LegacyOff", "LEGOFF#2222", false, time.Time{})
+	stampEnv.setLegacyProfileState(t, "sub-legacy-off", nil, false, time.Time{})
+
+	// First heartbeat has only an unsettled song (no candidates yet).
+	stampChunks := []cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: stampNow.Add(-20 * time.Minute), EndTime: stampNow.Add(5 * time.Minute)}}
+	inProgress := cloudstore.DVRSongAnnotation{
+		StartTime: stampNow.Add(-2 * time.Minute),
+		EndTime:   stampNow.Add(-10 * time.Second), // within settle delay -> 0 candidates
+		Title:     "In Progress At Boot",
+		Players:   []cloudstore.DVRSongPlayer{{RawTag: "LEGOFF#2222", Side: 1, Chart: "S19", Score: 930000}},
+	}
+	stampEnv.postTimeline(t, stampChunks, nil, []cloudstore.DVRSongAnnotation{inProgress})
+
+	legOn, _ := stampEnv.store.GetArcadeProfile(ctx, stampEnv.arcade.Slug, "sub-legacy-on")
+	if !legOn.GameTagLinkedAt["piu_phoenix_2"].Equal(legacyEnabledAt) {
+		t.Fatalf("legacy opted-in link should inherit AutoSaveEnabledAt=%v, got %v", legacyEnabledAt, legOn.GameTagLinkedAt["piu_phoenix_2"])
+	}
+	legOff, _ := stampEnv.store.GetArcadeProfile(ctx, stampEnv.arcade.Slug, "sub-legacy-off")
+	offStamped := legOff.GameTagLinkedAt["piu_phoenix_2"]
+	if offStamped.IsZero() {
+		t.Fatal("expected legacy non-opted-in link to be stamped even with 0 candidates")
+	}
+
+	// Song finishes shortly after the first heartbeat stamp and later settles -> MUST be saved.
+	afterStamp := stampNow.Add(5 * time.Second)
+	finishedSong := cloudstore.DVRSongAnnotation{
+		StartTime: stampNow.Add(-2 * time.Minute),
+		EndTime:   afterStamp,
+		Title:     "Finished After Boot Stamp",
+		Players:   []cloudstore.DVRSongPlayer{{RawTag: "LEGOFF#2222", Side: 1, Chart: "S19", Score: 930000}},
+	}
+	stampChunks[0].EndTime = afterStamp.Add(10 * time.Second)
+	stampEnv.srv.processAutoSaveSongs(ctx, stampEnv.cab, cloudstore.CabTimeline{
+		CabID:      stampEnv.cab.ID,
+		ArcadeSlug: stampEnv.arcade.Slug,
+		Chunks:     stampChunks,
+		Songs:      []cloudstore.DVRSongAnnotation{finishedSong},
+	}, afterStamp.Add(autoSaveSettleDelay+time.Second))
+	if clips, _ := stampEnv.store.ListClipsByUserAndArcade(ctx, "sub-legacy-off", stampEnv.arcade.Slug, 10); len(clips) != 1 {
+		t.Fatalf("expected song finishing shortly after initial stamp to be saved, got %+v", clips)
+	}
+}
+
+// The first song a cab ever reports after launch arrives already finished, so the link must
+// have been stamped by an earlier, song-free timeline.
+func TestAutoSaveStampsLegacyLinksBeforeFirstSong(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", false, time.Time{})
+
+	env.srv.processAutoSaveSongs(ctx, env.cab, cloudstore.CabTimeline{CabID: env.cab.ID, ArcadeSlug: env.arcade.Slug}, now)
+
+	songEnd := now.Add(3 * time.Minute)
+	env.srv.processAutoSaveSongs(ctx, env.cab, cloudstore.CabTimeline{
+		CabID:      env.cab.ID,
+		ArcadeSlug: env.arcade.Slug,
+		Chunks:     []cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now, EndTime: songEnd.Add(time.Minute)}},
+		Songs: []cloudstore.DVRSongAnnotation{{
+			StartTime: now.Add(time.Minute),
+			EndTime:   songEnd,
+			Title:     "First Song",
+			Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1}},
+		}},
+	}, songEnd.Add(2*time.Minute))
+	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 1 {
+		t.Fatalf("expected the first song after launch to be saved, got %+v", clips)
 	}
 }
 
@@ -517,7 +673,7 @@ func TestAutoSaveAccessControlOptOutPriorityAndAPIs(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = env.store.SetArcadeProfileGameTag(ctx, env.arcade.Slug, "sub-bob", "piu_phoenix_2", "BOB#2222")
-	_ = env.store.SetArcadeProfileAutoSave(ctx, env.arcade.Slug, "sub-bob", true, now.Add(-30*time.Minute))
+	env.setLegacyProfileState(t, "sub-bob", map[string]time.Time{"piu_phoenix_2": now.Add(-30 * time.Minute)}, true, time.Time{})
 	_ = env.store.UpsertCabMember(ctx, cloudstore.CabMember{
 		CabID: env.cab.ID, ArcadeSlug: env.arcade.Slug, UserSub: "sub-bob", DisplayName: "Bob", Status: cloudstore.MemberPending, Role: cloudstore.RoleMember,
 	})
@@ -581,17 +737,23 @@ func TestAutoSaveAccessControlOptOutPriorityAndAPIs(t *testing.T) {
 		t.Fatalf("expected manual clip before auto-saved in heartbeat: %+v", hb.PendingClips)
 	}
 
-	// Empty profile PUT returns 400; display_name+auto_save_sessions works; /me returns fields.
+	// Empty or auto_save_sessions-only profile PUT returns 400; display_name works; /me drops auto_save_sessions.
 	badCode, _ := env.putJSON(t, env.aliceCl, "/api/arcades/"+env.arcade.Slug+"/profile", map[string]any{})
 	if badCode != http.StatusBadRequest {
 		t.Fatalf("empty profile PUT status = %d, want 400", badCode)
 	}
+	optCode, _ := env.putJSON(t, env.aliceCl, "/api/arcades/"+env.arcade.Slug+"/profile", map[string]any{"auto_save_sessions": false})
+	if optCode != http.StatusBadRequest {
+		t.Fatalf("auto_save_sessions-only profile PUT status = %d, want 400", optCode)
+	}
 	okCode, profRes := env.putJSON(t, env.aliceCl, "/api/arcades/"+env.arcade.Slug+"/profile", map[string]any{
-		"display_name":       "AliceUpdated",
-		"auto_save_sessions": true,
+		"display_name": "AliceUpdated",
 	})
-	if okCode != http.StatusOK || profRes["display_name"] != "AliceUpdated" || profRes["auto_save_sessions"] != true {
-		t.Fatalf("combined profile PUT = (%d, %+v)", okCode, profRes)
+	if okCode != http.StatusOK || profRes["display_name"] != "AliceUpdated" {
+		t.Fatalf("profile PUT = (%d, %+v)", okCode, profRes)
+	}
+	if _, hasOpt := profRes["auto_save_sessions"]; hasOpt {
+		t.Fatalf("profile PUT response must not include auto_save_sessions: %+v", profRes)
 	}
 
 	meResp, err := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/me")
@@ -603,15 +765,16 @@ func TestAutoSaveAccessControlOptOutPriorityAndAPIs(t *testing.T) {
 		SupportedGames []struct {
 			ID string `json:"id"`
 		} `json:"supported_games"`
-		User struct {
-			AutoSaveSessions bool              `json:"auto_save_sessions"`
-			GameTags         map[string]string `json:"game_tags"`
-		} `json:"user"`
+		User map[string]any `json:"user"`
 	}
 	if err := json.NewDecoder(meResp.Body).Decode(&me); err != nil {
 		t.Fatalf("decode /me: %v", err)
 	}
-	if !me.User.AutoSaveSessions || me.User.GameTags["piu_phoenix_2"] != "ALICE#1111" || len(me.SupportedGames) == 0 {
+	if _, hasOpt := me.User["auto_save_sessions"]; hasOpt {
+		t.Fatalf("/me user must not include auto_save_sessions: %+v", me.User)
+	}
+	tags, _ := me.User["game_tags"].(map[string]any)
+	if tags["piu_phoenix_2"] != "ALICE#1111" || len(me.SupportedGames) == 0 {
 		t.Fatalf("unexpected /me payload: %+v", me)
 	}
 }

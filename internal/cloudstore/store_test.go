@@ -973,7 +973,8 @@ func TestSQLiteAutoSaveStorage(t *testing.T) {
 	st := openTestSQLite(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 
-	// SetArcadeProfileAutoSave preserves display_name, game_tags, and YouTube tokens.
+	// SetArcadeProfileGameTag sets GameTagLinkedAt on create, preserves on re-save,
+	// resets on change, removes on clear, and leaves other profile fields intact.
 	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{
 		ArcadeSlug:  "piu-arc",
 		UserSub:     "sub-1",
@@ -981,42 +982,96 @@ func TestSQLiteAutoSaveStorage(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertArcadeProfile: %v", err)
 	}
-	if err := st.SetArcadeProfileGameTag(ctx, "piu-arc", "sub-1", "piu_phoenix_2", "SPARK#5258"); err != nil {
-		t.Fatalf("SetArcadeProfileGameTag: %v", err)
-	}
 	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "piu-arc", "sub-1", "acc-1", "ref-1", now.Add(time.Hour)); err != nil {
 		t.Fatalf("UpdateArcadeProfileYouTubeTokens: %v", err)
 	}
-	if err := st.SetArcadeProfileAutoSave(ctx, "PIU-ARC", "sub-1", true, now); err != nil {
-		t.Fatalf("SetArcadeProfileAutoSave enable: %v", err)
+	if err := st.SetArcadeProfileGameTag(ctx, "PIU-ARC", "sub-1", "piu_phoenix_2", "SPARK#5258"); err != nil {
+		t.Fatalf("SetArcadeProfileGameTag: %v", err)
 	}
 
 	prof, err := st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
 	if err != nil {
 		t.Fatalf("GetArcadeProfile: %v", err)
 	}
-	if !prof.AutoSaveSessions || !prof.AutoSaveEnabledAt.Equal(now) {
-		t.Fatalf("unexpected auto-save state: enabled=%v enabledAt=%v", prof.AutoSaveSessions, prof.AutoSaveEnabledAt)
+	linked1 := prof.GameTagLinkedAt["piu_phoenix_2"]
+	if linked1.IsZero() {
+		t.Fatalf("expected GameTagLinkedAt set on new tag, got %+v", prof)
 	}
 	if prof.DisplayName != "Kevin" || prof.GameTags["piu_phoenix_2"] != "SPARK#5258" || prof.YouTubeRefreshToken != "ref-1" {
-		t.Fatalf("SetArcadeProfileAutoSave clobbered existing profile fields: %+v", prof)
+		t.Fatalf("SetArcadeProfileGameTag clobbered existing profile fields: %+v", prof)
 	}
 
 	list, err := st.ListArcadeProfiles(ctx, "piu-arc")
-	if err != nil || len(list) != 1 || !list[0].AutoSaveSessions || !list[0].AutoSaveEnabledAt.Equal(now) {
-		t.Fatalf("ListArcadeProfiles missing auto-save fields: (%+v, %v)", list, err)
+	if err != nil || len(list) != 1 || !list[0].GameTagLinkedAt["piu_phoenix_2"].Equal(linked1) {
+		t.Fatalf("ListArcadeProfiles missing GameTagLinkedAt: (%+v, %v)", list, err)
 	}
 
-	// Updating display name / game tag does not clear auto-save.
+	// Re-saving the same tag preserves GameTagLinkedAt.
+	time.Sleep(10 * time.Millisecond)
+	if err := st.SetArcadeProfileGameTag(ctx, "piu-arc", "sub-1", "piu_phoenix_2", "SPARK#5258"); err != nil {
+		t.Fatalf("SetArcadeProfileGameTag same tag: %v", err)
+	}
+	prof, err = st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
+	if err != nil || !prof.GameTagLinkedAt["piu_phoenix_2"].Equal(linked1) {
+		t.Fatalf("re-saving same tag changed GameTagLinkedAt: want %v got %+v (err=%v)", linked1, prof.GameTagLinkedAt, err)
+	}
+
+	// Changing the tag resets GameTagLinkedAt.
+	time.Sleep(10 * time.Millisecond)
+	if err := st.SetArcadeProfileGameTag(ctx, "piu-arc", "sub-1", "piu_phoenix_2", "NEW#9999"); err != nil {
+		t.Fatalf("SetArcadeProfileGameTag change: %v", err)
+	}
+	prof, err = st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
+	linked2 := prof.GameTagLinkedAt["piu_phoenix_2"]
+	if err != nil || !linked2.After(linked1) {
+		t.Fatalf("changing tag did not advance GameTagLinkedAt: first=%v second=%v err=%v", linked1, linked2, err)
+	}
+
+	// Updating display name preserves GameTagLinkedAt.
 	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "piu-arc", UserSub: "sub-1", DisplayName: "Kevin2"}); err != nil {
 		t.Fatalf("UpsertArcadeProfile rename: %v", err)
 	}
-	if err := st.SetArcadeProfileGameTag(ctx, "piu-arc", "sub-1", "piu_phoenix_2", "NEW#9999"); err != nil {
-		t.Fatalf("SetArcadeProfileGameTag update: %v", err)
+	prof, err = st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
+	if err != nil || !prof.GameTagLinkedAt["piu_phoenix_2"].Equal(linked2) {
+		t.Fatalf("rename wiped GameTagLinkedAt: (%+v, %v)", prof, err)
+	}
+
+	// Clearing the tag removes both the tag and its linked-at timestamp.
+	if err := st.SetArcadeProfileGameTag(ctx, "piu-arc", "sub-1", "piu_phoenix_2", ""); err != nil {
+		t.Fatalf("SetArcadeProfileGameTag clear: %v", err)
 	}
 	prof, err = st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
-	if err != nil || !prof.AutoSaveSessions || !prof.AutoSaveEnabledAt.Equal(now) {
-		t.Fatalf("profile update wiped auto-save: (%+v, %v)", prof, err)
+	if err != nil || prof.GameTags["piu_phoenix_2"] != "" || !prof.GameTagLinkedAt["piu_phoenix_2"].IsZero() {
+		t.Fatalf("clearing tag left stale tag/linkedAt: %+v (err=%v)", prof, err)
+	}
+
+	// EnsureArcadeProfileGameTagLinkedAt returns ErrNotFound for missing profile.
+	if _, err := st.EnsureArcadeProfileGameTagLinkedAt(ctx, "piu-arc", "missing-sub", "piu_phoenix_2", now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("EnsureArcadeProfileGameTagLinkedAt missing = %v, want ErrNotFound", err)
+	}
+
+	// EnsureArcadeProfileGameTagLinkedAt stamps only when missing and preserves existing values.
+	stampA := now.Add(-15 * time.Minute)
+	stampB := now.Add(-5 * time.Minute)
+	gotA, err := st.EnsureArcadeProfileGameTagLinkedAt(ctx, "PIU-ARC", "sub-1", "piu_phoenix_2", stampA)
+	if err != nil || !gotA.Equal(stampA) {
+		t.Fatalf("first EnsureArcadeProfileGameTagLinkedAt = (%v, %v), want %v", gotA, err, stampA)
+	}
+	gotB, err := st.EnsureArcadeProfileGameTagLinkedAt(ctx, "piu-arc", "sub-1", "piu_phoenix_2", stampB)
+	if err != nil || !gotB.Equal(stampA) {
+		t.Fatalf("second EnsureArcadeProfileGameTagLinkedAt = (%v, %v), want existing %v", gotB, err, stampA)
+	}
+
+	// Legacy auto_save_sessions / auto_save_enabled_at columns remain readable.
+	legacyAt := now.Add(-2 * time.Hour)
+	if _, err := st.db.ExecContext(ctx, `
+UPDATE arcade_profiles SET auto_save_sessions = 1, auto_save_enabled_at = ? WHERE arcade_slug = 'piu-arc' AND user_sub = 'sub-1'`,
+		unixNanoOrZero(legacyAt)); err != nil {
+		t.Fatalf("seed legacy columns: %v", err)
+	}
+	prof, err = st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
+	if err != nil || !prof.AutoSaveSessions || !prof.AutoSaveEnabledAt.Equal(legacyAt) {
+		t.Fatalf("legacy auto-save columns unreadable: (%+v, %v)", prof, err)
 	}
 
 	// Cab.AutoSaveDisabled and LowBitratePreview round-trip and preservation across heartbeats.
