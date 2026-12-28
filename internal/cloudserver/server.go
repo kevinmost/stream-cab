@@ -113,6 +113,9 @@ type Server struct {
 	cachedLatestTag  string
 	cachedLatestTime time.Time
 	cachedLatestTTL  time.Duration
+
+	autoSaveStampMu sync.Mutex
+	autoSaveStamped map[string]bool
 }
 
 // New constructs a multi-tenant Server.
@@ -172,16 +175,17 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 	}
 
 	s := &Server{
-		store:         st,
-		google:        g,
-		cfg:           cfg,
-		mux:           http.NewServeMux(),
-		stateMACKey:   stateKey,
-		tunnels:       tunnel.NewHub(tunnel.HubConfig{Logger: cfg.Logger}),
-		cache:         cache,
-		timelineCache: make(map[string]cachedTimeline),
-		timelineGen:   make(map[string]uint64),
-		timelineTTL:   timelineCacheTTL,
+		store:           st,
+		google:          g,
+		cfg:             cfg,
+		mux:             http.NewServeMux(),
+		stateMACKey:     stateKey,
+		tunnels:         tunnel.NewHub(tunnel.HubConfig{Logger: cfg.Logger}),
+		cache:           cache,
+		timelineCache:   make(map[string]cachedTimeline),
+		timelineGen:     make(map[string]uint64),
+		timelineTTL:     timelineCacheTTL,
+		autoSaveStamped: make(map[string]bool),
 	}
 	s.registerRoutes()
 	return s
@@ -372,6 +376,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/arcades/{slug}/commands/{cmdId}", s.handleGetCommand)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/cabs/{cabId}/clips", s.handleCreateClip)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/clips/{clipId}/video", s.handleClipVideo)
+	s.mux.HandleFunc("GET /api/arcades/{slug}/clips/{clipId}/thumbnail", s.handleClipThumbnail)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/clips/{clipId}/upload", s.handleUploadClip)
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/clips/{clipId}", s.handleDeleteClip)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/jobs/{jobId}/retry", s.handleRetryJob)
@@ -1812,8 +1817,9 @@ type dvrChunkView struct {
 
 type clipView struct {
 	cloudstore.Clip
-	VideoURL    string `json:"video_url,omitempty"`
-	DownloadURL string `json:"download_url,omitempty"`
+	VideoURL     string `json:"video_url,omitempty"`
+	DownloadURL  string `json:"download_url,omitempty"`
+	ThumbnailURL string `json:"thumbnail_url,omitempty"`
 }
 
 func (s *Server) toCabView(c cloudstore.Cab, member cloudstore.CabMember, hasMember bool, isCabAdmin bool, now time.Time) cabView {
@@ -1953,9 +1959,10 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		}
 		cv := clipView{Clip: cl}
 		if cl.Status == cloudstore.ClipStatusReady {
-			base := fmt.Sprintf("/api/arcades/%s/clips/%s/video", url.PathEscape(arcade.Slug), url.PathEscape(cl.ID))
-			cv.VideoURL = base
-			cv.DownloadURL = base + "?download=1"
+			base := fmt.Sprintf("/api/arcades/%s/clips/%s", url.PathEscape(arcade.Slug), url.PathEscape(cl.ID))
+			cv.VideoURL = base + "/video"
+			cv.DownloadURL = base + "/video?download=1"
+			cv.ThumbnailURL = base + "/thumbnail"
 		}
 		clips = append(clips, cv)
 	}
@@ -1983,14 +1990,13 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		"arcade":           arcadeInfo,
 		"supported_games":  gamedetect.SupportedGames(),
 		"user": map[string]any{
-			"sub":                u.GoogleSub,
-			"display_name":       displayName,
-			"is_arcade_admin":    isArcadeAdmin,
-			"is_any_cab_admin":   isAnyCabAdmin,
-			"youtube_connected":  ytConnected,
-			"needs_reconnect":    needsReconnect,
-			"auto_save_sessions": profile.AutoSaveSessions,
-			"game_tags":          profile.GameTags,
+			"sub":               u.GoogleSub,
+			"display_name":      displayName,
+			"is_arcade_admin":   isArcadeAdmin,
+			"is_any_cab_admin":  isAnyCabAdmin,
+			"youtube_connected": ytConnected,
+			"needs_reconnect":   needsReconnect,
+			"game_tags":         profile.GameTags,
 		},
 		"cabs":  cabViews,
 		"clips": clips,
@@ -2071,63 +2077,30 @@ func (s *Server) handleUpdateArcadeProfile(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req struct {
-		DisplayName      *string `json:"display_name"`
-		AutoSaveSessions *bool   `json:"auto_save_sessions"`
+		DisplayName *string `json:"display_name"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
-	if req.DisplayName == nil && req.AutoSaveSessions == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Provide display_name or auto_save_sessions to update."})
+	if req.DisplayName == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Provide display_name to update."})
 		return
 	}
 
-	existing, err := s.store.GetArcadeProfile(r.Context(), arcade.Slug, u.GoogleSub)
-	if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
-		s.cfg.Logger.Error("GetArcadeProfile failed during profile update", "arcade", arcade.Slug, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load profile."})
+	profile, err := s.setArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, *req.DisplayName)
+	if err != nil {
+		if strings.Contains(err.Error(), "Display name must be") {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		s.cfg.Logger.Error("setArcadeDisplayName failed", "arcade", arcade.Slug, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update display name."})
 		return
-	}
-
-	finalDisplayName := existing.DisplayName
-	finalAutoSave := existing.AutoSaveSessions
-
-	if req.DisplayName != nil {
-		profile, err := s.setArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, *req.DisplayName)
-		if err != nil {
-			if strings.Contains(err.Error(), "Display name must be") {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-				return
-			}
-			s.cfg.Logger.Error("setArcadeDisplayName failed", "arcade", arcade.Slug, "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update display name."})
-			return
-		}
-		finalDisplayName = profile.DisplayName
-	}
-
-	if req.AutoSaveSessions != nil {
-		enabled := *req.AutoSaveSessions
-		var enabledAt time.Time
-		if enabled {
-			if existing.AutoSaveSessions && !existing.AutoSaveEnabledAt.IsZero() {
-				enabledAt = existing.AutoSaveEnabledAt
-			} else {
-				enabledAt = time.Now().UTC()
-			}
-		}
-		if err := s.store.SetArcadeProfileAutoSave(r.Context(), arcade.Slug, u.GoogleSub, enabled, enabledAt); err != nil {
-			s.cfg.Logger.Error("SetArcadeProfileAutoSave failed", "arcade", arcade.Slug, "err", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update auto-save setting."})
-			return
-		}
-		finalAutoSave = enabled
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"display_name":       finalDisplayName,
-		"auto_save_sessions": finalAutoSave,
+		"display_name": profile.DisplayName,
 	})
 }
 
@@ -2843,20 +2816,28 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"clip": clip})
 }
 
-func (s *Server) handleClipVideo(w http.ResponseWriter, r *http.Request) {
+func (s *Server) authorizeClipRead(w http.ResponseWriter, r *http.Request) (cloudstore.Clip, bool) {
 	arcade, ok := s.loadArcade(w, r)
 	if !ok {
-		return
+		return cloudstore.Clip{}, false
 	}
 	u, authed := s.currentUser(r)
 	if !authed {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
+		return cloudstore.Clip{}, false
 	}
 	clip, err := s.store.GetClip(r.Context(), r.PathValue("clipId"))
 	now := time.Now().UTC()
 	if err != nil || clip.UserSub != u.GoogleSub || clip.ArcadeSlug != arcade.Slug || clip.Status != cloudstore.ClipStatusReady || !now.Before(clip.ExpiresAt) || !isValidSegmentID(clip.ID) {
 		http.NotFound(w, r)
+		return cloudstore.Clip{}, false
+	}
+	return clip, true
+}
+
+func (s *Server) handleClipVideo(w http.ResponseWriter, r *http.Request) {
+	clip, ok := s.authorizeClipRead(w, r)
+	if !ok {
 		return
 	}
 
@@ -2867,6 +2848,14 @@ func (s *Server) handleClipVideo(w http.ResponseWriter, r *http.Request) {
 		cacheControl = "private, no-store"
 	}
 	s.serveCabFileDirect(w, r, clip.CabID, tunnel.RootClips, clip.ID+".mp4", "video/mp4", cacheControl, disposition)
+}
+
+func (s *Server) handleClipThumbnail(w http.ResponseWriter, r *http.Request) {
+	clip, ok := s.authorizeClipRead(w, r)
+	if !ok {
+		return
+	}
+	s.serveCabFileCached(w, r, clip.CabID, tunnel.RootClips, clip.ID+".jpg", "", "image/jpeg", "private, max-age=86400", "")
 }
 
 func (s *Server) handleDeleteClip(w http.ResponseWriter, r *http.Request) {

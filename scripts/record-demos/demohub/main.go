@@ -247,6 +247,9 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, spritesDir, c
 	}); err != nil {
 		return err
 	}
+	if err := st.SetArcadeProfileGameTag(ctx, "neon-arcade", "sub-owner-demo", "piu_phoenix_2", "NAXY#7510"); err != nil {
+		return err
+	}
 	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "neon-arcade", "sub-owner-demo", "tok-owner", "ref-owner", now.Add(2*time.Hour)); err != nil {
 		return err
 	}
@@ -255,6 +258,7 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, spritesDir, c
 		ID:                "piu-cab-1",
 		ArcadeSlug:        "neon-arcade",
 		Name:              "PIU Phoenix Cab",
+		GameType:          "piu_phoenix_2",
 		DaemonTokenHash:   crypto.HashToken("demo-cab-token"),
 		OBSConnected:      true,
 		RecordingActive:   true,
@@ -341,29 +345,53 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, spritesDir, c
 		return err
 	}
 
-	// Seed 1 ready clip and 2 completed unlisted YouTube uploads for the upload+archive flow.
-	if err := os.WriteFile(filepath.Join(clipsDir, "clip-ready-demo.mp4"), sampleMP4, 0o644); err != nil {
-		return err
+	// Seed ready clips (manual + auto-saved) with thumbnails and 2 completed YouTube uploads.
+	demoClips := []struct {
+		id        string
+		title     string
+		startAgo  time.Duration
+		endAgo    time.Duration
+		durSec    float64
+		autoSaved bool
+		themeIdx  int
+	}{
+		{"clip-ready-demo", "Neon PIU — Gargoyle D20 (Stage Pass)", 9 * time.Minute, 7 * time.Minute, 124, false, 1},
+		{"clip-auto-demo-1", "NAXY Gargoyle S21 946k AA+ RG", 15 * time.Minute, 13 * time.Minute, 136, true, 1},
+		{"clip-auto-demo-2", "NAXY Canon-D S17 982k SS", 12 * time.Minute, 10 * time.Minute, 128, true, 2},
+		{"clip-auto-demo-3", "NAXY Beethoven Virus S18 961k S+", 6 * time.Minute, 4 * time.Minute, 118, true, 0},
 	}
-	if err := st.CreateClip(ctx, cloudstore.Clip{
-		ID:            "clip-ready-demo",
-		ArcadeSlug:    "neon-arcade",
-		CabID:         cab.ID,
-		CabName:       cab.Name,
-		UserSub:       "sub-owner-demo",
-		Title:         "Neon PIU — Gargoyle D20 (Stage Pass)",
-		StartTime:     now.Add(-9 * time.Minute),
-		EndTime:       now.Add(-7 * time.Minute),
-		DurationSec:   124,
-		SizeBytes:     int64(len(sampleMP4)),
-		BytesUploaded: int64(len(sampleMP4)),
-		Status:        cloudstore.ClipStatusReady,
-		StatusDetail:  "Ready to preview or upload",
-		CreatedAt:     now.Add(-4 * time.Minute),
-		UpdatedAt:     now.Add(-4 * time.Minute),
-		ExpiresAt:     now.Add(23 * time.Hour),
-	}); err != nil {
-		return err
+	for _, dc := range demoClips {
+		if err := os.WriteFile(filepath.Join(clipsDir, dc.id+".mp4"), sampleMP4, 0o644); err != nil {
+			return err
+		}
+		thumb, err := buildSampleThumbnail(songThemes[dc.themeIdx], dc.themeIdx)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(clipsDir, dc.id+".jpg"), thumb, 0o644); err != nil {
+			return err
+		}
+		if err := st.CreateClip(ctx, cloudstore.Clip{
+			ID:            dc.id,
+			ArcadeSlug:    "neon-arcade",
+			CabID:         cab.ID,
+			CabName:       cab.Name,
+			UserSub:       "sub-owner-demo",
+			Title:         dc.title,
+			StartTime:     now.Add(-dc.startAgo),
+			EndTime:       now.Add(-dc.endAgo),
+			DurationSec:   dc.durSec,
+			SizeBytes:     int64(len(sampleMP4)),
+			BytesUploaded: int64(len(sampleMP4)),
+			Status:        cloudstore.ClipStatusReady,
+			StatusDetail:  "Ready to preview or upload",
+			AutoSaved:     dc.autoSaved,
+			CreatedAt:     now.Add(-dc.endAgo),
+			UpdatedAt:     now.Add(-dc.endAgo),
+			ExpiresAt:     now.Add(23 * time.Hour),
+		}); err != nil {
+			return err
+		}
 	}
 
 	for _, j := range []cloudstore.Job{
@@ -448,6 +476,9 @@ func runSimulatedDaemon(ctx context.Context, st *cloudstore.SQLiteStore, clipsDi
 
 				go func(c cloudstore.Clip) {
 					_ = os.WriteFile(filepath.Join(clipsDir, c.ID+".mp4"), sampleMP4, 0o644)
+					if thumb, err := buildSampleThumbnail(songThemes[1], 1); err == nil {
+						_ = os.WriteFile(filepath.Join(clipsDir, c.ID+".jpg"), thumb, 0o644)
+					}
 					total := int64(len(sampleMP4))
 
 					c.Status = cloudstore.ClipStatusExtracting
@@ -525,6 +556,15 @@ func buildFilmstripSheet(theme songTheme, chunkIdx, frames int) ([]byte, int, in
 		return nil, 0, 0, err
 	}
 	return sheetBuf.Bytes(), cols, rows, nil
+}
+
+func buildSampleThumbnail(theme songTheme, chunkIdx int) ([]byte, error) {
+	img := renderRhythmFrame(media.ClipThumbnailWidth, 360, theme, chunkIdx, 24, 48)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 80}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func renderRhythmFrame(w, h int, theme songTheme, chunkIdx, frameIdx, totalFrames int) *image.RGBA {

@@ -106,7 +106,6 @@ export interface UserProfile {
   is_any_cab_admin: boolean;
   youtube_connected: boolean;
   needs_reconnect: boolean;
-  auto_save_sessions?: boolean;
   game_tags?: Record<string, string>;
 }
 
@@ -290,6 +289,7 @@ export interface ClipItem {
   auto_saved?: boolean;
   video_url?: string;
   download_url?: string;
+  thumbnail_url?: string;
   created_at: string;
   updated_at: string;
   expires_at: string;

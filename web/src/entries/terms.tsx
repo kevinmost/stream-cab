@@ -12,7 +12,7 @@ function TermsPage() {
       <BrandHeader title="Terms of Service" subtitle="Stream Cab" href="/" />
 
       <article className="space-y-6 rounded-2xl border border-border bg-surface p-6 text-sm leading-relaxed text-muted shadow-xl shadow-black/25 sm:p-8">
-        <p className="text-xs text-subtle">Last updated: December 26, 2026</p>
+        <p className="text-xs text-subtle">Last updated: December 28, 2026</p>
 
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">
@@ -20,11 +20,11 @@ function TermsPage() {
           </h2>
           <p>
             By accessing or using Stream Cab, you agree to these Terms of Service. Stream Cab
-            provides an unlisted web interface that lets approved arcade players watch live DVR
-            video previews, scrub filmstrip thumbnails and audio waveforms from a cabinet&apos;s
-            continuous DVR buffer, extract private 24-hour MP4 clips to preview or download, and
-            optionally upload selected clips directly from participating arcade capture PCs to their
-            own YouTube channels.
+            provides an unlisted web interface that automatically saves private 24-hour MP4 clips
+            for songs played under a linked AMPass or game tag, lets approved players watch live
+            DVR video previews and extract clips from the timeline, and lets players optionally
+            upload selected clips directly from participating arcade capture PCs to their own
+            YouTube channels.
           </p>
         </section>
 
@@ -64,14 +64,17 @@ function TermsPage() {
               choosing an appropriate per-arcade display name, for every clip you extract, download,
               or upload, for confirming you have permission to save or publish footage from the
               participating arcade, and for complying with local arcade rules and YouTube Community
-              Guidelines.
+              Guidelines. Once an arcade admin links your AMPass or game tag, songs you play on
+              that arcade&apos;s cabs are saved automatically as private clips that delete after 24
+              hours; there is no player setting to turn this off, though you can delete individual
+              clips or ask an arcade admin to unlink your tag.
             </li>
             <li>
               <strong className="font-semibold text-ink">Arcade operators:</strong> You are solely
               responsible for your cabinet capture hardware and software, continuous recording
-              storage and retention, camera placement, and arcade-level administration (including
-              arcade settings, co-admins, and approving or moderating
-              cabinet membership requests).
+              storage and retention, camera placement, linking and unlinking player game tags,
+              per-cab automatic clip settings, and arcade-level administration (including arcade
+              settings, co-admins, and approving or moderating cabinet membership requests).
             </li>
           </ul>
         </section>

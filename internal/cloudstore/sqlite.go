@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS arcade_profiles (
 	user_sub TEXT NOT NULL,
 	display_name TEXT NOT NULL DEFAULT '',
 	game_tags_json TEXT NOT NULL DEFAULT '',
+	game_tag_linked_at_json TEXT NOT NULL DEFAULT '',
 	auto_save_sessions INTEGER NOT NULL DEFAULT 0,
 	auto_save_enabled_at INTEGER NOT NULL DEFAULT 0,
 	youtube_refresh_token_enc TEXT NOT NULL DEFAULT '',
@@ -240,6 +241,7 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE arcade_profiles ADD COLUMN youtube_access_token_enc TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE arcade_profiles ADD COLUMN youtube_token_expiry INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE arcade_profiles ADD COLUMN game_tags_json TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE arcade_profiles ADD COLUMN game_tag_linked_at_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE arcade_profiles ADD COLUMN auto_save_sessions INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE arcade_profiles ADD COLUMN auto_save_enabled_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN game_type TEXT NOT NULL DEFAULT ''`,
@@ -1022,6 +1024,47 @@ func decodeGameTagsJSON(raw string) map[string]string {
 	return m
 }
 
+func decodeGameTagLinkedAtJSON(raw string) map[string]time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var m map[string]time.Time
+	if err := json.Unmarshal([]byte(raw), &m); err != nil || len(m) == 0 {
+		return nil
+	}
+	return normalizeGameTagLinkedAt(m)
+}
+
+func normalizeGameTagLinkedAt(in map[string]time.Time) map[string]time.Time {
+	if len(in) == 0 {
+		return nil
+	}
+	var out map[string]time.Time
+	for k, v := range in {
+		if v.IsZero() {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]time.Time, len(in))
+		}
+		out[k] = v.UTC()
+	}
+	return out
+}
+
+func encodeGameTagLinkedAtJSON(m map[string]time.Time) (string, error) {
+	m = normalizeGameTagLinkedAt(m)
+	if len(m) == 0 {
+		return "", nil
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 func (s *SQLiteStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userSub string) (ArcadeProfile, error) {
 	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
 	userSub = strings.TrimSpace(userSub)
@@ -1029,18 +1072,19 @@ func (s *SQLiteStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userSub 
 		return ArcadeProfile{}, ErrNotFound
 	}
 	var (
-		p                      ArcadeProfile
-		refreshEnc, accessEnc  string
-		gameTagsJSON           string
-		autoSaveInt            int
-		autoSaveEnabledAt      int64
-		ytExpiry               int64
-		created, updated       int64
+		p                     ArcadeProfile
+		refreshEnc, accessEnc string
+		gameTagsJSON          string
+		gameTagLinkedAtJSON   string
+		autoSaveInt           int
+		autoSaveEnabledAt     int64
+		ytExpiry              int64
+		created, updated      int64
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT arcade_slug, user_sub, display_name, game_tags_json, auto_save_sessions, auto_save_enabled_at, youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry, created_at, updated_at
+SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json, auto_save_sessions, auto_save_enabled_at, youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry, created_at, updated_at
 FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSub).
-		Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &autoSaveInt, &autoSaveEnabledAt, &refreshEnc, &accessEnc, &ytExpiry, &created, &updated)
+		Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON, &autoSaveInt, &autoSaveEnabledAt, &refreshEnc, &accessEnc, &ytExpiry, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ArcadeProfile{}, ErrNotFound
 	}
@@ -1054,6 +1098,7 @@ FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSu
 		return ArcadeProfile{}, fmt.Errorf("decrypt arcade youtube access token: %w", err)
 	}
 	p.GameTags = decodeGameTagsJSON(gameTagsJSON)
+	p.GameTagLinkedAt = decodeGameTagLinkedAtJSON(gameTagLinkedAtJSON)
 	p.AutoSaveSessions = autoSaveInt != 0
 	p.AutoSaveEnabledAt = fromUnixNano(autoSaveEnabledAt)
 	p.YouTubeTokenExpiry = fromUnixNano(ytExpiry)
@@ -1070,19 +1115,37 @@ func (s *SQLiteStore) SetArcadeProfileGameTag(ctx context.Context, arcadeSlug, u
 	if arcadeSlug == "" || userSub == "" || gameType == "" {
 		return errors.New("arcade_slug, user_sub, and game_type are required")
 	}
-	tags := map[string]string{}
-	if existing, err := s.GetArcadeProfile(ctx, arcadeSlug, userSub); err == nil {
-		for k, v := range existing.GameTags {
-			tags[k] = v
-		}
-	} else if !errors.Is(err, ErrNotFound) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingTagsJSON, existingLinkedJSON string
+	err = tx.QueryRowContext(ctx, `
+SELECT game_tags_json, game_tag_linked_at_json FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`,
+		arcadeSlug, userSub).Scan(&existingTagsJSON, &existingLinkedJSON)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	tags := decodeGameTagsJSON(existingTagsJSON)
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	linkedAt := decodeGameTagLinkedAtJSON(existingLinkedJSON)
+	if linkedAt == nil {
+		linkedAt = map[string]time.Time{}
+	}
+
+	now := time.Now().UTC()
 	if tag == "" {
 		delete(tags, gameType)
-	} else {
+		delete(linkedAt, gameType)
+	} else if tags[gameType] != tag {
 		tags[gameType] = tag
+		linkedAt[gameType] = now
 	}
+
 	tagsJSON := ""
 	if len(tags) > 0 {
 		b, err := json.Marshal(tags)
@@ -1091,33 +1154,72 @@ func (s *SQLiteStore) SetArcadeProfileGameTag(ctx context.Context, arcadeSlug, u
 		}
 		tagsJSON = string(b)
 	}
-	now := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO arcade_profiles (arcade_slug, user_sub, display_name, game_tags_json, created_at, updated_at)
-VALUES (?, ?, '', ?, ?, ?)
-ON CONFLICT(arcade_slug, user_sub) DO UPDATE SET
-	game_tags_json=excluded.game_tags_json,
-	updated_at=excluded.updated_at`,
-		arcadeSlug, userSub, tagsJSON, unixNanoOrZero(now), unixNanoOrZero(now))
-	return err
-}
-
-func (s *SQLiteStore) SetArcadeProfileAutoSave(ctx context.Context, arcadeSlug, userSub string, enabled bool, enabledAt time.Time) error {
-	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
-	userSub = strings.TrimSpace(userSub)
-	if arcadeSlug == "" || userSub == "" {
-		return errors.New("arcade_slug and user_sub are required")
+	linkedJSON, err := encodeGameTagLinkedAtJSON(linkedAt)
+	if err != nil {
+		return err
 	}
-	now := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO arcade_profiles (arcade_slug, user_sub, display_name, auto_save_sessions, auto_save_enabled_at, created_at, updated_at)
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO arcade_profiles (arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json, created_at, updated_at)
 VALUES (?, ?, '', ?, ?, ?, ?)
 ON CONFLICT(arcade_slug, user_sub) DO UPDATE SET
-	auto_save_sessions=excluded.auto_save_sessions,
-	auto_save_enabled_at=excluded.auto_save_enabled_at,
+	game_tags_json=excluded.game_tags_json,
+	game_tag_linked_at_json=excluded.game_tag_linked_at_json,
 	updated_at=excluded.updated_at`,
-		arcadeSlug, userSub, boolToInt(enabled), unixNanoOrZero(enabledAt), unixNanoOrZero(now), unixNanoOrZero(now))
-	return err
+		arcadeSlug, userSub, tagsJSON, linkedJSON, unixNanoOrZero(now), unixNanoOrZero(now)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) EnsureArcadeProfileGameTagLinkedAt(ctx context.Context, arcadeSlug, userSub, gameType string, at time.Time) (time.Time, error) {
+	arcadeSlug = strings.ToLower(strings.TrimSpace(arcadeSlug))
+	userSub = strings.TrimSpace(userSub)
+	gameType = strings.ToLower(strings.TrimSpace(gameType))
+	if arcadeSlug == "" || userSub == "" || gameType == "" {
+		return time.Time{}, errors.New("arcade_slug, user_sub, and game_type are required")
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	} else {
+		at = at.UTC()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingLinkedJSON string
+	err = tx.QueryRowContext(ctx, `
+SELECT game_tag_linked_at_json FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`,
+		arcadeSlug, userSub).Scan(&existingLinkedJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, ErrNotFound
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	linkedAt := decodeGameTagLinkedAtJSON(existingLinkedJSON)
+	if existing := linkedAt[gameType]; !existing.IsZero() {
+		return existing, nil
+	}
+	if linkedAt == nil {
+		linkedAt = map[string]time.Time{}
+	}
+	linkedAt[gameType] = at
+	linkedJSON, err := encodeGameTagLinkedAtJSON(linkedAt)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE arcade_profiles SET game_tag_linked_at_json=?, updated_at=? WHERE arcade_slug = ? AND user_sub = ?`,
+		linkedJSON, unixNanoOrZero(time.Now().UTC()), arcadeSlug, userSub); err != nil {
+		return time.Time{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return time.Time{}, err
+	}
+	return at, nil
 }
 
 func (s *SQLiteStore) UpdateArcadeProfileYouTubeTokens(ctx context.Context, arcadeSlug, userSub, accessToken, refreshToken string, expiry time.Time) error {
@@ -1184,7 +1286,7 @@ func (s *SQLiteStore) ListArcadeProfiles(ctx context.Context, arcadeSlug string)
 		return []ArcadeProfile{}, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT arcade_slug, user_sub, display_name, game_tags_json, auto_save_sessions, auto_save_enabled_at, created_at, updated_at
+SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json, auto_save_sessions, auto_save_enabled_at, created_at, updated_at
 FROM arcade_profiles WHERE arcade_slug = ? ORDER BY display_name ASC, user_sub ASC`, arcadeSlug)
 	if err != nil {
 		return nil, err
@@ -1193,16 +1295,18 @@ FROM arcade_profiles WHERE arcade_slug = ? ORDER BY display_name ASC, user_sub A
 	out := []ArcadeProfile{}
 	for rows.Next() {
 		var (
-			p                 ArcadeProfile
-			gameTagsJSON      string
-			autoSaveInt       int
-			autoSaveEnabledAt int64
-			created, updated  int64
+			p                   ArcadeProfile
+			gameTagsJSON        string
+			gameTagLinkedAtJSON string
+			autoSaveInt         int
+			autoSaveEnabledAt   int64
+			created, updated    int64
 		)
-		if err := rows.Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &autoSaveInt, &autoSaveEnabledAt, &created, &updated); err != nil {
+		if err := rows.Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON, &autoSaveInt, &autoSaveEnabledAt, &created, &updated); err != nil {
 			return nil, err
 		}
 		p.GameTags = decodeGameTagsJSON(gameTagsJSON)
+		p.GameTagLinkedAt = decodeGameTagLinkedAtJSON(gameTagLinkedAtJSON)
 		p.AutoSaveSessions = autoSaveInt != 0
 		p.AutoSaveEnabledAt = fromUnixNano(autoSaveEnabledAt)
 		p.CreatedAt = fromUnixNano(created)

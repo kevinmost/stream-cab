@@ -12,17 +12,31 @@ function PrivacyPage() {
       <BrandHeader title="Privacy Policy" subtitle="Stream Cab" href="/" />
 
       <article className="space-y-6 rounded-2xl border border-border bg-surface p-6 text-sm leading-relaxed text-muted shadow-xl shadow-black/25 sm:p-8">
-        <p className="text-xs text-subtle">Last updated: December 26, 2026</p>
+        <p className="text-xs text-subtle">Last updated: December 28, 2026</p>
 
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">What Stream Cab does</h2>
           <p>
-            Stream Cab lets approved arcade players watch live DVR video previews, scrub 5-second
-            filmstrip thumbnails and audio waveforms from a cabinet&apos;s rolling continuous DVR
-            buffer, extract private 24-hour MP4 clips to preview or download, and optionally upload
-            a chosen clip directly from the arcade capture PC to their own YouTube channel as an{" "}
+            Stream Cab automatically saves private 24-hour MP4 clips of songs you play once an
+            arcade admin links your AMPass or game tag, lets approved players open the live DVR
+            timeline to extract clips manually, and lets players optionally upload a chosen clip
+            directly from the arcade capture PC to their own YouTube channel as an{" "}
             <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-xs text-ink">unlisted</code>{" "}
             video.
+          </p>
+        </section>
+
+        <section className="space-y-2">
+          <h2 className="text-base font-semibold text-ink">
+            Automatic clips for linked game tags
+          </h2>
+          <p>
+            Once an arcade admin links your AMPass or game tag to your account for that arcade,
+            songs you play on that arcade&apos;s cabs (unless an admin turns automatic clips off on
+            a cab) are saved automatically as private clips visible only to you and deleted after
+            24 hours. There is no player setting to turn automatic clips off. You can delete
+            individual clips at any time, and you can ask an arcade admin to unlink your tag to
+            stop future automatic clips.
           </p>
         </section>
 
@@ -65,7 +79,7 @@ function PrivacyPage() {
                 ):
               </strong>{" "}
               Requested only if you explicitly click{" "}
-              <strong className="font-semibold text-ink">Connect YouTube to Upload</strong>.
+              <strong className="font-semibold text-ink">Connect YouTube</strong>.
               Timeline scrubbing, private clip preview, and MP4 downloads work without granting
               YouTube access. Connections are stored strictly per arcade and decoupled from your
               Stream Cab sign-in, so you can connect a personal channel or a YouTube Brand Account

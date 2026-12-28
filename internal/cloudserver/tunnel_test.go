@@ -369,6 +369,90 @@ func TestTunnelLiveHLSAndClipStreamingEndToEnd(t *testing.T) {
 		t.Fatalf("clip range GET = (%d, %q), want (206, %q)", rangeResp.StatusCode, gotRange, clipBytes[5:15])
 	}
 
+	// 4b. Clip thumbnail endpoint: auth checks, content type, cache header, and /me thumbnail_url.
+	thumbBytes := []byte("fake-jpeg-thumb-data")
+	if err := os.WriteFile(filepath.Join(clipsDir, "clip-tun-1.jpg"), thumbBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	thumbURL := e.ts.URL + "/api/arcades/club-piu/clips/clip-tun-1/thumbnail"
+	thumbResp, err := e.ownerCl.Get(thumbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotThumb, _ := io.ReadAll(thumbResp.Body)
+	_ = thumbResp.Body.Close()
+	if thumbResp.StatusCode != http.StatusOK || !bytes.Equal(gotThumb, thumbBytes) {
+		t.Fatalf("thumbnail GET = (%d, %q), want (200, %q)", thumbResp.StatusCode, gotThumb, thumbBytes)
+	}
+	if ct := thumbResp.Header.Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("thumbnail Content-Type = %q, want image/jpeg", ct)
+	}
+	if cc := thumbResp.Header.Get("Cache-Control"); cc != "private, max-age=86400" {
+		t.Fatalf("thumbnail Cache-Control = %q, want private, max-age=86400", cc)
+	}
+	// Other user gets 404.
+	otherResp, err := e.aliceCl.Get(thumbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = otherResp.Body.Close()
+	if otherResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("other user thumbnail status = %d, want 404", otherResp.StatusCode)
+	}
+	// Unauthenticated gets 401.
+	anonResp, err := http.Get(thumbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = anonResp.Body.Close()
+	if anonResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated thumbnail status = %d, want 401", anonResp.StatusCode)
+	}
+	// /me includes thumbnail_url for ready clips and omits it for non-ready clips.
+	if err := e.store.CreateClip(t.Context(), cloudstore.Clip{
+		ID:         "clip-queued-1",
+		ArcadeSlug: "club-piu",
+		CabID:      "piu-1",
+		UserSub:    "sub-owner-a",
+		Title:      "Queued",
+		Status:     cloudstore.ClipStatusQueued,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		ExpiresAt:  now.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	meResp, err := e.ownerCl.Get(e.ts.URL + "/api/arcades/club-piu/me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mePayload struct {
+		Clips []struct {
+			ID           string `json:"id"`
+			ThumbnailURL string `json:"thumbnail_url"`
+		} `json:"clips"`
+	}
+	if err := json.NewDecoder(meResp.Body).Decode(&mePayload); err != nil {
+		_ = meResp.Body.Close()
+		t.Fatalf("decode /me: %v", err)
+	}
+	_ = meResp.Body.Close()
+	wantThumbByID := map[string]string{
+		"clip-tun-1":    "/api/arcades/club-piu/clips/clip-tun-1/thumbnail",
+		"clip-queued-1": "",
+	}
+	for _, cl := range mePayload.Clips {
+		if want, ok := wantThumbByID[cl.ID]; ok {
+			if cl.ThumbnailURL != want {
+				t.Fatalf("/me clip %s thumbnail_url = %q, want %q", cl.ID, cl.ThumbnailURL, want)
+			}
+			delete(wantThumbByID, cl.ID)
+		}
+	}
+	if len(wantThumbByID) != 0 {
+		t.Fatalf("missing clips in /me response: %+v", wantThumbByID)
+	}
+
 	// 5. Uncached clip returns 503 when cab tunnel is offline.
 	cancel()
 	<-done

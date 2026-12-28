@@ -1857,10 +1857,10 @@ export function AdminView({
                           />
                           <span className="min-w-0 text-xs">
                             <span className="block font-medium text-ink">
-                              Allow player auto-save on this cab
+                              Save clips automatically on this cab
                             </span>
                             <span className="mt-0.5 block text-[11px] text-subtle">
-                              Approved players with a linked game tag can opt in to automatically save 1 clip per song (24h retention) after each recording chunk finishes.
+                              Players with a linked game tag automatically get 1 private clip per song (deleted after 24 hours) after each recording chunk finishes.
                             </span>
                           </span>
                         </label>

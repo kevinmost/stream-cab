@@ -157,10 +157,10 @@ def record_flow_1_dvr_scrub_extract(browser, binary_path: Path, tmp_dir: Path) -
     vid_dir = tmp_dir / "flow1"
     vid_dir.mkdir(parents=True, exist_ok=True)
     try:
-        # First create an authenticated storage state before recording starts so the clip opens right on the DVR UI.
+        # First create an authenticated storage state before recording starts.
         auth_ctx = browser.new_context(viewport=VIEWPORT)
         auth_page = sign_in_context(auth_ctx, base_url, "owner", "/a/neon-arcade")
-        auth_page.wait_for_selector("text=PIU Phoenix Cab", timeout=10000)
+        auth_page.wait_for_selector("text=Live view", timeout=10000)
         state_path = tmp_dir / "owner_state.json"
         auth_ctx.storage_state(path=str(state_path))
         auth_ctx.close()
@@ -174,6 +174,9 @@ def record_flow_1_dvr_scrub_extract(browser, binary_path: Path, tmp_dir: Path) -
         page = ctx.new_page()
         page.add_init_script(CURSOR_INIT_JS)
         page.goto(f"{base_url}/a/neon-arcade", wait_until="networkidle")
+        live_toggle = page.get_by_role("button", name="Live view")
+        live_toggle.wait_for(timeout=10000)
+        smooth_click(page, live_toggle, pause_after=0.6)
         page.wait_for_selector("text=Extract Clip", timeout=10000)
         time.sleep(0.9)
 
@@ -204,9 +207,7 @@ def record_flow_1_dvr_scrub_extract(browser, binary_path: Path, tmp_dir: Path) -
         extract_btn = page.get_by_role("button", name="Extract Clip")
         smooth_click(page, extract_btn, pause_after=0.4)
 
-        # Scroll down to Your Clips and watch live progress finish to Ready.
-        clips_heading = page.locator("text=Your Clips").first
-        clips_heading.scroll_into_view_if_needed()
+        # Extracting auto-scrolls to Clips; wait for simulated daemon to finish to Ready.
         page.wait_for_selector("text=Beethoven Virus S18 - Stage Pass", timeout=10000)
         # Wait for simulated daemon to finish extracting + uploading to Ready (~2.5s).
         time.sleep(3.2)
@@ -227,7 +228,7 @@ def record_flow_2_clip_upload_archive(browser, binary_path: Path, tmp_dir: Path)
     try:
         auth_ctx = browser.new_context(viewport=VIEWPORT)
         auth_page = sign_in_context(auth_ctx, base_url, "owner", "/a/neon-arcade")
-        auth_page.wait_for_selector("text=Your Clips", timeout=10000)
+        auth_page.wait_for_selector("text=Clips", timeout=10000)
         state_path = tmp_dir / "owner_state2.json"
         auth_ctx.storage_state(path=str(state_path))
         auth_ctx.close()
@@ -241,36 +242,36 @@ def record_flow_2_clip_upload_archive(browser, binary_path: Path, tmp_dir: Path)
         page = ctx.new_page()
         page.add_init_script(CURSOR_INIT_JS)
         page.goto(f"{base_url}/a/neon-arcade", wait_until="networkidle")
-        page.wait_for_selector("text=Your Clips", timeout=10000)
-
-        # Scroll right to Your Clips so the clip player is front and center.
-        page.locator("text=Your Clips").first.scroll_into_view_if_needed()
+        page.wait_for_selector("text=Clips", timeout=10000)
         time.sleep(0.8)
 
-        # Click the clip video player to play briefly.
+        # Tap the clip thumbnail to mount the player and play briefly.
+        thumb_btn = page.locator("button[aria-label^='Play ']").first
+        smooth_click(page, thumb_btn, pause_after=1.4)
         video_el = page.locator("video").first
-        smooth_click(page, video_el, pause_after=1.4)
         smooth_click(page, video_el, pause_after=0.4)
 
-        # Click Upload to YouTube on the ready clip.
-        upload_btn = page.get_by_role("button", name="Upload to YouTube").first
+        # Click YouTube on the ready clip.
+        upload_btn = page.get_by_role("button", name="YouTube", exact=True).first
         smooth_click(page, upload_btn, pause_after=0.5)
 
-        # Scroll to Your YouTube Uploads and watch live progress bar finish to Unlisted ✓.
-        uploads_heading = page.locator("text=Your YouTube Uploads").first
-        uploads_heading.scroll_into_view_if_needed()
+        # Wait for simulated upload to finish, then open the account menu to archive past uploads.
         time.sleep(3.4)
+        account_btn = page.get_by_role("button", name="Account menu")
+        smooth_click(page, account_btn, pause_after=0.5)
+        past_uploads_toggle = page.locator("button:has-text('Past uploads (')").first
+        smooth_click(page, past_uploads_toggle, pause_after=0.6)
 
         # Click Archive on one completed video.
         archive_btn = page.get_by_role("button", name="Archive", exact=True).first
         smooth_click(page, archive_btn, pause_after=0.7)
 
-        # Click Archive All to archive the rest cleanly.
-        archive_all = page.get_by_role("button", name="Archive All", exact=True)
+        # Click Archive all to archive the rest cleanly.
+        archive_all = page.get_by_role("button", name="Archive all", exact=True)
         if archive_all.count() > 0:
             smooth_click(page, archive_all, pause_after=0.7)
 
-        # Expand the collapsible Archived (3) section.
+        # Expand the collapsible Archived section.
         archived_toggle = page.locator("button:has-text('Archived (')").first
         smooth_click(page, archived_toggle, pause_after=1.2)
 
