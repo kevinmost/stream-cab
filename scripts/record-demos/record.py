@@ -255,11 +255,9 @@ def record_flow_2_clip_upload_archive(browser, binary_path: Path, tmp_dir: Path)
         upload_btn = page.get_by_role("button", name="YouTube", exact=True).first
         smooth_click(page, upload_btn, pause_after=0.5)
 
-        # Wait for simulated upload to finish, then open the account menu to archive past uploads.
+        # Wait for simulated upload to finish, then open Past uploads to archive them.
         time.sleep(3.4)
-        account_btn = page.get_by_role("button", name="Account menu")
-        smooth_click(page, account_btn, pause_after=0.5)
-        past_uploads_toggle = page.locator("button:has-text('Past uploads (')").first
+        past_uploads_toggle = page.get_by_role("button", name="Past uploads")
         smooth_click(page, past_uploads_toggle, pause_after=0.6)
 
         # Click Archive on one completed video.

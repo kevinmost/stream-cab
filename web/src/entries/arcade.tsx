@@ -4,6 +4,7 @@ import { AccountMenu } from "../components/AccountMenu";
 import { AdminView } from "../components/AdminView";
 import { BrandHeader } from "../components/BrandHeader";
 import { isCabApproved } from "../components/CabAccessGate";
+import { PastUploads } from "../components/PastUploads";
 import { PlayerView } from "../components/PlayerView";
 import { APIError, createArcadeAPI } from "../lib/api";
 import {
@@ -440,64 +441,52 @@ function ArcadeApp() {
   const isPlayerMode = cfg.mode === "player";
   const isViewingAdmin = isAdminMode || (showingAdmin && canAccessAdmin);
 
-  const adminMenuAction = canAccessAdmin
-    ? isPlayerMode
-      ? ({ kind: "link", label: "Manage cabs", href: adminLink } as const)
-      : isAdminMode
-        ? ({ kind: "link", label: "Player view", href: playerLink } as const)
-        : ({
-            kind: "button",
-            label: showingAdmin ? "Back to clips" : "Manage cabs",
-            onClick: () => setShowingAdmin((prev) => !prev),
-          } as const)
-    : undefined;
+  const navButtonClass =
+    "inline-flex min-h-11 items-center rounded-xl border border-border bg-surface px-3.5 text-sm font-medium text-ink transition hover:border-border-strong hover:bg-elevated";
+  const adminToggle = !canAccessAdmin ? null : isPlayerMode || isAdminMode ? (
+    <a href={isAdminMode ? playerLink : adminLink} className={navButtonClass}>
+      {isAdminMode ? "Player view" : "Admin"}
+    </a>
+  ) : (
+    <button
+      type="button"
+      onClick={() => setShowingAdmin((prev) => !prev)}
+      className={navButtonClass}
+    >
+      {showingAdmin ? "Player view" : "Admin"}
+    </button>
+  );
 
   const headerSubtitle = isAdminMode ? "Admin console" : "";
   const headerAction =
     authenticated && user ? (
-      <AccountMenu
-        displayName={sessionDisplayName}
-        onSaveDisplayName={handleSaveDisplayName}
-        isAdminView={isViewingAdmin}
-        gameTags={user.game_tags}
-        supportedGames={supportedGames}
-        youtubeConnected={user.youtube_connected}
-        needsReconnect={user.needs_reconnect}
-        connectHref={connectHref}
-        disconnectingYT={disconnectingYT}
-        onDisconnectYouTube={() => void handleDisconnectYouTube()}
-        jobs={jobs}
-        retryingJobIDs={retryingJobIDs}
-        archivingJobIDs={archivingJobIDs}
-        archivingAllJobs={archivingAllJobs}
-        onRetryJob={(id) => void handleRetryJob(id)}
-        onSetJobArchived={(id, archived) => void handleSetJobArchived(id, archived)}
-        onArchiveAllJobs={() => void handleArchiveAllJobs()}
-        switchArcadeHref={isAdminMode ? "/admin" : "/"}
-        switchArcadeLabel={isAdminMode ? "All arcades" : "Switch arcade"}
-        adminAction={adminMenuAction}
-        signingOut={signingOut}
-        onSignOut={() => void handleSignOut()}
-      />
-    ) : isPlayerMode ? (
-      <a
-        href="/"
-        className="inline-flex min-h-11 items-center rounded-xl border border-border bg-surface px-3.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
-      >
-        Switch arcade
-      </a>
-    ) : isAdminMode ? (
-      <a
-        href="/admin"
-        className="inline-flex min-h-11 items-center rounded-xl border border-border bg-surface px-3.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
-      >
-        All arcades
-      </a>
+      <div className="flex items-center gap-2.5">
+        {adminToggle}
+        <AccountMenu
+          displayName={sessionDisplayName}
+          onSaveDisplayName={handleSaveDisplayName}
+          isAdminView={isViewingAdmin}
+          gameTags={user.game_tags}
+          supportedGames={supportedGames}
+          youtubeConnected={user.youtube_connected}
+          needsReconnect={user.needs_reconnect}
+          connectHref={connectHref}
+          disconnectingYT={disconnectingYT}
+          onDisconnectYouTube={() => void handleDisconnectYouTube()}
+          signingOut={signingOut}
+          onSignOut={() => void handleSignOut()}
+        />
+      </div>
     ) : null;
 
   return (
     <main className="mx-auto max-w-4xl px-4 py-5 sm:px-6 sm:py-8">
-      <BrandHeader title={arcadeName} subtitle={headerSubtitle} action={headerAction} />
+      <BrandHeader
+        title={arcadeName}
+        subtitle={headerSubtitle}
+        href={isAdminMode ? "/admin" : "/"}
+        action={headerAction}
+      />
 
       {alertMsg ? (
         <div
@@ -624,6 +613,19 @@ function ArcadeApp() {
           onAlert={setAlertMsg}
         />
       )}
+
+      {authenticated && user && !isViewingAdmin ? (
+        <PastUploads
+          jobs={jobs}
+          connectHref={connectHref}
+          retryingJobIDs={retryingJobIDs}
+          archivingJobIDs={archivingJobIDs}
+          archivingAllJobs={archivingAllJobs}
+          onRetryJob={(id) => void handleRetryJob(id)}
+          onSetJobArchived={(id, archived) => void handleSetJobArchived(id, archived)}
+          onArchiveAllJobs={() => void handleArchiveAllJobs()}
+        />
+      ) : null}
 
       <footer className="mt-10 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 border-t border-border/60 pt-4 text-center text-xs text-subtle">
         <a href="/privacy" className="transition hover:text-muted hover:underline">
