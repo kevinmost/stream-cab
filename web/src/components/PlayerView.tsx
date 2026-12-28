@@ -353,7 +353,6 @@ export function PlayerView({
 
       <LiveView
         api={api}
-        slug={slug}
         timezone={timezone}
         arcadeDisplayName={arcadeDisplayName}
         cabs={cabs}

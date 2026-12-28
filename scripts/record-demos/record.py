@@ -174,7 +174,7 @@ def record_flow_1_dvr_scrub_extract(browser, binary_path: Path, tmp_dir: Path) -
         page = ctx.new_page()
         page.add_init_script(CURSOR_INIT_JS)
         page.goto(f"{base_url}/a/neon-arcade", wait_until="networkidle")
-        live_toggle = page.get_by_role("button", name="Live view")
+        live_toggle = page.get_by_role("button", name="PIU Phoenix Cab")
         live_toggle.wait_for(timeout=10000)
         smooth_click(page, live_toggle, pause_after=0.6)
         page.wait_for_selector("text=Extract Clip", timeout=10000)
