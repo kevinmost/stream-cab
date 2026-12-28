@@ -30,6 +30,10 @@ const (
 	stageAbsentBeforeEnd = 2 * time.Second
 	// songOutcomeWait is how long after STAGE disappears to wait for a result or fail screen.
 	songOutcomeWait = 30 * time.Second
+	// demoGrace is how long after a DEMO PLAY sighting everything is still part of the demo,
+	// because arrows and white flashes in the song's video can hide the words.
+	// Starting a real song takes longer than this.
+	demoGrace = 10 * time.Second
 	// minEndedEarlyPlay drops songs that were cut off after less play time than this.
 	minEndedEarlyPlay = 15 * time.Second
 	// preSongInfoWindow is how recent Song Select data and AMPass tags must be when STAGE appears.
@@ -85,6 +89,14 @@ func (t *AnnotationTracker) recordScreenLocked(now time.Time, screen Screen) boo
 	}
 	t.lastObservedAt = now
 
+	if screen == ScreenDemo {
+		t.lastDemoAt = now
+		return t.dropDemoSongLocked(now)
+	}
+	if t.inDemoLocked(now) {
+		return false
+	}
+
 	changed := false
 	if t.open != nil {
 		wait := songOutcomeWait
@@ -109,6 +121,27 @@ func (t *AnnotationTracker) recordScreenLocked(now time.Time, screen Screen) boo
 		}
 	}
 	return changed
+}
+
+// inDemoLocked reports whether now is during or just after a demo.
+func (t *AnnotationTracker) inDemoLocked(now time.Time) bool {
+	return !t.lastDemoAt.IsZero() && !now.Before(t.lastDemoAt) && now.Sub(t.lastDemoAt) <= demoGrace
+}
+
+// dropDemoSongLocked discards STAGE sightings that turned out to be a demo. A song whose STAGE
+// was gone before the demo began was real, so it is closed instead. It returns true if a song
+// was published.
+func (t *AnnotationTracker) dropDemoSongLocked(now time.Time) bool {
+	t.pendingStageAt = time.Time{}
+	if t.open == nil {
+		return false
+	}
+	if now.Sub(t.open.LastStage) > stageResumeGrace {
+		return t.endOpenSongEarlyLocked()
+	}
+	t.open = nil
+	t.saveLocked()
+	return false
 }
 
 func (t *AnnotationTracker) recordStageLocked(now time.Time) bool {

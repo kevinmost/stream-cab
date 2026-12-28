@@ -239,3 +239,39 @@ func TestStageTrackingPassAndFailFromPlates(t *testing.T) {
 		t.Fatalf("got %+v", p)
 	}
 }
+
+func TestStageTrackingIgnoresDemo(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	// STAGE is seen before and between DEMO PLAY sightings, and results may follow.
+	feed(tr, 0, 2, ScreenStage)
+	feed(tr, 3, 30, ScreenDemo)
+	feed(tr, 31, 36, ScreenStage)
+	feed(tr, 37, 60, ScreenDemo)
+	feed(tr, 61, 63, ScreenStage)
+	feed(tr, 64, 66, ScreenResult)
+	if tr.RecordFrame(at(66), resultFrame) {
+		t.Error("demo result changed the annotations")
+	}
+	feed(tr, 67, 120, ScreenUnknown)
+	wantSongs(t, tr, 0)
+	if spans := tr.Snapshot(); len(spans) != 0 {
+		t.Errorf("got spans %+v", spans)
+	}
+
+	// The next real song is tracked as usual.
+	feedSelect(tr, 121, 140)
+	feed(tr, 145, 260, ScreenStage)
+	feed(tr, 263, 270, ScreenFail)
+	if s := wantSongs(t, tr, 1)[0]; s.Title != "Selected Song" {
+		t.Errorf("got %+v", s)
+	}
+}
+
+func TestStageTrackingKeepsRealSongBeforeDemo(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feedSelect(tr, 0, 30)
+	feed(tr, 40, 100, ScreenStage)
+	feed(tr, 101, 115, ScreenUnknown)
+	feed(tr, 116, 150, ScreenDemo)
+	wantRange(t, wantSongs(t, tr, 1)[0], at(40).Add(-songLeadIn), at(100), cloudstore.SongOutcomeEndedEarly)
+}

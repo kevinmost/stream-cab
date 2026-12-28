@@ -210,7 +210,7 @@ func (det piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, oc
 
 	res.Screen = det.Screen(frame)
 	isStageResult := res.Screen == ScreenResult ||
-		(res.Screen != ScreenStage && isStageResultMarker(texts[piuPhoenix2Regions.ResultMarker.Key]))
+		(res.Screen != ScreenStage && res.Screen != ScreenDemo && isStageResultMarker(texts[piuPhoenix2Regions.ResultMarker.Key]))
 	var stageDebugSpecs []RegionSpec
 	var stageTexts map[string]string
 	res.IsStageResult = isStageResult
