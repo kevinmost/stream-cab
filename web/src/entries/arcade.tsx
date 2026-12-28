@@ -4,12 +4,14 @@ import { AccountMenu } from "../components/AccountMenu";
 import { AdminView } from "../components/AdminView";
 import { BrandHeader } from "../components/BrandHeader";
 import { isCabApproved } from "../components/CabAccessGate";
+import { DemoBanner } from "../components/DemoBanner";
 import { PastUploads } from "../components/PastUploads";
 import { PlayerView } from "../components/PlayerView";
 import { APIError, createArcadeAPI } from "../lib/api";
 import {
   RECENT_ADMIN_KEY,
   RECENT_PLAYER_KEY,
+  YOUTUBE_DEMO_HINT,
   arcadeLoginURL,
   parseHubPageConfig,
   upsertRecentArcade,
@@ -75,15 +77,30 @@ function GoogleIcon() {
   );
 }
 
-function ArcadeApp() {
+function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
   const cfg = useMemo(() => parseHubPageConfig(), []);
   const slug = cfg.slug;
   const api = useMemo(() => createArcadeAPI(slug), [slug]);
   const returnTo = useMemo(() => window.location.pathname || `/a/${slug}`, [slug]);
-  const authHref = useMemo(() => arcadeLoginURL(slug, returnTo, "signin"), [returnTo, slug]);
+  const authHref = useMemo(
+    () => (cfg.demo ? "?demo_signin=1" : arcadeLoginURL(slug, returnTo, "signin")),
+    [cfg.demo, returnTo, slug],
+  );
   const connectHref = useMemo(
     () => arcadeLoginURL(slug, returnTo, "youtube"),
     [returnTo, slug],
+  );
+  const youtubeDisabledHint = cfg.demo ? YOUTUBE_DEMO_HINT : undefined;
+  const rememberArcade = useCallback(
+    (name: string) => {
+      if (cfg.demo) return;
+      upsertRecentArcade(cfg.mode === "admin" ? RECENT_ADMIN_KEY : RECENT_PLAYER_KEY, {
+        slug,
+        name,
+        lastVisited: Date.now(),
+      });
+    },
+    [cfg.demo, cfg.mode, slug],
   );
   const adminLink = slug ? `/admin/${encodeURIComponent(slug)}` : "/admin";
   const playerLink = slug ? `/a/${encodeURIComponent(slug)}` : "/";
@@ -157,11 +174,7 @@ function ArcadeApp() {
       if (slug) {
         document.title =
           cfg.mode === "admin" ? `${nextName} Admin — Stream Cab` : `${nextName} — Stream Cab`;
-        upsertRecentArcade(cfg.mode === "admin" ? RECENT_ADMIN_KEY : RECENT_PLAYER_KEY, {
-          slug,
-          name: nextName,
-          lastVisited: Date.now(),
-        });
+        rememberArcade(nextName);
       }
 
       if (isInitial) {
@@ -176,7 +189,7 @@ function ArcadeApp() {
         }
       }
     },
-    [api, cfg.mode, cfg.name, cfg.slug, slug],
+    [api, cfg.mode, cfg.name, cfg.slug, rememberArcade, slug],
   );
 
   // One-time startup: persist recent arcade, read auth errors, load session.
@@ -188,11 +201,7 @@ function ArcadeApp() {
     if (slug) {
       document.title =
         cfg.mode === "admin" ? `${initialName} Admin — Stream Cab` : `${initialName} — Stream Cab`;
-      upsertRecentArcade(cfg.mode === "admin" ? RECENT_ADMIN_KEY : RECENT_PLAYER_KEY, {
-        slug,
-        name: initialName,
-        lastVisited: Date.now(),
-      });
+      rememberArcade(initialName);
     }
 
     const run = async () => {
@@ -230,7 +239,7 @@ function ArcadeApp() {
     };
 
     void run();
-  }, [cfg.mode, cfg.name, cfg.slug, refreshMe, slug]);
+  }, [cfg.mode, cfg.name, cfg.slug, refreshMe, rememberArcade, slug]);
 
   // Poll /me every 3s while active/pending, or every 15s while approved so new auto-saved clips appear.
   const hasFastPoll = hasActiveClips(clips) || hasActiveJobs(jobs) || hasPendingMembership(cabs);
@@ -427,14 +436,10 @@ function ArcadeApp() {
       if (slug) {
         document.title =
           cfg.mode === "admin" ? `${name} Admin — Stream Cab` : `${name} — Stream Cab`;
-        upsertRecentArcade(cfg.mode === "admin" ? RECENT_ADMIN_KEY : RECENT_PLAYER_KEY, {
-          slug,
-          name,
-          lastVisited: Date.now(),
-        });
+        rememberArcade(name);
       }
     },
-    [cfg.mode, slug],
+    [cfg.mode, rememberArcade, slug],
   );
 
   const isAdminMode = cfg.mode === "admin";
@@ -471,6 +476,7 @@ function ArcadeApp() {
           youtubeConnected={user.youtube_connected}
           needsReconnect={user.needs_reconnect}
           connectHref={connectHref}
+          youtubeDisabledHint={youtubeDisabledHint}
           disconnectingYT={disconnectingYT}
           onDisconnectYouTube={() => void handleDisconnectYouTube()}
           signingOut={signingOut}
@@ -481,6 +487,8 @@ function ArcadeApp() {
 
   return (
     <main className="mx-auto max-w-4xl px-4 py-5 sm:px-6 sm:py-8">
+      {onResetDemo ? <DemoBanner isAdmin={isAdminMode} onReset={onResetDemo} /> : null}
+
       <BrandHeader
         title={arcadeName}
         subtitle={headerSubtitle}
@@ -603,6 +611,7 @@ function ArcadeApp() {
           youtubeConnected={user.youtube_connected}
           needsReconnect={user.needs_reconnect}
           gameTags={user.game_tags}
+          youtubeDisabledHint={youtubeDisabledHint}
           retryingJobIDs={retryingJobIDs}
           onRetryJob={(id) => void handleRetryJob(id)}
           onClipsUpdated={handleClipsUpdated}
@@ -646,11 +655,16 @@ function ArcadeApp() {
   );
 }
 
-const rootEl = document.getElementById("root");
-if (rootEl) {
-  createRoot(rootEl).render(
+async function start(el: HTMLElement) {
+  const cfg = parseHubPageConfig();
+  // Loaded only here, so that real arcades never download the demo.
+  const onResetDemo = cfg.demo ? (await import("../demo/install")).installDemo(cfg) : undefined;
+  createRoot(el).render(
     <StrictMode>
-      <ArcadeApp />
+      <ArcadeApp onResetDemo={onResetDemo} />
     </StrictMode>,
   );
 }
+
+const rootEl = document.getElementById("root");
+if (rootEl) void start(rootEl);

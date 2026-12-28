@@ -58,6 +58,9 @@ export function songClipTitle(
   return [name, title, stats].filter(Boolean).join(" ");
 }
 
+/** Shown on YouTube buttons in the demo, where they do nothing. */
+export const YOUTUBE_DEMO_HINT = "Available in non-demo mode";
+
 export function trimTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
 }
@@ -72,6 +75,8 @@ export function parseHubPageConfig(): HubPageConfig {
     slug: "",
     name: "",
     mode: "",
+    demo: false,
+    demo_available: false,
   };
   const scriptEl = document.getElementById("stream-cab-config");
   if (!scriptEl) return fallback;
@@ -97,6 +102,8 @@ export function parseHubPageConfig(): HubPageConfig {
       slug: String(parsed.slug || "").trim(),
       name: String(parsed.name || "").trim(),
       mode,
+      demo: parsed.demo === true,
+      demo_available: parsed.demo_available === true,
     };
   } catch {
     return fallback;

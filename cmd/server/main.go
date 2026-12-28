@@ -17,6 +17,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/cloudserver"
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/demo"
 	"github.com/kevinmost/stream-cab/internal/logging"
 )
 
@@ -123,6 +124,21 @@ func main() {
 
 	if _, _, err := srv.EnsureBootstrapSuperAdminInvite(ctx); err != nil {
 		logger.Error("Failed to ensure bootstrap super-admin invite", "err", err)
+	}
+
+	demoSource := demo.Source{
+		Dir:      strings.TrimSpace(os.Getenv("DEMO_ASSETS_DIR")),
+		URL:      strings.TrimSpace(os.Getenv("DEMO_ASSETS_URL")),
+		SHA256:   strings.TrimSpace(os.Getenv("DEMO_ASSETS_SHA256")),
+		CacheDir: filepath.Join(dataDir, "demo"),
+	}
+	if demoSource.Enabled() {
+		go func() {
+			if bundle, ok := demoSource.OpenWithRetry(ctx, logger); ok {
+				srv.EnableDemo(bundle)
+				logger.Info("Public demo is ready", "rev", bundle.Rev, "loop", bundle.LoopDuration().String())
+			}
+		}()
 	}
 
 	httpSrv := &http.Server{

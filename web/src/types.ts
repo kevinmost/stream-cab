@@ -9,6 +9,10 @@ export interface HubPageConfig {
   slug: string;
   name: string;
   mode: ArcadeMode;
+  /** This page is the public demo. */
+  demo: boolean;
+  /** The server offers the public demo. */
+  demo_available: boolean;
 }
 
 export interface RecentArcade {

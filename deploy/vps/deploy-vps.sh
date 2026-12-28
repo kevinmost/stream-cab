@@ -230,6 +230,9 @@ ENV_CONTENT="$(
   env_line CONTACT_EMAIL "${HUB_CONTACT_EMAIL}"
   env_line GOOGLE_CLIENT_ID "${HUB_GOOGLE_CLIENT_ID}"
   env_line GOOGLE_CLIENT_SECRET "${HUB_GOOGLE_CLIENT_SECRET}"
+  # The public demo at /a/demo stays off unless both are set.
+  [[ -z "${HUB_DEMO_ASSETS_URL:-}" ]] || env_line DEMO_ASSETS_URL "${HUB_DEMO_ASSETS_URL}"
+  [[ -z "${HUB_DEMO_ASSETS_SHA256:-}" ]] || env_line DEMO_ASSETS_SHA256 "${HUB_DEMO_ASSETS_SHA256}"
 )"
 
 for tool in git ssh scp gcloud pnpm go curl; do

@@ -116,6 +116,7 @@ stream-cab/
 │   ├── webui/              # go:embed wrapper for Vite output in internal/webui/dist/
 │   ├── cloudstore/         # Firestore + SQLite stores
 │   ├── cloudserver/        # HTTP, openid/youtube OAuth, invites, HLS relay + LRU cache, clips, daemon API
+│   ├── demo/               # Loops recorded footage as a pretend live cab (public demo, docs/demo.md)
 │   ├── daemon/             # Outbound daemon sync, live HLS tailer, clip extraction & YT uploader
 │   ├── auth/               # Google OAuth2 (PKCE, state, openid + youtube.upload, token refresh)
 │   ├── crypto/             # AES-256-GCM encryption & token hashing

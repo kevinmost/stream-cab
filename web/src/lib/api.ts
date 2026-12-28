@@ -45,8 +45,17 @@ async function readError(resp: Response, fallback: string): Promise<APIError> {
   return new APIError(data.error || fallback, resp.status, data.error_code);
 }
 
+type Transport = (path: string, init: RequestInit) => Promise<Response>;
+
+let transport: Transport = (path, init) => fetch(path, init);
+
+/** Replaces the network for every API call. Only the demo does this. */
+export function setTransport(next: Transport): void {
+  transport = next;
+}
+
 async function fetchJSON<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const resp = await fetch(path, {
+  const resp = await transport(path, {
     ...init,
     credentials: "same-origin",
   });

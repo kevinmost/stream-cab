@@ -1,0 +1,1019 @@
+// Answers the arcade page's API calls inside the visitor's browser. The page itself is the real
+// one, so replies must look exactly like those of internal/cloudserver: contract.test.ts compares
+// them with replies recorded from the real server.
+
+import { formatResultShort, songClipTitle } from "../lib/hub";
+import type { ArcadeMode, TestDetectionResult } from "../types";
+import type { BuiltClip, ClipBuilder, ClipPiece } from "./clips";
+import {
+  type DemoFeed,
+  type DemoFootage,
+  type DemoSong,
+  type DemoStore,
+  newStore,
+  OWNER_SUB,
+  PLAYER_SUB,
+  type StoredCab,
+  type StoredClip,
+  type StoredCommand,
+  type StoredMember,
+  type StoreStorage,
+  subForMode,
+} from "./state";
+
+const FOOTAGE_MAX_AGE_MS = 2_000;
+const AUTO_APPROVE_MS = 10_000;
+const SPLIT_COOLDOWN_MS = 15_000;
+const RESTART_OFFLINE_MS = 12_000;
+const ROTATE_OFFLINE_MS = 20_000;
+const COMMAND_RUNNING_MS = 1_000;
+const COMMAND_DONE_MS = 2_500;
+const CLIP_QUEUED_MS = 1_500;
+const AUTO_SAVE_SETTLE_MS = 45_000;
+const CLIP_RETENTION_MS = 24 * 60 * 60_000;
+const INVITE_LIFETIME_MS = 14 * 24 * 60 * 60_000;
+const MAX_AUTO_SAVED = 50;
+const ZERO_TIME = "0001-01-01T00:00:00Z";
+const YOUTUBE_ERROR = "Available in non-demo mode";
+
+export interface DemoBackendOptions {
+  slug: string;
+  mode: ArcadeMode;
+  baseURL: string;
+  timezone: string;
+  storage: StoreStorage;
+  clips: ClipBuilder;
+  loadFootage: () => Promise<DemoFootage>;
+  loadDetection: (url: string) => Promise<string>;
+  clock?: () => number;
+}
+
+class HTTPError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
+interface Context {
+  footage: DemoFootage;
+  store: DemoStore;
+  now: number;
+  sub: string;
+}
+
+type Reply = { status?: number; body: unknown };
+type Body = Record<string, unknown>;
+
+const iso = (ms: number | undefined) => (ms ? new Date(ms).toISOString() : ZERO_TIME);
+const runes = (s: string) => [...s].length;
+const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+
+function newID(): string {
+  // crypto.randomUUID is missing on plain-HTTP pages.
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  const hex = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+function randomCode(length: number): string {
+  const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from(crypto.getRandomValues(new Uint8Array(length)), (x) => letters[x % letters.length]).join("");
+}
+
+const fakeToken = () => `demo-token-does-not-work-${randomCode(12).toLowerCase()}`;
+
+/** Like NormalizeGameTag in internal/gamedetect, minus the corrections for misread text. */
+export function normalizeTag(raw: string | undefined): string {
+  return (raw ?? "").toUpperCase().replace(/\s+/g, "");
+}
+
+export function tagsMatch(configured: string | undefined, detected: string | undefined): boolean {
+  const want = normalizeTag(configured);
+  const got = normalizeTag(detected);
+  if (!want || !got) return false;
+  return want === got || (!want.includes("#") && got.includes("#") && got.split("#")[0] === want);
+}
+
+function validTimezone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Formats like Go's "2006-01-02 3:04 PM". */
+function clipDate(ms: number, timeZone: string): string {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    })
+      .formatToParts(ms)
+      .map((p) => [p.type, p.value]),
+  );
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} ${parts.dayPeriod}`;
+}
+
+/** Like executeCommand in internal/daemon/daemon.go. */
+function detectionDetail(result: TestDetectionResult): string {
+  const tags = result.tags ?? [];
+  const players = (result.song?.players ?? [])
+    .map((p) => [p.chart, formatResultShort(p.score, p.plate)].filter(Boolean).join(" "))
+    .filter(Boolean)
+    .join(" / ");
+  const title = result.song?.title ?? "";
+  const song = title && players ? `${title} (${players})` : title || players;
+  if (tags.length === 0) return song ? `Detected song: ${song}` : "No AMPass tags detected on the current frame.";
+  return `Detected: ${tags.join(", ")}${song ? ` · Song: ${song}` : ""}`;
+}
+
+function checkName(raw: unknown): string {
+  const name = str(raw);
+  if (runes(name) < 1 || runes(name) > 40) {
+    throw new HTTPError(400, "Display name must be between 1 and 40 characters.");
+  }
+  return name;
+}
+
+/** Picks the whole segments that cover a range. Clips can only start and end between segments. */
+export function piecesForRange(
+  feedID: string,
+  feed: DemoFeed,
+  start: number,
+  end: number,
+): { pieces: ClipPiece[]; start: number; end: number } | null {
+  const pieces: ClipPiece[] = [];
+  let from = 0;
+  let to = 0;
+  for (const gen of feed.hls_generations) {
+    let at = Date.parse(gen.start_time);
+    let piece: ClipPiece | null = null;
+    gen.durations_ms.forEach((ms, i) => {
+      if (at + ms > start && at < end) {
+        if (!piece) {
+          piece = { feed: feedID, generation: gen.id, first: gen.first_seq + i, count: 0 };
+          pieces.push(piece);
+        }
+        if (pieces.length === 1 && piece.count === 0) from = at;
+        piece.count++;
+        to = at + ms;
+      }
+      at += ms;
+    });
+  }
+  return pieces.length > 0 ? { pieces, start: from, end: to } : null;
+}
+
+export class DemoBackend {
+  private readonly opts: DemoBackendOptions;
+  private readonly clock: () => number;
+  private footage: { at: number; value: Promise<DemoFootage> } | null = null;
+  /** How far the server's clock is ahead of this one. */
+  private skew = 0;
+
+  constructor(opts: DemoBackendOptions) {
+    this.opts = opts;
+    this.clock = opts.clock ?? Date.now;
+  }
+
+  /** Has the same signature as fetch, for the calls that the API client makes. */
+  async fetch(path: string, init: RequestInit = {}): Promise<Response> {
+    let reply: Reply;
+    try {
+      reply = await this.handle(init.method ?? "GET", path, init.body);
+    } catch (err) {
+      if (!(err instanceof HTTPError)) console.error("Demo request failed", path, err);
+      const known = err instanceof HTTPError ? err : new HTTPError(503, "The demo is not available right now.");
+      reply = {
+        status: known.status,
+        body: { error: known.message, ...(known.code ? { error_code: known.code } : {}) },
+      };
+    }
+    return new Response(JSON.stringify(reply.body), {
+      status: reply.status ?? 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  signIn(): void {
+    const store = this.opts.storage.load();
+    if (!store) return;
+    store.signedOut[subForMode(this.opts.mode)] = false;
+    this.opts.storage.save(store);
+  }
+
+  reset(): void {
+    for (const clip of this.opts.storage.load()?.clips ?? []) this.opts.clips.forget(clip.id);
+    this.opts.storage.clear();
+  }
+
+  private loadFootage(): Promise<DemoFootage> {
+    const at = this.clock();
+    if (!this.footage || at - this.footage.at > FOOTAGE_MAX_AGE_MS || at < this.footage.at) {
+      const value = this.opts.loadFootage().then((footage) => {
+        this.skew = Date.parse(footage.now) - this.clock();
+        return footage;
+      });
+      const entry = { at, value };
+      value.catch(() => {
+        if (this.footage === entry) this.footage = null;
+      });
+      this.footage = entry;
+    }
+    return this.footage.value;
+  }
+
+  private async handle(method: string, path: string, rawBody: unknown): Promise<Reply> {
+    const footage = await this.loadFootage();
+    const now = this.clock() + this.skew;
+    // Read the visitor's changes on every call: another demo page in this tab may have made some.
+    let store = this.opts.storage.load();
+    if (!store || store.rev !== footage.rev) store = newStore(footage, now, this.opts.timezone);
+    const ctx: Context = { footage, store, now, sub: subForMode(this.opts.mode) };
+    this.advance(ctx);
+
+    let body: Body = {};
+    if (typeof rawBody === "string" && rawBody) {
+      try {
+        body = JSON.parse(rawBody) as Body;
+      } catch {
+        throw new HTTPError(400, "Invalid JSON body.");
+      }
+    }
+    // Nothing below waits before the store is saved, so calls cannot overwrite each other's changes.
+    let reply: Reply | Promise<Reply>;
+    try {
+      reply = this.route(ctx, method, path, body);
+    } finally {
+      this.opts.storage.save(store);
+    }
+    return reply;
+  }
+
+  private route(ctx: Context, method: string, path: string, body: Body): Reply | Promise<Reply> {
+    const { store, sub } = ctx;
+    if (method === "POST" && path === "/auth/logout") {
+      store.signedOut[sub] = true;
+      return { body: { ok: true } };
+    }
+    const base = `/api/arcades/${encodeURIComponent(this.opts.slug)}/`;
+    if (!path.startsWith(base)) throw new HTTPError(404, "Not found.");
+    const parts = path.slice(base.length).split("/").map(decodeURIComponent);
+    const [p0, p1, p2, p3, p4] = parts;
+    const route = `${method} ${parts.length}:${p0}`;
+
+    if (route === "GET 1:me") return { body: this.me(ctx) };
+    if (store.signedOut[sub]) throw new HTTPError(401, "Please sign in with Google first.");
+
+    switch (route) {
+      case "PUT 1:profile": {
+        const name = checkName(body.display_name);
+        this.setName(store, sub, name);
+        return { body: { display_name: name } };
+      }
+      case "DELETE 1:youtube":
+        throw new HTTPError(403, YOUTUBE_ERROR);
+      case "GET 2:commands":
+        return this.command(ctx, p1);
+      case "DELETE 2:clips": {
+        const at = store.clips.findIndex((c) => c.id === p1 && c.sub === sub);
+        if (at < 0) throw new HTTPError(404, "Clip not found.");
+        store.clips.splice(at, 1);
+        this.opts.clips.forget(p1);
+        return { body: { ok: true } };
+      }
+      case "POST 3:clips":
+        if (p2 === "upload") throw new HTTPError(403, YOUTUBE_ERROR);
+        break;
+      case "POST 2:jobs":
+        if (p1 === "archive-all") return { body: { archived_count: 0 } };
+        break;
+      case "POST 3:jobs":
+        throw new HTTPError(404, "Upload job not found.");
+    }
+    if (p0 === "cabs") {
+      const cab = store.cabs.find((c) => c.id === p1);
+      if (!cab) throw new HTTPError(404, "Cab not found.");
+      const action = `${method} ${parts.slice(2).join("/")}`;
+      if (action === "POST join") return this.join(ctx, cab, body);
+      this.requireAccess(ctx, cab);
+      if (action === "GET dvr/timeline") return { body: this.timeline(ctx, cab) };
+      if (action === "POST dvr/split") return this.split(ctx, cab);
+      if (action === "POST clips") return this.createClip(ctx, cab, body);
+    }
+    if (p0 === "admin") {
+      if (!this.isAdmin(store, sub)) throw new HTTPError(403, "Arcade admin access required.");
+      const collection = `${method} ${parts.length - 1}:${p1}`;
+      switch (collection) {
+        case "GET 1:overview":
+          return { body: this.overview(ctx) };
+        case "PUT 1:settings":
+          return this.updateSettings(ctx, body);
+        case "POST 1:coadmin-invites":
+          return this.createInvite(ctx, body);
+        case "DELETE 2:coadmin-invites": {
+          const at = store.invites.findIndex((i) => i.code === p2.toUpperCase());
+          if (at < 0) throw new HTTPError(404, "Invite code not found.");
+          store.invites.splice(at, 1);
+          return { body: { ok: true } };
+        }
+        case "POST 1:admins": {
+          const target = str(body.user_sub);
+          if (!target) throw new HTTPError(400, "user_sub is required.");
+          if (target !== OWNER_SUB && !store.adminSubs.includes(target)) store.adminSubs.push(target);
+          return { body: { admin_users: this.adminUsers(store) } };
+        }
+        case "DELETE 2:admins":
+          if (p2 === OWNER_SUB) throw new HTTPError(400, "Cannot remove the arcade owner.");
+          store.adminSubs = store.adminSubs.filter((s) => s !== p2);
+          return { body: { admin_users: this.adminUsers(store) } };
+        case "PUT 1:game-tags":
+          return this.setGameTag(ctx, body);
+        case "POST 1:cabs":
+          return this.createCab(ctx, body);
+      }
+      if (p1 === "cabs") {
+        const cab = store.cabs.find((c) => c.id === p2);
+        if (!cab) throw new HTTPError(404, "Cab not found.");
+        switch (`${method} ${parts.length - 3}:${p3 ?? ""}`) {
+          case "PUT 0:":
+            return this.updateCab(ctx, cab, body);
+          case "DELETE 0:":
+            store.cabs = store.cabs.filter((c) => c !== cab);
+            return { body: { ok: true } };
+          case "POST 1:test-detection":
+            return this.testDetection(ctx, cab);
+          case "POST 1:restart":
+            return this.restart(ctx, cab);
+          case "POST 1:rotate-token":
+            // The cab needs the new token. Somebody typed it in on the imaginary PC.
+            this.goOffline(cab, ctx.now, ROTATE_OFFLINE_MS);
+            return { body: { cab_token: fakeToken() } };
+          case "PUT 2:members": {
+            const status = str(body.status).toLowerCase();
+            if (status !== "approved" && status !== "blocked") {
+              throw new HTTPError(400, "Status must be approved or blocked.");
+            }
+            const member = cab.members.find((m) => m.sub === p4);
+            if (!member) throw new HTTPError(404, "Member not found.");
+            member.status = status;
+            member.updatedAt = ctx.now;
+            delete member.approveAt;
+            return { body: { membership: this.memberView(store, cab, member) } };
+          }
+          case "DELETE 2:members": {
+            const at = cab.members.findIndex((m) => m.sub === p4);
+            if (at < 0) throw new HTTPError(404, "Member not found.");
+            cab.members.splice(at, 1);
+            return { body: { ok: true } };
+          }
+        }
+      }
+    }
+    throw new HTTPError(404, `The demo does not know ${method} ${path}.`);
+  }
+
+  // --- Things that happen by themselves ---
+
+  private advance(ctx: Context): void {
+    const { store, now } = ctx;
+    for (const cab of store.cabs) {
+      for (const m of cab.members) {
+        if (m.status === "pending" && m.approveAt && now >= m.approveAt) {
+          m.status = "approved";
+          m.updatedAt = m.approveAt;
+          delete m.approveAt;
+        }
+      }
+    }
+    for (const clip of store.clips.filter((c) => c.expiresAt <= now)) this.opts.clips.forget(clip.id);
+    store.clips = store.clips.filter((c) => c.expiresAt > now);
+    store.commands = store.commands.filter((c) => now - c.createdAt < 10 * 60_000);
+    for (const cab of store.cabs) this.autoSave(ctx, cab);
+  }
+
+  /** Like processAutoSaveSongs in internal/cloudserver/autosave.go. */
+  private autoSave({ footage, store, now }: Context, cab: StoredCab): void {
+    const feed = this.feed(footage, cab);
+    if (!feed || !cab.gameType || cab.autoSaveDisabled) return;
+    for (const sub of [PLAYER_SUB, OWNER_SUB]) {
+      const profile = store.profiles.find((p) => p.sub === sub);
+      const linkedAt = profile?.linkedAt[cab.gameType];
+      if (!profile || !linkedAt || !this.hasAccess(store, cab, sub)) continue;
+      for (const song of feed.songs) {
+        const start = Date.parse(song.start_time);
+        const end = Date.parse(song.end_time);
+        const source = footage.song_clips[song.index];
+        const player = song.players?.find((p) => tagsMatch(profile.tags[cab.gameType], p.raw_tag));
+        if (!source || !player || song.outcome === "ended_early") continue;
+        if (now - end < AUTO_SAVE_SETTLE_MS || end <= linkedAt) continue;
+        const key = `${cab.id}:${sub}:${start}`;
+        if (store.autoSaved.includes(key)) continue;
+        if (store.clips.filter((c) => c.sub === sub && c.autoSaved).length >= MAX_AUTO_SAVED) break;
+        store.autoSaved.push(key);
+        const clipStart = start + source.start_offset_ms;
+        const createdAt = end + AUTO_SAVE_SETTLE_MS;
+        store.clips.push({
+          id: newID(),
+          sub,
+          cabID: cab.id,
+          cabName: cab.name,
+          title:
+            songClipTitle(song.title, { ...player, raw_tag: normalizeTag(player.raw_tag) }) ||
+            this.defaultTitle(store, clipStart),
+          start: clipStart,
+          end: start + source.end_offset_ms,
+          createdAt,
+          expiresAt: createdAt + CLIP_RETENTION_MS,
+          song: song.index,
+          autoSaved: true,
+        });
+      }
+    }
+    // Songs leave the timeline within the hour, so old entries are no longer needed.
+    if (store.autoSaved.length > 500) store.autoSaved.splice(0, store.autoSaved.length - 500);
+  }
+
+  // --- Lookups ---
+
+  private feed(footage: DemoFootage, cab: StoredCab): DemoFeed | undefined {
+    return cab.feed ? footage.feeds[cab.feed] : undefined;
+  }
+
+  private isAdmin(store: DemoStore, sub: string): boolean {
+    return sub === OWNER_SUB || store.adminSubs.includes(sub);
+  }
+
+  private hasAccess(store: DemoStore, cab: StoredCab, sub: string): boolean {
+    return (
+      this.isAdmin(store, sub) || cab.members.some((m) => m.sub === sub && m.status === "approved")
+    );
+  }
+
+  private requireAccess({ store, sub }: Context, cab: StoredCab): void {
+    if (this.hasAccess(store, cab, sub)) return;
+    const status = cab.members.find((m) => m.sub === sub)?.status;
+    if (status === "blocked") throw new HTTPError(403, "Your access to this cabinet has been blocked.");
+    if (status === "pending") {
+      throw new HTTPError(403, "Your join request for this cabinet is awaiting admin approval.");
+    }
+    throw new HTTPError(403, "Join this cabinet and wait for admin approval first.");
+  }
+
+  private name(store: DemoStore, sub: string): string {
+    return store.profiles.find((p) => p.sub === sub)?.name ?? "";
+  }
+
+  private setName(store: DemoStore, sub: string, name: string): void {
+    const profile = store.profiles.find((p) => p.sub === sub);
+    if (profile) profile.name = name;
+  }
+
+  private defaultTitle(store: DemoStore, start: number): string {
+    return `${store.titlePrefix} — ${clipDate(start, store.timezone)}`;
+  }
+
+  private isOnline(cab: StoredCab, now: number): boolean {
+    if (!cab.feed) return false;
+    return !(cab.offlineFrom && cab.offlineUntil && now >= cab.offlineFrom && now < cab.offlineUntil);
+  }
+
+  private requireOnline(cab: StoredCab, now: number): void {
+    if (!this.isOnline(cab, now)) throw new HTTPError(503, "Cab daemon is offline.");
+  }
+
+  private goOffline(cab: StoredCab, from: number, forMs: number): void {
+    if (!cab.feed) return;
+    cab.offlineFrom = from;
+    cab.offlineUntil = from + forMs;
+  }
+
+  // --- Response shapes ---
+
+  /** The fields that every cab view starts with. */
+  private cabBase({ footage, now }: Context, cab: StoredCab) {
+    const feed = this.feed(footage, cab);
+    const online = this.isOnline(cab, now);
+    return {
+      id: cab.id,
+      name: cab.name,
+      ...(cab.gameType ? { game_type: cab.gameType } : {}),
+      ...(cab.source ? { obs_capture_source: cab.source } : {}),
+      ...(feed ? { obs_sources: ["Game Capture", "Player Camera", "Overlay"] } : {}),
+      ...(cab.autoSaveDisabled ? { auto_save_disabled: true } : {}),
+      ...(cab.lowBitratePreview ? { low_bitrate_preview: true } : {}),
+      obs_connected: Boolean(feed),
+      recording_active: Boolean(feed),
+      split_supported: Boolean(feed),
+      dvr_chunk_count: feed?.chunks.length ?? 0,
+      dvr_retention_hours: feed ? 1 : 0,
+      dvr_span_sec: feed?.chunks.reduce((sum, c) => sum + c.duration_sec, 0) ?? 0,
+      last_seen_at: iso(feed ? (online ? now : cab.offlineFrom) : undefined),
+    };
+  }
+
+  private versions({ footage }: Context, cab: StoredCab) {
+    return cab.feed ? { obs_version: "31.0.0", daemon_version: footage.server_version } : {};
+  }
+
+  private cabView(ctx: Context, cab: StoredCab) {
+    const member = cab.members.find((m) => m.sub === ctx.sub);
+    return {
+      ...this.cabBase(ctx, cab),
+      online: this.isOnline(cab, ctx.now),
+      membership_status: member?.status ?? "none",
+      membership_role: member ? "member" : "",
+      display_name: member ? this.name(ctx.store, member.sub) : "",
+      can_admin: this.isAdmin(ctx.store, ctx.sub),
+    };
+  }
+
+  /** What the server stores for a cab, which some admin calls return as it is. */
+  private cabRecord(ctx: Context, cab: StoredCab) {
+    return {
+      ...this.cabBase(ctx, cab),
+      ...this.versions(ctx, cab),
+      arcade_slug: this.opts.slug,
+      last_split_at: iso(cab.lastSplitAt),
+      created_at: iso(cab.createdAt),
+      updated_at: iso(cab.updatedAt),
+    };
+  }
+
+  private memberView(store: DemoStore, cab: StoredCab, m: StoredMember) {
+    return {
+      cab_id: cab.id,
+      arcade_slug: this.opts.slug,
+      user_sub: m.sub,
+      display_name: this.name(store, m.sub),
+      status: m.status,
+      role: "member",
+      created_at: iso(m.createdAt),
+      updated_at: iso(m.updatedAt),
+    };
+  }
+
+  private arcadeView(store: DemoStore) {
+    return {
+      slug: this.opts.slug,
+      name: store.name,
+      timezone: store.timezone,
+      title_prefix: store.titlePrefix,
+    };
+  }
+
+  private adminArcadeView(store: DemoStore) {
+    return { ...this.arcadeView(store), coadmin_count: store.adminSubs.length };
+  }
+
+  private adminUsers(store: DemoStore) {
+    return [
+      { user_sub: OWNER_SUB, display_name: this.name(store, OWNER_SUB) || "Arcade Owner", is_owner: true },
+      ...store.adminSubs.map((sub) => ({
+        user_sub: sub,
+        display_name: this.name(store, sub) || "Arcade Admin",
+        is_owner: false,
+      })),
+    ];
+  }
+
+  private me(ctx: Context) {
+    const { footage, store, sub } = ctx;
+    const common = { arcade: this.arcadeView(store), oauth_configured: true };
+    if (store.signedOut[sub]) return { ...common, authenticated: false };
+    const admin = this.isAdmin(store, sub);
+    const profile = store.profiles.find((p) => p.sub === sub);
+    return {
+      ...common,
+      authenticated: true,
+      supported_games: footage.supported_games,
+      user: {
+        sub,
+        display_name: this.name(store, sub),
+        is_arcade_admin: admin,
+        is_any_cab_admin: admin,
+        youtube_connected: true,
+        needs_reconnect: false,
+        game_tags: { ...profile?.tags },
+      },
+      cabs: store.cabs.map((c) => this.cabView(ctx, c)),
+      clips: store.clips
+        .filter((c) => c.sub === sub)
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map((c) => this.clipView(ctx, c)),
+      jobs: [],
+    };
+  }
+
+  private clipView({ footage, now }: Context, clip: StoredClip) {
+    const view = {
+      id: clip.id,
+      arcade_slug: this.opts.slug,
+      cab_id: clip.cabID,
+      cab_name: clip.cabName,
+      user_sub: clip.sub,
+      title: clip.title,
+      start_time: iso(clip.start),
+      end_time: iso(clip.end),
+      duration_sec: (clip.end - clip.start) / 1000,
+      size_bytes: 0,
+      bytes_uploaded: 0,
+      status: "queued",
+      status_detail: "Queued — waiting for cab daemon…",
+      ...(clip.autoSaved ? { auto_saved: true } : {}),
+      created_at: iso(clip.createdAt),
+      updated_at: iso(clip.createdAt),
+      expires_at: iso(clip.expiresAt),
+    };
+    let built: BuiltClip | null | undefined;
+    if (clip.pieces) {
+      try {
+        built = this.opts.clips.get(clip.id, clip.pieces);
+      } catch (err) {
+        console.error("Could not put the demo clip together; using a finished one instead", err);
+        built = this.nearestSongClip(footage, clip);
+      }
+    } else {
+      built = footage.song_clips[clip.song ?? -1];
+    }
+    if (!clip.autoSaved && now - clip.createdAt < CLIP_QUEUED_MS) return view;
+    if (built === undefined) {
+      return { ...view, status: "failed", status_detail: "Clip failed", error_message: "Clip extraction failed." };
+    }
+    if (!built) return { ...view, status: "extracting", status_detail: "Stitching & trimming DVR chunks…" };
+    return {
+      ...view,
+      status: "ready",
+      status_detail: "Ready to preview & download",
+      size_bytes: built.size_bytes,
+      bytes_uploaded: built.size_bytes,
+      video_url: built.video_url,
+      download_url: built.video_url,
+      ...(built.thumbnail_url ? { thumbnail_url: built.thumbnail_url } : {}),
+    };
+  }
+
+  /** The finished clip of the song that plays closest to the middle of this one. */
+  private nearestSongClip(footage: DemoFootage, clip: StoredClip): BuiltClip | undefined {
+    const feed = footage.feeds[clip.pieces?.[0]?.feed ?? ""];
+    const middle = (clip.start + clip.end) / 2;
+    const distance = (s: DemoSong) =>
+      Math.abs((Date.parse(s.start_time) + Date.parse(s.end_time)) / 2 - middle);
+    const song = feed?.songs
+      .filter((s) => footage.song_clips[s.index])
+      .sort((a, b) => distance(a) - distance(b))[0];
+    return (song && footage.song_clips[song.index]) || footage.song_clips.find((c) => c !== null) || undefined;
+  }
+
+  private player({ store, sub }: Context, gameType: string, rawTag: string | undefined) {
+    const tag = normalizeTag(rawTag);
+    const profile = store.profiles.find((p) => tagsMatch(p.tags[gameType], tag));
+    if (!profile) return { label: tag, raw_tag: tag, mapped: false, is_me: false };
+    return {
+      label: profile.name || tag,
+      user_sub: profile.sub,
+      raw_tag: tag,
+      mapped: true,
+      is_me: profile.sub === sub,
+    };
+  }
+
+  private timeline(ctx: Context, cab: StoredCab) {
+    const feed = this.feed(ctx.footage, cab);
+    const detecting = feed && cab.gameType ? feed : undefined;
+    return {
+      cab: this.cabView(ctx, cab),
+      chunks: feed?.chunks ?? [],
+      hls_generations: feed?.hls_generations ?? [],
+      hls_playlist_url: feed?.hls_playlist_url ?? "",
+      annotations: (detecting?.annotations ?? []).map(({ raw_tags, ...rest }) => ({
+        ...rest,
+        players: raw_tags.map((tag) => this.player(ctx, cab.gameType, tag)),
+      })),
+      songs: (detecting?.songs ?? []).map(({ index: _index, players, ...rest }) => ({
+        start_time: rest.start_time,
+        end_time: rest.end_time,
+        ...(rest.outcome ? { outcome: rest.outcome } : {}),
+        title: rest.title,
+        players: (players ?? []).map((p) => {
+          const { raw_tag, label, ...who } = this.player(ctx, cab.gameType, p.raw_tag);
+          return {
+            ...p,
+            ...who,
+            label: label || (p.side ? `P${p.side}` : ""),
+            ...(raw_tag ? { raw_tag } : {}),
+            chart: p.chart ?? "",
+          };
+        }),
+      })),
+    };
+  }
+
+  // --- Player actions ---
+
+  private join({ store, sub, now }: Context, cab: StoredCab, body: Body): Reply {
+    const name = checkName(str(body.display_name) || this.name(store, sub));
+    let member = cab.members.find((m) => m.sub === sub);
+    if (member?.status === "blocked") {
+      throw new HTTPError(403, "Your access to this cabinet has been blocked.");
+    }
+    this.setName(store, sub, name);
+    if (!member) {
+      member = { sub, status: "pending", createdAt: now, updatedAt: now };
+      cab.members.push(member);
+    }
+    if (member.status === "pending") member.approveAt = now + AUTO_APPROVE_MS;
+    member.updatedAt = now;
+    return { body: { membership: this.memberView(store, cab, member) } };
+  }
+
+  private createClip(ctx: Context, cab: StoredCab, body: Body): Reply {
+    const { store, now, sub, footage } = ctx;
+    const start = Date.parse(str(body.start_time));
+    const end = Date.parse(str(body.end_time));
+    if (Number.isNaN(start)) throw new HTTPError(400, "Invalid start_time (expected RFC3339).");
+    if (Number.isNaN(end)) throw new HTTPError(400, "Invalid end_time (expected RFC3339).");
+    if (end - start < 1000) throw new HTTPError(400, "Clip range must be at least 1 second long.");
+    this.requireOnline(cab, now);
+    const title = str(body.title) || this.defaultTitle(store, start);
+    if (/[<>]/.test(title)) throw new HTTPError(400, "Title cannot contain '<' or '>' characters.");
+    if (runes(title) > 100) throw new HTTPError(400, "Title must be 100 characters or fewer.");
+
+    const feed = this.feed(footage, cab);
+    const range = feed && cab.feed ? piecesForRange(cab.feed, feed, start, end) : null;
+    const clip: StoredClip = {
+      id: newID(),
+      sub,
+      cabID: cab.id,
+      cabName: cab.name,
+      title,
+      start: range?.start ?? start,
+      end: range?.end ?? end,
+      createdAt: now,
+      expiresAt: now + CLIP_RETENTION_MS,
+      ...(range ? { pieces: range.pieces } : {}),
+    };
+    store.clips.push(clip);
+    return { status: 202, body: { clip: this.clipView(ctx, clip) } };
+  }
+
+  // --- Commands ---
+
+  private queue(ctx: Context, cab: StoredCab, type: StoredCommand["type"]): Reply {
+    const command = { id: newID(), cabID: cab.id, type, sub: ctx.sub, createdAt: ctx.now };
+    ctx.store.commands.push(command);
+    return { status: 202, body: { command: this.commandView(ctx, command) } };
+  }
+
+  private commandView({ now }: Context, cmd: StoredCommand) {
+    const age = now - cmd.createdAt;
+    const details = {
+      split_now: [
+        "Queued — waiting for cab daemon…",
+        "Splitting active OBS recording chunk…",
+        "Live chunk flushed to timeline.",
+      ],
+      test_detection: [
+        "Waiting for cab daemon to sample OBS source…",
+        "Capturing live OBS source frame…",
+        "Detection test finished.",
+      ],
+      restart: [
+        "Waiting for cab daemon to start restart…",
+        "Preparing to restart the cab daemon…",
+        "Restart started; the cab daemon should reconnect shortly.",
+      ],
+    }[cmd.type];
+    const stage = age < COMMAND_RUNNING_MS ? 0 : age < COMMAND_DONE_MS ? 1 : 2;
+    return {
+      id: cmd.id,
+      arcade_slug: this.opts.slug,
+      cab_id: cmd.cabID,
+      type: cmd.type,
+      requested_by_sub: cmd.sub,
+      status: ["pending", "running", "done"][stage],
+      status_detail: details[stage],
+      created_at: iso(cmd.createdAt),
+      updated_at: iso(cmd.createdAt + [0, COMMAND_RUNNING_MS, COMMAND_DONE_MS][stage]),
+      expires_at: iso(cmd.createdAt + (cmd.type === "split_now" ? 60_000 : 45_000)),
+    };
+  }
+
+  private async command(ctx: Context, id: string): Promise<Reply> {
+    const cmd = ctx.store.commands.find((c) => c.id === id);
+    if (!cmd) throw new HTTPError(404, "Command not found.");
+    if (!ctx.store.cabs.some((c) => c.id === cmd.cabID)) throw new HTTPError(404, "Cab not found.");
+    const view = this.commandView(ctx, cmd);
+    if (cmd.type !== "test_detection" || view.status !== "done") return { body: { command: view } };
+    const result = await this.detection(ctx.footage);
+    return {
+      body: {
+        command: {
+          ...view,
+          status_detail: detectionDetail(JSON.parse(result) as TestDetectionResult),
+          result_json: result,
+        },
+      },
+    };
+  }
+
+  /** A saved result of a real test, or a plain one if the footage came without. */
+  private async detection(footage: DemoFootage): Promise<string> {
+    if (footage.detection_url) return this.opts.loadDetection(footage.detection_url);
+    const song = footage.feeds["1"]?.songs.at(-1);
+    return JSON.stringify({
+      tags: [normalizeTag(footage.viewer_tag)],
+      is_stage_result: Boolean(song),
+      ...(song ? { song: { title: song.title, players: song.players ?? [] } } : {}),
+    });
+  }
+
+  private split(ctx: Context, cab: StoredCab): Reply {
+    this.requireOnline(cab, ctx.now);
+    const left = (cab.lastSplitAt ?? -Infinity) + SPLIT_COOLDOWN_MS - ctx.now;
+    if (left > 0) {
+      throw new HTTPError(429, `Please wait ${Math.ceil(left / 1000)} seconds before splitting again.`);
+    }
+    cab.lastSplitAt = ctx.now;
+    return this.queue(ctx, cab, "split_now");
+  }
+
+  private testDetection(ctx: Context, cab: StoredCab): Reply {
+    this.requireOnline(cab, ctx.now);
+    if (!cab.gameType || !cab.source) {
+      throw new HTTPError(400, "Select both a game profile and an OBS capture source first.");
+    }
+    return this.queue(ctx, cab, "test_detection");
+  }
+
+  private restart(ctx: Context, cab: StoredCab): Reply {
+    this.requireOnline(cab, ctx.now);
+    const pending = ctx.store.commands.find(
+      (c) => c.cabID === cab.id && c.type === "restart" && ctx.now - c.createdAt < COMMAND_RUNNING_MS,
+    );
+    if (pending) return { status: 202, body: { command: this.commandView(ctx, pending) } };
+    this.goOffline(cab, ctx.now + COMMAND_DONE_MS, RESTART_OFFLINE_MS);
+    return this.queue(ctx, cab, "restart");
+  }
+
+  // --- Admin ---
+
+  private overview(ctx: Context) {
+    const { footage, store, sub } = ctx;
+    const unmapped = new Map<string, { game_type: string; tag: string; last_seen_at: string; cab_name: string }>();
+    for (const cab of store.cabs) {
+      if (!cab.gameType) continue;
+      for (const ann of this.feed(footage, cab)?.annotations ?? []) {
+        for (const raw of ann.raw_tags) {
+          const tag = normalizeTag(raw);
+          if (!tag || store.profiles.some((p) => tagsMatch(p.tags[cab.gameType], tag))) continue;
+          const key = `${cab.gameType}|${tag}`;
+          const seen = unmapped.get(key);
+          if (seen && Date.parse(seen.last_seen_at) >= Date.parse(ann.end_time)) continue;
+          unmapped.set(key, {
+            game_type: cab.gameType,
+            tag,
+            last_seen_at: ann.end_time,
+            cab_name: cab.name,
+          });
+        }
+      }
+    }
+    return {
+      arcade: this.adminArcadeView(store),
+      is_arcade_admin: true,
+      is_arcade_owner: sub === OWNER_SUB,
+      is_super_admin: false,
+      server_version: footage.server_version,
+      desired_daemon_version: footage.server_version,
+      public_url: this.opts.baseURL,
+      supported_games: footage.supported_games,
+      cabs: store.cabs.map((cab) => ({
+        ...this.cabBase(ctx, cab),
+        ...this.versions(ctx, cab),
+        online: this.isOnline(cab, ctx.now),
+        can_delete: true,
+        members: cab.members.map((m) => this.memberView(store, cab, m)),
+      })),
+      admin_users: this.adminUsers(store),
+      game_tag_members: store.profiles.map((p) => ({
+        user_sub: p.sub,
+        display_name: p.name,
+        ...(Object.keys(p.tags).length > 0 ? { game_tags: p.tags } : {}),
+      })),
+      recent_unmapped_tags: [...unmapped.values()].sort(
+        (a, b) => Date.parse(b.last_seen_at) - Date.parse(a.last_seen_at),
+      ),
+      coadmin_invites: store.invites.map((i) => this.inviteView(i)),
+    };
+  }
+
+  private inviteView(invite: DemoStore["invites"][number]) {
+    return {
+      code: invite.code,
+      kind: "arcade_coadmin",
+      arcade_slug: this.opts.slug,
+      ...(invite.label ? { label: invite.label } : {}),
+      created_by_sub: OWNER_SUB,
+      created_at: iso(invite.createdAt),
+      expires_at: iso(invite.createdAt + INVITE_LIFETIME_MS),
+      redeemed_at: ZERO_TIME,
+    };
+  }
+
+  private createInvite({ store, now }: Context, body: Body): Reply {
+    const label = str(body.label);
+    if (runes(label) > 80) throw new HTTPError(400, "Invite label must be 80 characters or fewer.");
+    const invite = { code: `CO-DEMO-${randomCode(4)}`, label, createdAt: now };
+    store.invites.unshift(invite);
+    return { status: 201, body: { invite: this.inviteView(invite) } };
+  }
+
+  private updateSettings({ store }: Context, body: Body): Reply {
+    const name = str(body.name);
+    const timezone = str(body.timezone);
+    if (runes(name) > 80) throw new HTTPError(400, "Arcade name must be 80 characters or fewer.");
+    if (timezone && !validTimezone(timezone)) throw new HTTPError(400, `Invalid timezone "${timezone}".`);
+    const prefix = str(body.title_prefix) || "Cab Clip";
+    if (runes(prefix) > 60) throw new HTTPError(400, "Title prefix must be 60 characters or fewer.");
+    if (name) store.name = name;
+    if (timezone) store.timezone = timezone;
+    if (typeof body.title_prefix === "string") store.titlePrefix = prefix;
+    return { body: { arcade: this.adminArcadeView(store) } };
+  }
+
+  private setGameTag({ footage, store, now }: Context, body: Body): Reply {
+    const sub = str(body.user_sub);
+    const game = str(body.game_type).toLowerCase();
+    const tag = normalizeTag(str(body.tag));
+    if (!sub) throw new HTTPError(400, "user_sub is required.");
+    if (!footage.supported_games.some((g) => g.id === game)) throw new HTTPError(400, "Unsupported game_type.");
+    if (runes(tag) > 32) throw new HTTPError(400, "Game tag must be 32 characters or fewer.");
+    let profile = store.profiles.find((p) => p.sub === sub);
+    if (!profile) {
+      profile = { sub, name: "Arcade Member", tags: {}, linkedAt: {} };
+      store.profiles.push(profile);
+    }
+    if (!tag) {
+      delete profile.tags[game];
+      delete profile.linkedAt[game];
+    } else if (profile.tags[game] !== tag) {
+      profile.tags[game] = tag;
+      profile.linkedAt[game] = now;
+    }
+    return { body: { ok: true, tag } };
+  }
+
+  private createCab(ctx: Context, body: Body): Reply {
+    const { store, now } = ctx;
+    const id = str(body.id).toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]{1,48}$/.test(id)) {
+      throw new HTTPError(400, "Cab ID must be 2–49 lowercase letters, numbers, or hyphens (e.g. club-cab-1).");
+    }
+    if (store.cabs.some((c) => c.id === id)) throw new HTTPError(409, "A cab with that ID already exists.");
+    const cab: StoredCab = {
+      id,
+      name: str(body.name) || id,
+      gameType: "",
+      source: "",
+      autoSaveDisabled: false,
+      lowBitratePreview: false,
+      createdAt: now,
+      updatedAt: now,
+      members: [],
+    };
+    store.cabs.push(cab);
+    return { status: 201, body: { cab: this.cabRecord(ctx, cab), cab_token: fakeToken() } };
+  }
+
+  private updateCab(ctx: Context, cab: StoredCab, body: Body): Reply {
+    const name = str(body.name);
+    const game = str(body.game_type).toLowerCase();
+    const source = str(body.obs_capture_source);
+    if (runes(name) > 80) throw new HTTPError(400, "Cab name must be 80 characters or fewer.");
+    if (game && !ctx.footage.supported_games.some((g) => g.id === game)) {
+      throw new HTTPError(400, "Unsupported game detection profile.");
+    }
+    if (runes(source) > 128) {
+      throw new HTTPError(400, "OBS capture source name must be 128 characters or fewer.");
+    }
+    if (name) cab.name = name;
+    if (typeof body.game_type === "string") cab.gameType = game;
+    if (typeof body.obs_capture_source === "string") cab.source = source;
+    if (typeof body.auto_save_disabled === "boolean") cab.autoSaveDisabled = body.auto_save_disabled;
+    if (typeof body.low_bitrate_preview === "boolean") cab.lowBitratePreview = body.low_bitrate_preview;
+    cab.updatedAt = ctx.now;
+    return { body: { cab: this.cabRecord(ctx, cab) } };
+  }
+}

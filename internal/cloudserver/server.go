@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/auth"
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/demo"
 	"github.com/kevinmost/stream-cab/internal/gamedetect"
 	"github.com/kevinmost/stream-cab/internal/tunnel"
 	"github.com/kevinmost/stream-cab/internal/updater"
@@ -116,6 +118,8 @@ type Server struct {
 
 	autoSaveStampMu sync.Mutex
 	autoSaveStamped map[string]bool
+
+	demo atomic.Pointer[demo.Bundle] // nil until the public demo's footage is ready
 }
 
 // New constructs a multi-tenant Server.
@@ -270,6 +274,9 @@ func (s *Server) registerRoutes() {
 	})
 	s.mux.HandleFunc("GET /admin/{slug}", func(w http.ResponseWriter, r *http.Request) {
 		slug := strings.ToLower(strings.TrimSpace(r.PathValue("slug")))
+		if s.serveDemoPage(w, r, sub, slug, "admin") {
+			return
+		}
 		arcade, err := s.store.GetArcade(r.Context(), slug)
 		if err != nil {
 			s.serveNotFound(w, slug)
@@ -279,6 +286,9 @@ func (s *Server) registerRoutes() {
 	})
 	serveArcadePlayer := func(w http.ResponseWriter, r *http.Request) {
 		slug := strings.ToLower(strings.TrimSpace(r.PathValue("slug")))
+		if s.serveDemoPage(w, r, sub, slug, "player") {
+			return
+		}
 		if cloudstore.IsReservedSlug(slug) {
 			s.serveNotFound(w, slug)
 			return
@@ -345,6 +355,8 @@ func (s *Server) registerRoutes() {
 	})
 
 	// Google OAuth routes (single central client, zero-PII openid sign-in).
+	s.registerDemoRoutes()
+
 	s.mux.HandleFunc("GET /auth/google/login", s.handleGoogleLogin)
 	s.mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
 	s.mux.HandleFunc("POST /auth/logout", s.handleLogout)
@@ -435,11 +447,12 @@ func (s *Server) hubPageConfig(r *http.Request) map[string]any {
 		host = u.Host
 	}
 	return map[string]any{
-		"host":          host,
-		"base_url":      base,
-		"version":       s.cfg.ServerVersion,
-		"github_repo":   s.cfg.ReleaseRepo,
-		"contact_email": s.cfg.ContactEmail,
+		"host":           host,
+		"base_url":       base,
+		"version":        s.cfg.ServerVersion,
+		"github_repo":    s.cfg.ReleaseRepo,
+		"contact_email":  s.cfg.ContactEmail,
+		"demo_available": s.demo.Load() != nil,
 	}
 }
 
@@ -1048,6 +1061,10 @@ func (s *Server) toArcadeSummary(a cloudstore.Arcade) arcadeSummaryView {
 
 func (s *Server) handleDirectoryLookup(w http.ResponseWriter, r *http.Request) {
 	slug := strings.ToLower(strings.TrimSpace(r.PathValue("slug")))
+	if isDemoSlug(slug) && s.demo.Load() != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"slug": demoSlug, "name": demoArcadeName})
+		return
+	}
 	if cloudstore.IsReservedSlug(slug) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Arcade not found."})
 		return
@@ -1164,7 +1181,7 @@ func (s *Server) handlePlatformSlugCheck(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
 		return
 	}
-	slug, err := cloudstore.ValidateSlug(r.URL.Query().Get("slug"))
+	slug, err := validateNewSlug(r.URL.Query().Get("slug"))
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"available": false,
@@ -1207,7 +1224,7 @@ func (s *Server) handlePlatformCreateArcade(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	slug, err := cloudstore.ValidateSlug(req.Slug)
+	slug, err := validateNewSlug(req.Slug)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
@@ -2489,7 +2506,10 @@ func (s *Server) handleDVRHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Live HLS preview is not ready yet.", http.StatusNotFound)
 		return
 	}
+	writeHLSPlaylist(w, tl)
+}
 
+func writeHLSPlaylist(w http.ResponseWriter, tl cloudstore.CabTimeline) {
 	maxDurSec := 4
 	totalSegs := 0
 	for _, gen := range tl.HLSGenerations {

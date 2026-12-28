@@ -395,6 +395,7 @@ deploy() { # VAR=value overrides
     HUB_VPS_HOST=vps.test.invalid HUB_GCP_PROJECT_ID=test-project HUB_BASE_URL=https://cab.test.invalid/ \
     HUB_CONTACT_EMAIL=ops@test.invalid HUB_GOOGLE_CLIENT_ID=client-id \
     HUB_GOOGLE_CLIENT_SECRET="${CLIENT_SECRET}" \
+    HUB_DEMO_ASSETS_URL=https://demo.test.invalid/demo.zip \
     ${TLS_ENV[@]+"${TLS_ENV[@]}"} \
     "$@" ${DRIVE[@]+"${DRIVE[@]}"} ${WRAP[@]+"${WRAP[@]}"} /bin/bash ${FLAGS[@]+"${FLAGS[@]}"} "${CASE}/repo/deploy/vps/deploy-vps.sh" \
     >"${CASE}/out" 2>&1 </dev/null || STATUS=$?
@@ -690,7 +691,9 @@ env_is CONTACT_EMAIL ops@test.invalid
 env_is GOOGLE_CLIENT_ID client-id
 env_is GOOGLE_CLIENT_SECRET "${CLIENT_SECRET}"
 env_is ENCRYPTION_KEY_HEX "${ENC_KEY}"
-[[ "$(wc -l <"${CASE}/server.env.seen" | tr -d ' ')" == 8 ]] || fail "env file does not have 8 lines"
+env_is DEMO_ASSETS_URL https://demo.test.invalid/demo.zip
+! grep -q DEMO_ASSETS_SHA256 "${CASE}/server.env.seen" || fail "an unset demo variable was written"
+[[ "$(wc -l <"${CASE}/server.env.seen" | tr -d ' ')" == 9 ]] || fail "env file does not have 9 lines"
 # shellcheck disable=SC2016 # the literal text expected in the env file
 grep -qF 'GOOGLE_CLIENT_SECRET="client secret #1 \"q\" '"'a'"' \\b \\\\ \$HOME \`x\` é€ "' "${CASE}/server.env.seen" ||
   fail "client secret is not escaped as systemd expects"
