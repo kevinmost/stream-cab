@@ -4,6 +4,7 @@ import { formatSeenAgo } from "../../lib/hub";
 import { formatClipRetention, formatGB, lowDiskBytes } from "../../lib/storage";
 import type { AdminCabSummary, GameProfile } from "../../types";
 import { type Chip, cabStatus, CollapsibleCard } from "../CollapsibleCard";
+import { type ConfirmDialogOptions, useConfirmDialog } from "../ConfirmDialog";
 import { CabRecording } from "./CabRecording";
 import { CabStorageSettings } from "./CabStorageSettings";
 import { DetectionResult } from "./DetectionResult";
@@ -17,6 +18,7 @@ import {
   plainButton,
   primaryButton,
   SectionHeading,
+  useIsGone,
 } from "./ui";
 import { useCabJob } from "./useCabJob";
 
@@ -42,6 +44,7 @@ export function CabsSection({
 }: CabsSectionProps) {
   const headingId = useId();
   const [adding, setAdding] = useState(false);
+  const { confirm, dialog: confirmDialog } = useConfirmDialog();
   return (
     <section aria-labelledby={headingId} className="space-y-3">
       <SectionHeading
@@ -69,6 +72,7 @@ export function CabsSection({
           cab={cab}
           open={openCabID === cab.id}
           onToggle={() => onOpenCab(openCabID === cab.id ? "" : cab.id)}
+          confirm={confirm}
         />
       ))}
       {cabs.length === 0 && !adding ? (
@@ -76,6 +80,7 @@ export function CabsSection({
           No cabs yet. Add one to start recording.
         </p>
       ) : null}
+      {confirmDialog}
     </section>
   );
 }
@@ -213,6 +218,7 @@ type CabCardProps = Pick<CabsSectionProps, "api" | "games" | "daemonVersion" | "
   cab: AdminCabSummary;
   open: boolean;
   onToggle: () => void;
+  confirm: (options: ConfirmDialogOptions) => Promise<boolean>;
 };
 
 function CabCard({
@@ -223,11 +229,13 @@ function CabCard({
   act,
   open,
   onToggle,
+  confirm,
 }: CabCardProps) {
   // Only what was typed, so that a reload does not undo it. Kept here so closing the card does not either.
   const [edits, setEdits] = useState<Partial<CabForm>>({});
   const [saving, setSaving] = useState(false);
   const { job, runJob } = useCabJob(api);
+  const isGone = useIsGone();
 
   const saved: CabForm = {
     name: cab.name,
@@ -263,14 +271,16 @@ function CabCard({
     if (ok) setEdits((now) => (now === sent ? {} : now));
   };
 
-  const restart = () => {
-    if (
-      window.confirm(
-        `Restart Stream Cab on ${cab.name}? It goes offline for a moment while OBS keeps recording. If it does not come back, someone has to start it on the PC.`,
-      )
-    ) {
-      void runJob("restart", () => api.restartCab(cab.id), 45_000);
-    }
+  const restart = async () => {
+    const confirmed = await confirm({
+      title: `Restart Stream Cab on ${cab.name}?`,
+      message:
+        "It goes offline for a moment while OBS keeps recording. If it does not come back, someone has to start it on the PC.",
+      confirmLabel: "Restart",
+      tone: "warn",
+    });
+    if (!confirmed || isGone()) return;
+    void runJob("restart", () => api.restartCab(cab.id), 45_000);
   };
 
   // Why a button is greyed out. The first reason that applies is shown below the buttons.
@@ -412,7 +422,7 @@ function CabCard({
             <button
               type="button"
               disabled={!cab.online || job?.running}
-              onClick={restart}
+              onClick={() => void restart()}
               className={plainButton}
             >
               Restart
