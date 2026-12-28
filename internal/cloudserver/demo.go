@@ -79,7 +79,9 @@ func (s *Server) registerDemoRoutes() {
 
 type demoSongView struct {
 	cloudstore.DVRSongAnnotation
-	Index int `json:"index"`
+	// ResultAt replaces the annotation's own with the one that players get.
+	ResultAt time.Time `json:"result_at,omitzero"`
+	Index    int       `json:"index"`
 }
 
 type demoFeedView struct {
@@ -130,7 +132,7 @@ func demoState(b *demo.Bundle, now time.Time, serverVersion string) map[string]a
 			v.Chunks = append(v.Chunks, dvrChunkView{DVRChunkMeta: ch, SpriteURL: demoFileURL(b, ch.SpriteFile)})
 		}
 		for _, song := range songs {
-			v.Songs = append(v.Songs, demoSongView{DVRSongAnnotation: song.DVRSongAnnotation, Index: song.Index})
+			v.Songs = append(v.Songs, demoSongView{DVRSongAnnotation: song.DVRSongAnnotation, ResultAt: song.ResultTime(), Index: song.Index})
 		}
 		feeds[feed] = v
 	}

@@ -789,7 +789,7 @@ func TestAutoSaveSongOutcomesAndPaddedRanges(t *testing.T) {
 	failedEnd := now.Add(-8 * time.Minute)
 	unnamedEnd := now.Add(-2 * time.Minute)
 	songs := []cloudstore.DVRSongAnnotation{
-		{StartTime: failedEnd.Add(-time.Minute), EndTime: failedEnd, TailSec: 5, Outcome: cloudstore.SongOutcomeFailed, Title: "Halcyon", Players: players},
+		{StartTime: failedEnd.Add(-time.Minute), EndTime: failedEnd, TailSec: 5, ResultAt: failedEnd.Add(-20 * time.Second), Outcome: cloudstore.SongOutcomeFailed, Title: "Halcyon", Players: players},
 		{StartTime: now.Add(-6 * time.Minute), EndTime: now.Add(-5 * time.Minute), Outcome: cloudstore.SongOutcomeEndedEarly, Title: "Reset", Players: players},
 		// No title or players, and recording stopped inside the padding.
 		{StartTime: unnamedEnd.Add(-time.Minute), EndTime: unnamedEnd, TailSec: 5, Outcome: cloudstore.SongOutcomeFailed},
@@ -811,6 +811,23 @@ func TestAutoSaveSongOutcomesAndPaddedRanges(t *testing.T) {
 		t.Fatalf("expected clips for the 2 failed songs only, got (%+v, %v)", clips, err)
 	}
 	for _, cl := range clips {
+		req := httptest.NewRequest(http.MethodPost, "/daemon/v1/clips/"+cl.ID+"/claim", nil)
+		req.Header.Set("Authorization", "Bearer "+env.cabToken)
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		var claim struct {
+			ThumbnailAt time.Time `json:"thumbnail_at"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &claim); err != nil {
+			t.Fatalf("claim: %v (%s)", err, rec.Body)
+		}
+		wantThumb := unnamedEnd.Add(-6 * time.Second)
+		if cl.Title == "ALICE Halcyon S21" {
+			wantThumb = failedEnd.Add(-19 * time.Second)
+		}
+		if !claim.ThumbnailAt.Equal(wantThumb) {
+			t.Fatalf("thumbnail of %q at %v, want %v", cl.Title, claim.ThumbnailAt, wantThumb)
+		}
 		if cl.Title == "ALICE Halcyon S21" {
 			if !cl.EndTime.Equal(failedEnd) {
 				t.Fatalf("padded song was padded again: end %v, want %v", cl.EndTime, failedEnd)

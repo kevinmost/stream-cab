@@ -761,6 +761,7 @@ export class DemoBackend {
       songs: (detecting?.songs ?? []).map(({ index: _index, players, ...rest }) => ({
         start_time: rest.start_time,
         end_time: rest.end_time,
+        ...(rest.result_at ? { result_at: rest.result_at } : {}),
         ...(rest.outcome ? { outcome: rest.outcome } : {}),
         title: rest.title,
         players: (players ?? []).map((p) => {

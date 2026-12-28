@@ -1831,6 +1831,17 @@ type clipClaimResponse struct {
 	StartTime time.Time `json:"start_time"`
 	EndTime   time.Time `json:"end_time"`
 	Title     string    `json:"title"`
+	// ThumbnailAt is when to take the thumbnail. It is zero if the clip shows no results screen.
+	ThumbnailAt time.Time `json:"thumbnail_at"`
+}
+
+// thumbnailOffsetSec returns the thumbnail's position in the extracted clip, or 0 if the server
+// did not pick one. It counts back from the end, because extraction moves the start to a keyframe.
+func (c clipClaimResponse) thumbnailOffsetSec(durationSec float64) float64 {
+	if c.ThumbnailAt.IsZero() {
+		return 0
+	}
+	return max(0, durationSec-c.EndTime.Sub(c.ThumbnailAt).Seconds())
 }
 
 func latestFinalizedChunkEnd(chunks []media.DVRChunk) time.Time {
@@ -2261,7 +2272,7 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 		return
 	}
 
-	if _, thumbErr := d.dvr.EnsureClipThumbnail(ctx, claim.ClipID, res.Path, res.DurationSec); thumbErr != nil {
+	if _, thumbErr := d.dvr.EnsureClipThumbnail(ctx, claim.ClipID, res.Path, res.DurationSec, claim.thumbnailOffsetSec(res.DurationSec)); thumbErr != nil {
 		d.logger.Warn("Clip thumbnail generation failed; continuing without thumbnail", "clip_id", clipID, "err", thumbErr)
 	}
 

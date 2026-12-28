@@ -16,7 +16,7 @@ const (
 	// ClipThumbnailWidth is the pixel width of generated clip preview JPEGs.
 	ClipThumbnailWidth = 640
 	// Song clips are padded 5s past the last result-screen sighting (songTail in gamedetect),
-	// so seeking 6s before the end usually captures the score screen.
+	// so seeking 6s before the end usually captures the score screen when its time is unknown.
 	clipThumbnailEndOffset = 6 * time.Second
 	clipThumbnailTimeout   = 15 * time.Second
 )
@@ -31,9 +31,9 @@ func (m *DVRManager) ClipThumbnailPath(clipID string) string {
 }
 
 // EnsureClipThumbnail extracts a 640px-wide JPEG thumbnail at <ClipsDir>/<clipID>.jpg from mp4Path.
-// It seeks ~6s before the clip end (or mid-clip for shorter clips) and falls back to mid-clip
-// if the first attempt produces no frame.
-func (m *DVRManager) EnsureClipThumbnail(ctx context.Context, clipID, mp4Path string, durationSec float64) (string, error) {
+// It uses the frame at atSec. If atSec is 0 or has no frame, it seeks ~6s before the clip end (or
+// mid-clip for shorter clips), and falls back to mid-clip.
+func (m *DVRManager) EnsureClipThumbnail(ctx context.Context, clipID, mp4Path string, durationSec, atSec float64) (string, error) {
 	safeID := safeClipID(clipID)
 	if safeID == "" {
 		return "", errors.New("invalid clip ID")
@@ -56,6 +56,9 @@ func (m *DVRManager) EnsureClipThumbnail(ctx context.Context, clipID, mp4Path st
 		seeks = []float64{durationSec / 2, 0}
 	} else {
 		seeks = []float64{0}
+	}
+	if atSec > 0 {
+		seeks = append([]float64{atSec}, seeks...)
 	}
 
 	thumbPath := filepath.Join(m.clipsDir, safeID+".jpg")

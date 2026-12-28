@@ -25,10 +25,13 @@ func TestEnsureClipThumbnail(t *testing.T) {
 		name        string
 		clipID      string
 		durationSec float64
+		atSec       float64
 		size        string
 	}{
-		{"short clip uses midpoint", "short-clip", 2, "1280x720"},
-		{"long clip seeks before end", "long-clip", 8, "1280x720"},
+		{"short clip uses midpoint", "short-clip", 2, 0, "1280x720"},
+		{"long clip seeks before end", "long-clip", 8, 0, "1280x720"},
+		{"chosen time", "chosen-clip", 8, 5, "1280x720"},
+		{"chosen time without a frame falls back", "past-end-clip", 8, 60, "1280x720"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := filepath.Join(clipsDir, tc.clipID+".mp4")
@@ -44,7 +47,7 @@ func TestEnsureClipThumbnail(t *testing.T) {
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("generate sample clip: %v (%s)", err, string(out))
 			}
-			thumbPath, err := mgr.EnsureClipThumbnail(context.Background(), tc.clipID, src, tc.durationSec)
+			thumbPath, err := mgr.EnsureClipThumbnail(context.Background(), tc.clipID, src, tc.durationSec, tc.atSec)
 			if err != nil {
 				t.Fatalf("EnsureClipThumbnail: %v", err)
 			}
@@ -68,11 +71,11 @@ func TestEnsureClipThumbnail(t *testing.T) {
 	}
 
 	// Bad clip ID fails cleanly.
-	if _, err := mgr.EnsureClipThumbnail(context.Background(), "../bad", "", 1); err == nil {
+	if _, err := mgr.EnsureClipThumbnail(context.Background(), "../bad", "", 1, 0); err == nil {
 		t.Fatal("expected error for invalid clip ID")
 	}
 	// Missing source fails cleanly and leaves no temp file.
-	if _, err := mgr.EnsureClipThumbnail(context.Background(), "missing", filepath.Join(clipsDir, "nope.mp4"), 10); err == nil {
+	if _, err := mgr.EnsureClipThumbnail(context.Background(), "missing", filepath.Join(clipsDir, "nope.mp4"), 10, 0); err == nil {
 		t.Fatal("expected error for missing source")
 	}
 	if _, err := os.Stat(filepath.Join(clipsDir, "missing.tmp.jpg")); !os.IsNotExist(err) {

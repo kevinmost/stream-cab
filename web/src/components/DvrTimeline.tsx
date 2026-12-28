@@ -146,6 +146,14 @@ const PRESETS: { label: string; ms: number }[] = [
   { label: "Last 30m", ms: 30 * 60_000 },
 ];
 
+const ZOOM_WINDOWS: { label: string; ms: number }[] = [
+  { label: "15m", ms: 15 * 60_000 },
+  { label: "30m", ms: 30 * 60_000 },
+  { label: "1h", ms: 60 * 60_000 },
+  { label: "2h", ms: 2 * 60 * 60_000 },
+  { label: "4h", ms: 4 * 60 * 60_000 },
+];
+
 function parseChunks(chunks: DVRChunkItem[]): ParsedChunk[] {
   const out: ParsedChunk[] = [];
   for (const chunk of chunks) {
@@ -484,6 +492,8 @@ export function DvrTimeline({
       key: string;
       startMs: number;
       endMs: number;
+      /** When to show the song's results, or its start if there are none. */
+      seekMs: number;
       leftPct: number;
       widthPct: number;
       isMe: boolean;
@@ -566,6 +576,8 @@ export function DvrTimeline({
       const end = clamp(Math.max(rawStart, rawEnd), minStartMs, maxEndMs);
       const leftPct = ((start - minStartMs) / spanMs) * 100;
       const widthPct = ((end - start) / spanMs) * 100;
+      const resultMs = Date.parse(song.result_at ?? "");
+      const seekMs = Number.isFinite(resultMs) ? clamp(resultMs, start, end) : start;
       const baseTitle = song.title?.trim() || "";
       const outcomeLabel =
         song.outcome === "failed" ? "Failed" : song.outcome === "ended_early" ? "Ended early" : "";
@@ -595,6 +607,7 @@ export function DvrTimeline({
           key: `s${s}-song-${song.start_time}-${idx}`,
           startMs: start,
           endMs: end,
+          seekMs,
           leftPct,
           widthPct,
           isMe: Boolean(p?.is_me),
@@ -631,7 +644,10 @@ export function DvrTimeline({
   const [hlsReloadNonce, setHlsReloadNonce] = useState(0);
 
   const maxZoom = useMemo(
-    () => (spanMs > 0 ? clamp(Math.ceil(spanMs / (5 * 60_000)), 1, 48) : 1),
+    () =>
+      spanMs > 0
+        ? clamp(Math.ceil(spanMs / (5 * 60_000)), 1, Math.max(48, spanMs / ZOOM_WINDOWS[0].ms))
+        : 1,
     [spanMs],
   );
   const clampedZoom = clamp(zoom, 1, maxZoom);
@@ -1047,16 +1063,23 @@ export function DvrTimeline({
     setScrollLeft(Math.round(nextLeft));
   };
 
-  const zoomToSelection = (selStart: number, selEnd: number, smooth = true) => {
-    const nextZoom = computeAutoZoom(spanMs, selEnd - selStart, maxZoom);
-    pendingScrollTargetRef.current = { midMs: (selStart + selEnd) / 2, align: "center" };
+  const zoomAndScroll = (nextZoom: number, midMs: number, align: "center" | "end") => {
+    pendingScrollTargetRef.current = { midMs, align };
     if (nextZoom === clampedZoom) {
       window.requestAnimationFrame(() => {
-        applyPendingScroll(smooth ? "smooth" : "auto");
+        applyPendingScroll("smooth");
       });
       return;
     }
     setZoom(nextZoom);
+  };
+
+  const zoomToSelection = (selStart: number, selEnd: number) => {
+    zoomAndScroll(computeAutoZoom(spanMs, selEnd - selStart, maxZoom), (selStart + selEnd) / 2, "center");
+  };
+
+  const showLast = (durationMs: number) => {
+    zoomAndScroll(clamp(spanMs / durationMs, 1, maxZoom), maxEndMs, "end");
   };
 
   // Initialize selection to the last 15 minutes (auto-zoomed so it fills ~50% of the viewport)
@@ -1465,9 +1488,7 @@ export function DvrTimeline({
     setPinnedPreview("start");
     setValidationError("");
     seekVideoToWallMs(nextStart);
-    if (clampedZoom > 1) {
-      window.requestAnimationFrame(() => scrollToTimestamp(nextEnd, "end"));
-    }
+    zoomToSelection(nextStart, nextEnd);
   };
 
   const handleSubmitExtract = async () => {
@@ -1787,6 +1808,16 @@ export function DvrTimeline({
                     Reset
                   </button>
                 ) : null}
+                {maxZoom > 1 ? (
+                  <button
+                    type="button"
+                    onClick={() => zoomToSelection(effectiveStartMs, effectiveEndMs)}
+                    title="Zoom so selected range fills ~50% of the view"
+                    className="rounded-md border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                  >
+                    Auto
+                  </button>
+                ) : null}
                 {mySets.length > 0 ? (
                   <button
                     type="button"
@@ -1811,49 +1842,26 @@ export function DvrTimeline({
               </div>
 
               {maxZoom > 1 ? (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    aria-label="Zoom out timeline"
-                    disabled={clampedZoom <= 1}
-                    onClick={() => setZoomAnchored(clampedZoom / 1.5)}
-                    className="flex h-6 w-6 items-center justify-center rounded-md border border-border bg-bg text-ink transition hover:border-border-strong disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                      <circle cx="11" cy="11" r="7" />
-                      <path d="M21 21l-4.35-4.35M8 11h6" strokeLinecap="round" />
-                    </svg>
-                  </button>
-                  <input
-                    type="range"
-                    aria-label="Timeline zoom level"
-                    min={1}
-                    max={maxZoom}
-                    step={0.25}
-                    value={clampedZoom}
-                    onChange={(e) => setZoomAnchored(Number(e.target.value))}
-                    className="h-1.5 w-24 cursor-pointer accent-indigo-400 sm:w-32"
-                  />
-                  <button
-                    type="button"
-                    aria-label="Zoom in timeline"
-                    disabled={clampedZoom >= maxZoom}
-                    onClick={() => setZoomAnchored(Math.max(clampedZoom * 1.5, clampedZoom + 0.5))}
-                    className="flex h-6 w-6 items-center justify-center rounded-md border border-border bg-bg text-ink transition hover:border-border-strong disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-                      <circle cx="11" cy="11" r="7" />
-                      <path d="M21 21l-4.35-4.35M11 8v6M8 11h6" strokeLinecap="round" />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => zoomToSelection(effectiveStartMs, effectiveEndMs)}
-                    title="Zoom so selected range fills ~50% of the view"
-                    className="ml-1 h-6 rounded-md border border-border bg-bg px-2 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
-                  >
-                    Auto
-                  </button>
+                <div role="group" aria-label="Show last" className="flex items-center gap-1.5">
+                  <span className="mr-0.5 font-medium">Show last:</span>
+                  {ZOOM_WINDOWS.map(({ label, ms }) => {
+                    const active = Math.abs(spanMs / clampedZoom - ms) < ms * 0.05 && maxScrollLeft - effectiveScrollLeft < 2;
+                    return (
+                      <button
+                        key={label}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => showLast(ms)}
+                        className={`h-6 rounded-md border px-2 text-[11px] font-medium transition ${
+                          active
+                            ? "border-indigo-400/60 bg-indigo-500/20 text-indigo-100"
+                            : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
                 </div>
               ) : null}
             </div>
@@ -1991,7 +1999,7 @@ export function DvrTimeline({
                                       setCustomTitle(song.clipTitle);
                                       lastAutoTitleRef.current = song.clipTitle;
                                     }
-                                    seekVideoToWallMs(nextStart);
+                                    seekVideoToWallMs(song.seekMs);
                                     zoomToSelection(nextStart, nextEnd);
                                   }}
                                   style={{ left: `${song.leftPct}%`, width: `${song.widthPct}%` }}

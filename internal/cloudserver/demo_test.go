@@ -336,6 +336,7 @@ func TestDemoContractGolden(t *testing.T) {
 		Songs: []cloudstore.DVRSongAnnotation{
 			{StartTime: bare.StartTime, EndTime: bare.EndTime, Title: "Gargoyle", Outcome: "failed", Players: []cloudstore.DVRSongPlayer{me, {Chart: "S1"}}},
 			{StartTime: bare.StartTime, EndTime: bare.EndTime, Title: "Winter"},
+			{StartTime: bare.StartTime, EndTime: bare.EndTime, Title: "Gargoyle", Outcome: "ended_early"},
 		},
 	}))
 	for _, c := range []cloudstore.Clip{

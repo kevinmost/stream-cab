@@ -438,7 +438,7 @@ func addClips(ctx context.Context, dvr *media.DVRManager, chunks []media.DVRChun
 		if err != nil {
 			return fmt.Errorf("clip of %q: %w", song.Title, err)
 		}
-		thumb, err := dvr.EnsureClipThumbnail(ctx, id, res.Path, res.DurationSec)
+		thumb, err := dvr.EnsureClipThumbnail(ctx, id, res.Path, res.DurationSec, 0)
 		if err != nil {
 			return err
 		}

@@ -294,15 +294,39 @@ type DVRSongAnnotation struct {
 	EndTime   time.Time `json:"end_time" firestore:"end_time"`
 	// TailSec is how much of the end of the range is padding after the last sighting of the
 	// song's final screen. It is 0 for daemons that do not pad ranges.
-	TailSec float64         `json:"tail_sec,omitempty" firestore:"tail_sec,omitempty"`
-	Outcome string          `json:"outcome,omitempty" firestore:"outcome,omitempty"`
-	Title   string          `json:"title,omitempty" firestore:"title,omitempty"`
-	Players []DVRSongPlayer `json:"players,omitempty" firestore:"players,omitempty"`
+	TailSec float64 `json:"tail_sec,omitempty" firestore:"tail_sec,omitempty"`
+	// ResultAt is when the results screen first showed everything that was read from it. It is
+	// zero if no score was read. Use ResultTime to find a frame of the results.
+	ResultAt time.Time       `json:"result_at,omitzero" firestore:"result_at,omitempty"`
+	Outcome  string          `json:"outcome,omitempty" firestore:"outcome,omitempty"`
+	Title    string          `json:"title,omitempty" firestore:"title,omitempty"`
+	Players  []DVRSongPlayer `json:"players,omitempty" firestore:"players,omitempty"`
 }
 
 // SightedEnd returns when the song's final screen was last seen, without padding.
 func (s DVRSongAnnotation) SightedEnd() time.Time {
 	return s.EndTime.Add(-time.Duration(s.TailSec * float64(time.Second)))
+}
+
+// resultMargin keeps ResultTime away from the frames where the final screen fades in or out.
+const resultMargin = time.Second
+
+// ResultTime returns a moment when the song's final screen is fully shown, or zero if the song
+// ended without one.
+func (s DVRSongAnnotation) ResultTime() time.Time {
+	if s.Outcome == SongOutcomeEndedEarly {
+		return time.Time{}
+	}
+	at := s.SightedEnd()
+	if s.ResultAt.IsZero() {
+		at = at.Add(-resultMargin)
+	} else if shown := s.ResultAt.Add(resultMargin); shown.Before(at) {
+		at = shown
+	}
+	if at.Before(s.StartTime) {
+		return s.StartTime
+	}
+	return at
 }
 
 // CabTimeline holds the latest rolling DVR chunk manifest, HLS generations, and annotations synced by a cab daemon.

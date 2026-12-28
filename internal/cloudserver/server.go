@@ -1797,11 +1797,13 @@ type dvrSongPlayerView struct {
 }
 
 type dvrSongView struct {
-	StartTime time.Time           `json:"start_time"`
-	EndTime   time.Time           `json:"end_time"`
-	Outcome   string              `json:"outcome,omitempty"`
-	Title     string              `json:"title"`
-	Players   []dvrSongPlayerView `json:"players"`
+	StartTime time.Time `json:"start_time"`
+	EndTime   time.Time `json:"end_time"`
+	// ResultAt is a moment when the song's results are on screen. Absent if they never were.
+	ResultAt time.Time           `json:"result_at,omitzero"`
+	Outcome  string              `json:"outcome,omitempty"`
+	Title    string              `json:"title"`
+	Players  []dvrSongPlayerView `json:"players"`
 }
 
 type dvrChunkView struct {
@@ -2318,6 +2320,7 @@ func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlu
 			out = append(out, dvrSongView{
 				StartTime: song.StartTime.UTC(),
 				EndTime:   song.EndTime.UTC(),
+				ResultAt:  song.ResultTime().UTC(),
 				Outcome:   song.Outcome,
 				Title:     strings.TrimSpace(song.Title),
 				Players:   players,
@@ -4333,9 +4336,14 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			if end.Before(start) {
 				end = start
 			}
+			resultAt := sng.ResultAt.UTC()
+			if resultAt.Before(start) || resultAt.After(end) {
+				resultAt = time.Time{}
+			}
 			songs = append(songs, cloudstore.DVRSongAnnotation{
 				StartTime: start,
 				EndTime:   end,
+				ResultAt:  resultAt,
 				TailSec:   min(max(sng.TailSec, 0), end.Sub(start).Seconds()),
 				Outcome:   outcome,
 				Title:     title,
@@ -4495,12 +4503,32 @@ func (s *Server) handleDaemonClaimClip(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to claim clip."})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"clip_id":    clip.ID,
 		"start_time": clip.StartTime,
 		"end_time":   clip.EndTime,
 		"title":      clip.Title,
-	})
+	}
+	tl, err := s.getCabTimelineCached(r.Context(), cab.ID)
+	if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
+		s.cfg.Logger.Warn("Reading the timeline for a clip thumbnail failed", "cab_id", cab.ID, "clip_id", clip.ID, "err", err)
+	}
+	if at := lastResultTime(tl.Songs, clip.StartTime, clip.EndTime); !at.IsZero() {
+		resp["thumbnail_at"] = at
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// lastResultTime returns when the last results shown between start and end are on screen, or
+// zero if there are none.
+func lastResultTime(songs []cloudstore.DVRSongAnnotation, start, end time.Time) time.Time {
+	var last time.Time
+	for _, song := range songs {
+		if at := song.ResultTime(); !at.Before(start) && at.Before(end) && at.After(last) {
+			last = at
+		}
+	}
+	return last
 }
 
 func (s *Server) handleDaemonClipProgress(w http.ResponseWriter, r *http.Request) {

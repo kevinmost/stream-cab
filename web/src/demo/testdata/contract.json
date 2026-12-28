@@ -431,6 +431,7 @@
               "user_sub?": "string"
             }
           ],
+          "result_at?": "string",
           "start_time": "string",
           "title": "string"
         }

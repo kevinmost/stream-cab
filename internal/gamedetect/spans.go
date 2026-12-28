@@ -421,6 +421,7 @@ func (t *AnnotationTracker) SnapshotSongs() []cloudstore.DVRSongAnnotation {
 			StartTime: s.StartTime,
 			EndTime:   s.EndTime,
 			TailSec:   s.TailSec,
+			ResultAt:  s.ResultAt,
 			Outcome:   s.Outcome,
 			Title:     s.Title,
 			Players:   players,

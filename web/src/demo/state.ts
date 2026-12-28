@@ -19,6 +19,7 @@ export interface DemoFeed {
 export interface DemoSong {
   start_time: string;
   end_time: string;
+  result_at?: string;
   outcome?: "failed" | "ended_early";
   title: string;
   /** Position in song_clips. */

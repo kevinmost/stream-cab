@@ -1,6 +1,7 @@
 package gamedetect
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -289,6 +290,9 @@ func (t *AnnotationTracker) recordOutcomeLocked(now time.Time, outcome string, s
 		Title:   title,
 		Players: players,
 	}
+	if hasScore(players) {
+		next.ResultAt = now
+	}
 
 	if t.open != nil {
 		if now.Sub(t.open.LastStage) < stageAbsentBeforeEnd {
@@ -328,7 +332,9 @@ func (t *AnnotationTracker) recordOutcomeLocked(now time.Time, outcome string, s
 			if len(title) > len(last.Title) {
 				last.Title = title
 			}
-			mergeSongPlayers(last, players)
+			if mergeSongPlayers(last, players) && hasScore(players) {
+				last.ResultAt = now
+			}
 			return true
 		}
 	}
@@ -345,6 +351,10 @@ func (t *AnnotationTracker) recordOutcomeLocked(now time.Time, outcome string, s
 	}
 	t.appendSongLocked(next)
 	return true
+}
+
+func hasScore(players []cloudstore.DVRSongPlayer) bool {
+	return slices.ContainsFunc(players, func(p cloudstore.DVRSongPlayer) bool { return p.Score > 0 })
 }
 
 // markPlayersWithoutPlateLocked marks players of the latest song as failed once their final

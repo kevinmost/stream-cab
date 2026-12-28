@@ -217,6 +217,8 @@ export interface DVRSongPlayer {
 export interface DVRSongItem {
   start_time: string;
   end_time: string;
+  /** A moment when the song's results are on screen. Absent if they never were. */
+  result_at?: string;
   /** Absent for songs that finished normally. */
   outcome?: "failed" | "ended_early";
   title: string;

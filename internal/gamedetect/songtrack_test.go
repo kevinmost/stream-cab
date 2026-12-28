@@ -109,6 +109,9 @@ func TestStageTrackingFailedThenResult(t *testing.T) {
 	if s.Title != "Selected Song" || len(s.Players) != 1 {
 		t.Fatalf("unexpected song info: %+v", s)
 	}
+	if !s.ResultAt.Equal(at(86)) {
+		t.Fatalf("ResultAt = %v, want when the final score appeared (%v)", s.ResultAt, at(86))
+	}
 	p := s.Players[0]
 	if p.RawTag != "ALICE#1234" || p.Chart != "S21" || p.Score != 333792 || p.Plate != "" {
 		t.Fatalf("unexpected player: %+v", p)
@@ -262,6 +265,9 @@ func TestStageTrackingPassAndFailFromPlates(t *testing.T) {
 	}
 	results(40, 900000, true)
 	p := wantSongs(t, tr, 1)[0].Players
+	if got := wantSongs(t, tr, 1)[0].ResultAt; !got.Equal(at(40)) {
+		t.Fatalf("ResultAt = %v, want when the plate appeared (%v)", got, at(40))
+	}
 	if p[0].Result != cloudstore.PlayerPassed || p[0].Plate != "ROUGH" || p[1].Result != cloudstore.PlayerFailed || p[1].Plate != "" {
 		t.Fatalf("got %+v", p)
 	}
