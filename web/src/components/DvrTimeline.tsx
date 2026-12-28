@@ -518,13 +518,13 @@ export function DvrTimeline({
       const start = clamp(rawStart, minStartMs, maxEndMs);
       const end = clamp(Math.max(rawStart, rawEnd), minStartMs, maxEndMs);
       const leftPct = ((start - minStartMs) / spanMs) * 100;
-      const widthPct = Math.max(0.8, ((end - start) / spanMs) * 100);
+      const widthPct = ((end - start) / spanMs) * 100;
       lanes[laneIdx].players.push({
         key,
         startMs: start,
         endMs: end,
         leftPct,
-        widthPct: Math.min(widthPct, 100 - leftPct),
+        widthPct,
         isMe: p.is_me,
         anyMapped: p.mapped,
         label: p.label,
@@ -565,7 +565,7 @@ export function DvrTimeline({
       const start = clamp(rawStart, minStartMs, maxEndMs);
       const end = clamp(Math.max(rawStart, rawEnd), minStartMs, maxEndMs);
       const leftPct = ((start - minStartMs) / spanMs) * 100;
-      const widthPct = Math.min(Math.max(0.8, ((end - start) / spanMs) * 100), 100 - leftPct);
+      const widthPct = ((end - start) / spanMs) * 100;
       const baseTitle = song.title?.trim() || "";
       const outcomeLabel =
         song.outcome === "failed" ? "Failed" : song.outcome === "ended_early" ? "Ended early" : "";
@@ -1501,19 +1501,14 @@ export function DvrTimeline({
   const hoverPct = hoverMs !== null && spanMs > 0 ? ((hoverMs - minStartMs) / spanMs) * 100 : null;
   const visibleViewSec = spanMs > 0 ? spanMs / clampedZoom / 1000 : 0;
 
-  const bufferSummary =
-    spanMs > 0
-      ? `${formatSpanDuration(spanMs / 1000)} buffered · ${cab.dvr_retention_hours || 6}h retention${cab.low_bitrate_preview ? " · 720p preview" : ""}`
-      : `${cab.dvr_retention_hours || 6}h rolling retention`;
-
   return (
-    <section className="space-y-4 rounded-2xl border border-border bg-surface p-4 shadow-xl shadow-black/25 sm:p-5">
+    <div className="space-y-4">
       {/* Header row */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="min-w-0">
-          <h2 className="text-base font-semibold text-ink">Live DVR · {cab.name}</h2>
-          <p className="mt-0.5 text-xs text-muted">{bufferSummary}</p>
-        </div>
+        <p className="text-xs text-muted">
+          Keeps the last {cab.dvr_retention_hours || 6}h
+          {cab.low_bitrate_preview ? " · 720p preview" : ""}
+        </p>
 
         <div className="flex flex-wrap items-center gap-2">
           {hlsPlaylistUrl ? (
@@ -1526,13 +1521,9 @@ export function DvrTimeline({
                   window.requestAnimationFrame(() => scrollToTimestamp(maxEndMs, "end"));
                 }
               }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
+              className="rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-ink transition hover:border-border-strong hover:bg-elevated"
             >
-              <span
-                className={`h-2 w-2 rounded-full ${cab.online && cab.recording_active ? "bg-ok animate-pulse-dot" : "bg-subtle"}`}
-                aria-hidden="true"
-              />
-              <span>Live</span>
+              Jump to live
             </button>
           ) : null}
 
@@ -1965,9 +1956,9 @@ export function DvrTimeline({
                                   zoomToSelection(nextStart, nextEnd);
                                 }}
                                 style={{ left: `${ann.leftPct}%`, width: `${ann.widthPct}%` }}
-                                className={`absolute top-0.5 bottom-0.5 flex items-center overflow-clip rounded-md border px-1.5 text-[10px] font-semibold whitespace-nowrap transition ${cls}`}
+                                className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center overflow-clip rounded-md border text-[10px] font-semibold whitespace-nowrap transition ${cls}`}
                               >
-                                <span className="sticky left-1.5 max-w-full truncate">{ann.label}</span>
+                                <span className="sticky left-0 max-w-full truncate px-1.5">{ann.label}</span>
                               </button>
                             );
                           })}
@@ -2002,9 +1993,9 @@ export function DvrTimeline({
                                     zoomToSelection(nextStart, nextEnd);
                                   }}
                                   style={{ left: `${song.leftPct}%`, width: `${song.widthPct}%` }}
-                                  className={`absolute top-0.5 bottom-0.5 flex items-center overflow-clip rounded-md border px-1.5 text-[10px] font-medium whitespace-nowrap transition ${cls}`}
+                                  className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center overflow-clip rounded-md border text-[10px] font-medium whitespace-nowrap transition ${cls}`}
                                 >
-                                  <span className="sticky left-1.5 max-w-full truncate">{song.pillLabel}</span>
+                                  <span className="sticky left-0 max-w-full truncate px-1.5">{song.pillLabel}</span>
                                 </button>
                               );
                             })}
@@ -2070,7 +2061,7 @@ export function DvrTimeline({
                       className="pointer-events-none absolute inset-y-0 border-y-2 border-indigo-400/90"
                       style={{
                         left: `${startPct}%`,
-                        width: `${Math.max(0.5, endPct - startPct)}%`,
+                        width: `${Math.max(0, endPct - startPct)}%`,
                       }}
                     />
 
@@ -2252,6 +2243,6 @@ export function DvrTimeline({
           </div>
         </div>
       )}
-    </section>
+    </div>
   );
 }
