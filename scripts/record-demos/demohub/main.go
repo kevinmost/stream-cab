@@ -264,6 +264,7 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, spritesDir, c
 		RecordingActive:   true,
 		SplitSupported:    true,
 		DVRRetentionHours: 6,
+		Report:            demoReport(),
 		DVRChunkCount:     4,
 		DVRSpanSec:        1200,
 		OBSVersion:        "31.0.2",
@@ -280,6 +281,7 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, spritesDir, c
 		RecordingActive:   true,
 		SplitSupported:    true,
 		DVRRetentionHours: 6,
+		Report:            demoReport(),
 		DVRChunkCount:     4,
 		DVRSpanSec:        1200,
 		OBSVersion:        "31.0.2",
@@ -459,6 +461,7 @@ func runSimulatedDaemon(ctx context.Context, st *cloudstore.SQLiteStore, clipsDi
 				RecordingActive:   true,
 				SplitSupported:    true,
 				DVRRetentionHours: 6,
+				Report:            demoReport(),
 				DVRChunkCount:     4,
 				DVRSpanSec:        1200,
 				OBSVersion:        "31.0.2",
@@ -738,4 +741,14 @@ func buildSampleMP4(ctx context.Context, tmpDir string) ([]byte, error) {
 		return nil, fmt.Errorf("ffmpeg sample mp4: %w (%s)", err, string(out))
 	}
 	return os.ReadFile(outPath)
+}
+
+// demoReport is what a healthy cab says about its disk and recording settings.
+func demoReport() *cloudstore.CabReport {
+	const gb = 1 << 30
+	return &cloudstore.CabReport{SplitMinutes: 5, KeepRecording: true, Storage: &cloudstore.CabStorage{
+		RecordingsFreeBytes: 210 * gb, RecordingsTotalBytes: 476 * gb, DataFreeBytes: 210 * gb, DataTotalBytes: 476 * gb, SameDrive: true,
+		RecordingsBytes: 22 * gb, PreviewBytes: 10 * gb, ClipsBytes: 3 * gb,
+		RecordingsBytesPerHour: 4 * gb, PreviewBytesPerHour: 2 * gb, ClipBytesPerDay: 3 * gb, LiveHours: 6,
+	}}
 }

@@ -885,6 +885,7 @@ func (s *FirestoreStore) UpdateCabHeartbeat(ctx context.Context, cabID string, h
 		{Path: "obs_version", Value: hb.OBSVersion},
 		{Path: "daemon_version", Value: hb.DaemonVersion},
 		{Path: "obs_sources", Value: hb.OBSSources},
+		{Path: "report", Value: hb.Report},
 		{Path: "last_seen_at", Value: seen},
 	})
 	if isNotFoundErr(err) {
@@ -933,6 +934,19 @@ func (s *FirestoreStore) UpdateCabSettings(ctx context.Context, cabID string, se
 	}
 	if settings.LowBitratePreview != nil {
 		updates = append(updates, firestore.Update{Path: "low_bitrate_preview", Value: *settings.LowBitratePreview})
+	}
+	for path, v := range map[string]*int{
+		"live_retention_hours": settings.LiveRetentionHours,
+		"clip_retention_days":  settings.ClipRetentionDays,
+		"max_clips_per_user":   settings.MaxClipsPerUser,
+		"split_minutes":        settings.SplitMinutes,
+	} {
+		if v != nil {
+			updates = append(updates, firestore.Update{Path: path, Value: *v})
+		}
+	}
+	if settings.KeepRecording != nil {
+		updates = append(updates, firestore.Update{Path: "keep_recording", Value: *settings.KeepRecording})
 	}
 	_, err := s.client.Collection("cabs").Doc(cabID).Update(ctx, updates)
 	if isNotFoundErr(err) {

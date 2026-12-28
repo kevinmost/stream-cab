@@ -2,7 +2,7 @@
 
 ## Goal
 
-Give any arcade or rhythm-game community clean player and operator URLs (`/<slug>` and `/admin`) for scrubbing a continuous 6-hour OBS DVR timeline, extracting private 24-hour MP4 clips of any length, and optionally uploading chosen clips directly to players' **personal YouTube accounts** as **unlisted** videos—with **zero Google PII** collected (`openid` only), **zero OAuth secrets on arcade PCs**, and **zero inbound ports** on arcade networks.
+Give any arcade or rhythm-game community clean player and operator URLs (`/<slug>` and `/admin`) for scrubbing a continuous OBS DVR timeline (6 hours by default), extracting private, self-deleting MP4 clips of any length, and optionally uploading chosen clips directly to players' **personal YouTube accounts** as **unlisted** videos—with **zero Google PII** collected (`openid` only), **zero OAuth secrets on arcade PCs**, and **zero inbound ports** on arcade networks.
 
 ## Architecture
 
@@ -33,7 +33,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    │     ├── Watches RecordFileChanged / RecordStateChanged for closed .mkv chunks
    │     └── Serialized SplitRecordFile for live-edge clip extraction & Admin Test DVR Split
    ├── Media & DVR Manager (internal/media)
-   │     ├── Live HLS tailer: tails active .mkv into ffmpeg -> ~4s fMP4 segments (6h retention)
+   │     ├── Live HLS tailer: tails active .mkv into ffmpeg -> ~4s fMP4 segments (1-24h retention)
    │     ├── Backfills recent finalized .mkv chunks on startup; optional 720p30 low-bitrate mode
    │     ├── Compact 240×136 filmstrip JPEGs & audio waveform peaks (refreshed near live edge)
    │     └── Lossless multi-chunk ffmpeg concat (-c copy, HLS fallback) -> clips/<id>.mp4
@@ -63,8 +63,8 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
 4. **Continuous OBS `.mkv` DVR & Live fMP4/HLS Segmenting:**
    - OBS records continuously to Matroska Video (`.mkv`) with Automatic File Splitting enabled (avoiding known time-split issues in Hybrid MP4) and `(Use stream encoder)` when streaming for zero extra encoding overhead.
    - `HLSManager` (`internal/media/hls.go`) continuously tails the actively growing `.mkv` file into local `ffmpeg` (`-f matroska -i pipe:0`) to emit ~4s fMP4/HLS segments (`init-<gen>.mp4`, `seg-<gen>-%06d.m4s`) with `independent_segments+temp_file`. Default mode uses `-c:v copy` (with `-c:a copy` if source audio is AAC, else `-c:a aac -b:a 160k` for iOS Safari compatibility). An optional per-cab **Low-bandwidth live preview** toggle (`low_bitrate_preview`, editable by any Arcade Admin) transcodes preview segments to 720p30 (~2 Mbps) without affecting clip or YouTube quality.
-   - On startup, `HLSManager.BackfillChunks` fills in any finalized `.mkv` chunks not yet segmented; `HLSManager.Prune` and `DVRManager.PruneOldChunks` keep local SSD usage bounded to the 6-hour retention window.
-   - To stay well under Firestore's 1 MiB document limit, `CabTimeline.HLSGenerations` packs contiguous runs as `{id, start_time, first_seq, durations_ms}` (~25 KB for 6 hours of 4s segments).
+   - On startup, `HLSManager.BackfillChunks` fills in any finalized `.mkv` chunks not yet segmented; `HLSManager.Prune` and `DVRManager.PruneOldChunks` keep local SSD usage bounded to the live view retention window (6 hours by default).
+   - To stay well under Firestore's 1 MiB document limit, `CabTimeline.HLSGenerations` packs contiguous runs as `{id, start_time, first_seq, durations_ms}` (~25 KB for 6 hours of 4s segments). This is also why live view is capped at 24 hours and splits at no less than 3 minutes.
 
 5. **Live Playback, Filmstrips & Lossless Live-Edge Clip Extraction:**
    - The web UI embeds a playable `<video>` (native HLS on iOS/Safari, `hls.js` elsewhere) synced bidirectionally with the zoomable waveform and compact `240×136` filmstrip (`EnsureStoryboard` + periodic live-edge refresh every ~25s).
@@ -104,6 +104,14 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
     - **Fail-closed refusal rules:** Because cab PCs are often physically unreachable, any setup failure leaves the daemon running. The daemon checks and claims the restart synchronously under its lock so no new commands, clips, or upload jobs start from the same or later heartbeats. It refuses with active work counts if any other command, clip extraction, or upload job is in progress, or if no restart handler is configured. Running version updates block restart; a failed update in retry cooldown lets only `restart` through.
     - **Execution order:** Report `running` (server must accept it so the command cannot replay after restart) → prepare restart (on Windows, verify the executable and query the configured Scheduled Task under a 10s timeout, then spawn the detached restart helper; on Unix, verify the executable for `syscall.Exec`) → best-effort report `done` (1s timeout) → exit/re-exec.
     - **Known limits / accepted risks:** There is no force option, so a hung clip extraction or stuck upload blocks restart until it finishes or fails. On Windows, if the Scheduled Task is disabled or `schtasks /Run` fails after the daemon exits, the cab stays stopped until someone restarts it at the PC.
+
+12. **Remote Storage & Recording Settings (`cabcontrol.go`, `internal/daemon/control.go`):**
+    - Admin changes are saved on the cab document and returned in every heartbeat reply. The daemon applies them when they change and keeps them in `<data>/remote-settings.json`, so they survive restarts and override `daemon.json`. The endpoints refuse changes for cabs that are offline or run a version without support.
+    - The daemon reports `CabReport` (disk usage, footage rates, recording state, OBS settings that differ) with each heartbeat. `CabStorage.Fits` decides whether new retention values fit; `web/src/lib/storage.ts` mirrors it for live estimates.
+    - `configure_obs` applies the recommended OBS settings only when an admin asks, and starts recording again even if a change fails.
+    - **Low disk:** the daemon keeps 10 GB free by shortening live view, to 1 hour at least, then pauses auto-saves. It never deletes saved clips for space.
+    - **Clip limit:** per player and cab. A new clip replaces the oldest auto-saved one; manual saves return 409 `clip_limit_replace` until the player confirms that exact clip with `replace_clip_id`. Manual clips and clips with an unfinished YouTube upload are skipped.
+    - **Clip deletion:** the server sends deleted clip IDs in the heartbeat reply. Every 3 hours the daemon also posts its clip IDs to `/daemon/v1/clips/reconcile` and deletes only the ones the server names, so an unreachable server never causes deletions.
 
 ## Repo Layout
 

@@ -17,7 +17,7 @@ function PrivacyPage() {
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">What Stream Cab does</h2>
           <p>
-            Stream Cab automatically saves private 24-hour MP4 clips of songs you play once an
+            Stream Cab automatically saves private MP4 clips of songs you play once an
             arcade admin links your AMPass or game tag, lets players an admin has given live
             view open the live DVR timeline to extract clips manually, and lets players optionally
             upload a chosen clip directly from the arcade capture PC to their own YouTube channel as an{" "}
@@ -33,8 +33,12 @@ function PrivacyPage() {
           <p>
             Once an arcade admin links your AMPass or game tag to your account for that arcade,
             songs you play on that arcade&apos;s cabs (unless an admin turns automatic clips off on
-            a cab) are saved automatically as private clips visible only to you and deleted after
-            24 hours. There is no player setting to turn automatic clips off. You can delete
+            a cab) are saved automatically as private clips visible only to you. They are stored on
+            the arcade&apos;s capture PC, with temporary copies on the Stream Cab server when
+            streamed, and deleted after a period set by the arcade&apos;s admins (24 hours by
+            default). Admins also set how many clips each player can have on a cab. At that limit,
+            your oldest automatic clip is deleted early to make room for a new one; clips you saved
+            by hand are not. There is no player setting to turn automatic clips off. You can delete
             individual clips at any time, and you can ask an arcade admin to unlink your tag to
             stop future automatic clips.
           </p>
@@ -155,8 +159,9 @@ function PrivacyPage() {
           </p>
           <p>
             Live DVR preview segments, 5-second filmstrip thumbnails, and private extracted MP4
-            clips remain stored locally on the participating arcade&apos;s capture PC (default
-            6-hour rolling DVR retention and 24-hour clip expiration) and are streamed on demand
+            clips remain stored locally on the participating arcade&apos;s capture PC for periods set by the
+            arcade&apos;s admins (by default, 6 hours of rolling DVR footage and 24 hours for
+            clips), and are streamed on demand
             through an encrypted outbound tunnel and a bounded temporary relay cache on the Stream
             Cab server. Private clips are accessible only to the session that extracted them.
           </p>

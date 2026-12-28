@@ -47,7 +47,9 @@ type Status struct {
 	ProfileChecked    bool     `json:"-"`
 	SplitConfigOK     bool     `json:"-"`
 	ConfigWarning     string   `json:"-"`
-	Error             string   `json:"error,omitempty"`
+	// ProfileChanges lists the settings that ConfigureDVRProfile would change.
+	ProfileChanges []ProfileChange `json:"-"`
+	Error          string          `json:"error,omitempty"`
 }
 
 func statusEqual(a, b Status) bool {
@@ -60,6 +62,7 @@ func statusEqual(a, b Status) bool {
 		a.SplitConfigOK == b.SplitConfigOK &&
 		a.ConfigWarning == b.ConfigWarning &&
 		a.Error == b.Error &&
+		slices.Equal(a.ProfileChanges, b.ProfileChanges) &&
 		slices.Equal(a.InputSources, b.InputSources)
 }
 
@@ -87,7 +90,9 @@ type Client struct {
 	writeMu             sync.Mutex
 	status              Status
 	autoStartRecording  bool
+	configuring         bool // set while settings are applied, so that the watchdog leaves recording alone
 	targetChunkMinutes  int
+	targetRecordDir     string
 	recordCheckInterval time.Duration
 	recordRestartDelay  time.Duration
 	recordRetryBase     time.Duration
@@ -121,12 +126,13 @@ func (c *Client) SetAutoStartRecording(enabled bool) {
 	c.mu.Lock()
 	c.autoStartRecording = enabled
 	c.mu.Unlock()
+	c.wakeRecordWatchdog()
 }
 
 func (c *Client) isAutoStartRecording() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.autoStartRecording
+	return c.autoStartRecording && !c.configuring
 }
 
 func (c *Client) getRecordCheckInterval() time.Duration {
@@ -176,6 +182,14 @@ func (c *Client) SetTargetChunkMinutes(mins int) {
 	}
 	c.mu.Lock()
 	c.targetChunkMinutes = mins
+	c.mu.Unlock()
+}
+
+// SetTargetRecordDir configures the recording folder checked against the OBS profile. Empty accepts
+// any folder.
+func (c *Client) SetTargetRecordDir(dir string) {
+	c.mu.Lock()
+	c.targetRecordDir = strings.TrimSpace(dir)
 	c.mu.Unlock()
 }
 
@@ -783,10 +797,10 @@ func (c *Client) refreshRecordDirectory(ctx context.Context) {
 
 func (c *Client) refreshProfileConfig(ctx context.Context) {
 	c.mu.RLock()
-	targetMins := c.targetChunkMinutes
+	targetMins, targetDir := c.targetChunkMinutes, c.targetRecordDir
 	c.mu.RUnlock()
 
-	report, err := c.InspectDVRProfile(ctx, targetMins, "")
+	report, err := c.InspectDVRProfile(ctx, targetMins, targetDir)
 	if err != nil {
 		c.logger.Debug("OBS profile inspection skipped", "err", err)
 		return
@@ -802,6 +816,7 @@ func (c *Client) refreshProfileConfig(ctx context.Context) {
 		s.ProfileChecked = true
 		s.SplitConfigOK = report.SplitConfigOK
 		s.ConfigWarning = warning
+		s.ProfileChanges = report.Changes
 	})
 }
 

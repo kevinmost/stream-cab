@@ -53,11 +53,10 @@ const (
 	robotsTxtBody          = "User-agent: *\nAllow: /$\nAllow: /privacy\nAllow: /terms\nAllow: /favicon.svg\nAllow: /.well-known/security.txt\nDisallow: /\n"
 	oauthStateTTL          = 10 * time.Minute
 	splitCooldown          = 15 * time.Second
-	clipRetention          = 24 * time.Hour
 	staleUploadRetryAfter  = 15 * time.Minute
 	maxClipTitleRunes      = 100
 	inviteTTL              = 14 * 24 * time.Hour
-	maxTimelineHLSSegments = 10000
+	maxTimelineHLSSegments = 24000 // 24 hours of 4-second segments, and some to spare
 	timelineCacheTTL       = 2 * time.Second
 	releaseCacheTTL        = 10 * time.Minute
 	releaseErrCacheTTL     = 5 * time.Minute
@@ -118,6 +117,10 @@ type Server struct {
 
 	autoSaveStampMu sync.Mutex
 	autoSaveStamped map[string]bool
+
+	clipLimitMu   sync.Mutex // held from counting a player's clips to saving a new one
+	clipDeletesMu sync.Mutex
+	clipDeletes   map[string][]string // by cab
 
 	demo atomic.Pointer[demo.Bundle] // nil until the public demo's footage is ready
 }
@@ -190,6 +193,7 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 		timelineGen:     make(map[string]uint64),
 		timelineTTL:     timelineCacheTTL,
 		autoSaveStamped: make(map[string]bool),
+		clipDeletes:     make(map[string][]string),
 	}
 	s.registerRoutes()
 	return s
@@ -406,6 +410,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}", s.handleAdminUpdateCab)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/test-detection", s.handleAdminTestCabDetection)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/restart", s.handleAdminRestartCab)
+	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}/storage", s.handleAdminUpdateCabStorage)
+	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}/recording", s.handleAdminUpdateCabRecording)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/configure-obs", s.handleAdminConfigureOBS)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/game-tags", s.handleAdminSetGameTag)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/players/{userSub}", s.handleAdminUpdatePlayer)
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/players/{userSub}", s.handleAdminRemovePlayer)
@@ -418,6 +425,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /daemon/v1/dvr/timeline", s.handleDaemonUploadDVRTimeline)
 	s.mux.HandleFunc("POST /daemon/v1/commands/{cmdId}/result", s.handleDaemonCommandResult)
 	s.mux.HandleFunc("POST /daemon/v1/commands/{cmdId}", s.handleDaemonCommandResult)
+	s.mux.HandleFunc("POST /daemon/v1/clips/reconcile", s.handleDaemonReconcileClips)
 	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/claim", s.handleDaemonClaimClip)
 	s.mux.HandleFunc("POST /daemon/v1/clips/{clipId}/progress", s.handleDaemonClipProgress)
 	s.mux.HandleFunc("POST /daemon/v1/jobs/{jobId}/claim", s.handleDaemonClaimJob)
@@ -1757,6 +1765,7 @@ type cabView struct {
 	DVRRetentionHours int       `json:"dvr_retention_hours"`
 	DVRSpanSec        float64   `json:"dvr_span_sec"`
 	LastSeenAt        time.Time `json:"last_seen_at"`
+	cabLimitsView
 }
 
 type dvrAnnotationPlayerView struct {
@@ -1825,6 +1834,7 @@ func toCabView(c cloudstore.Cab, now time.Time) cabView {
 		DVRRetentionHours: c.DVRRetentionHours,
 		DVRSpanSec:        c.DVRSpanSec,
 		LastSeenAt:        c.LastSeenAt,
+		cabLimitsView:     toCabLimitsView(c, now),
 	}
 }
 
@@ -1905,7 +1915,7 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		cabViews = append(cabViews, toCabView(c, now))
 	}
 
-	rawClips, err := s.store.ListClipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 150)
+	rawClips, err := s.store.ListClipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, allClipsLimit)
 	if err != nil {
 		s.cfg.Logger.Error("ListClipsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
 		rawClips = nil
@@ -2676,6 +2686,8 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 		StartTime string `json:"start_time"`
 		EndTime   string `json:"end_time"`
 		Title     string `json:"title"`
+		// ReplaceClipID is the auto-saved clip that the player agreed to lose.
+		ReplaceClipID string `json:"replace_clip_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
@@ -2715,6 +2727,34 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.clipLimitMu.Lock()
+	defer s.clipLimitMu.Unlock()
+	shelf, err := s.loadClipShelf(r.Context(), authRes.user.GoogleSub, authRes.cab, now)
+	if err != nil {
+		s.cfg.Logger.Error("Counting clips failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue clip extraction."})
+		return
+	}
+	var replaced *cloudstore.Clip
+	if limit := authRes.cab.ClipLimit(); len(shelf.clips) >= limit {
+		replaced = shelf.oldestAutoSaved()
+		if replaced == nil {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error_code": "clip_limit",
+				"error":      shelf.fullMessage(),
+			})
+			return
+		}
+		if req.ReplaceClipID != replaced.ID {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error_code": "clip_limit_replace",
+				"error":      fmt.Sprintf("You have %d of %d clips on this cab.", len(shelf.clips), limit),
+				"replace":    map[string]any{"id": replaced.ID, "title": replaced.Title, "created_at": replaced.CreatedAt},
+			})
+			return
+		}
+	}
+
 	clip := cloudstore.Clip{
 		ID:           uuid.NewString(),
 		ArcadeSlug:   authRes.arcade.Slug,
@@ -2729,12 +2769,17 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 		StatusDetail: "Queued — waiting for cab daemon…",
 		CreatedAt:    now,
 		UpdatedAt:    now,
-		ExpiresAt:    now.Add(clipRetention),
+		ExpiresAt:    now.Add(authRes.cab.ClipRetention()),
 	}
 	if err := s.store.CreateClip(r.Context(), clip); err != nil {
 		s.cfg.Logger.Error("CreateClip failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "clip_id", clip.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue clip extraction."})
 		return
+	}
+	if replaced != nil {
+		if err := s.deleteClip(r.Context(), *replaced); err != nil {
+			s.cfg.Logger.Warn("Deleting the replaced clip failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "clip_id", replaced.ID, "err", err)
+		}
 	}
 	if err := s.store.TouchCabActivity(r.Context(), authRes.cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
 		s.cfg.Logger.Warn("TouchCabActivity failed after CreateClip", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "clip_id", clip.ID, "err", err)
@@ -2800,7 +2845,7 @@ func (s *Server) handleDeleteClip(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
 		return
 	}
-	if err := s.store.DeleteClip(r.Context(), clip.ID); err != nil {
+	if err := s.deleteClip(r.Context(), clip); err != nil {
 		if errors.Is(err, cloudstore.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
 			return
@@ -3071,6 +3116,8 @@ type adminCabView struct {
 	OBSVersion        string    `json:"obs_version,omitempty"`
 	DaemonVersion     string    `json:"daemon_version,omitempty"`
 	LastSeenAt        time.Time `json:"last_seen_at"`
+	cabLimitsView
+	cabControlView
 }
 
 type adminPlayerView struct {
@@ -3232,6 +3279,8 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			OBSVersion:        c.OBSVersion,
 			DaemonVersion:     c.DaemonVersion,
 			LastSeenAt:        c.LastSeenAt,
+			cabLimitsView:     toCabLimitsView(c, now),
+			cabControlView:    toCabControlView(c),
 		})
 	}
 
@@ -4050,13 +4099,18 @@ func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"obs_capture_source":  cab.OBSCaptureSource,
 		"tunnel_enabled":      true, // kept for backwards compatibility with pre-0.6.21 daemons
 		"low_bitrate_preview": cab.LowBitratePreview,
-		"next_poll_sec":       nextPoll,
-		"server_version":      s.cfg.ServerVersion,
-		"desired_version":     s.desiredDaemonVersion(r.Context()),
-		"release_repo":        s.cfg.ReleaseRepo,
-		"pending_commands":    pendingCmds,
-		"pending_clips":       pendingClips,
-		"pending_jobs":        pendingJobs,
+		// Zero or null until an admin saves a value.
+		"live_retention_hours": cab.LiveRetentionHours,
+		"split_minutes":        cab.SplitMinutes,
+		"keep_recording":       cab.KeepRecording,
+		"delete_clip_ids":      s.takeClipDeletes(cab.ID),
+		"next_poll_sec":        nextPoll,
+		"server_version":       s.cfg.ServerVersion,
+		"desired_version":      s.desiredDaemonVersion(r.Context()),
+		"release_repo":         s.cfg.ReleaseRepo,
+		"pending_commands":     pendingCmds,
+		"pending_clips":        pendingClips,
+		"pending_jobs":         pendingJobs,
 	})
 }
 
@@ -4388,6 +4442,8 @@ func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Reques
 			switch cmd.Type {
 			case "test_detection":
 				detail = "Detection test completed."
+			case configureOBSCommandType:
+				detail = "OBS settings changed."
 			case "restart":
 				detail = "Restart started; the cab daemon should reconnect shortly."
 			default:
@@ -4505,7 +4561,7 @@ func (s *Server) handleDaemonClipProgress(w http.ResponseWriter, r *http.Request
 		clip.ErrorMessage = req.ErrorMessage
 	}
 	if clip.Status == cloudstore.ClipStatusReady && clip.ExpiresAt.IsZero() {
-		clip.ExpiresAt = time.Now().UTC().Add(clipRetention)
+		clip.ExpiresAt = time.Now().UTC().Add(cab.ClipRetention())
 	}
 	if clip.Status == cloudstore.ClipStatusFailed {
 		s.cfg.Logger.Warn("Clip extraction reported failed by cab daemon", "cab_id", cab.ID, "clip_id", clip.ID, "error_message", clip.ErrorMessage)

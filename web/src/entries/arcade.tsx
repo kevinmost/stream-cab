@@ -512,8 +512,9 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
             Your songs, clipped automatically
           </h2>
           <p className="mt-2.5 max-w-xl text-sm leading-relaxed text-muted">
-            Sign in with Google to get private clips of the songs you play. Clips delete after 24 hours. Stream Cab never asks for your email, name,
-            or profile photo.
+            Sign in with Google to get private clips of the songs you play. Clips
+            delete by themselves after a time the arcade sets (24 hours by default). Stream Cab
+            never asks for your email, name, or profile photo.
           </p>
 
           {!oauthConfigured ? (

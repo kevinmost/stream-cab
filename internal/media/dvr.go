@@ -53,7 +53,6 @@ type DVRExtractResult struct {
 type DVRManager struct {
 	configuredDir string
 	dedicatedDir  bool
-	retention     time.Duration
 	clipsDir      string
 	spritesDir    string
 	hlsDir        string
@@ -64,6 +63,8 @@ type DVRManager struct {
 	logger        *slog.Logger
 
 	mu          sync.RWMutex
+	retention   time.Duration // what was asked for
+	limit       time.Duration // a shorter time while disk space is low, or zero
 	detectedDir string
 	durCache    map[string]float64
 	tracked     map[string]bool
@@ -127,9 +128,39 @@ func (m *DVRManager) Dir() string {
 	return m.detectedDir
 }
 
-// Retention returns the configured local SSD retention duration for DVR chunks.
+// Retention returns how much live view footage is kept now: the configured time, or less while disk
+// space is low.
 func (m *DVRManager) Retention() time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.limit > 0 && m.limit < m.retention {
+		return m.limit
+	}
 	return m.retention
+}
+
+// ConfiguredRetention returns the retention that was asked for, whatever the disk allows.
+func (m *DVRManager) ConfiguredRetention() time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.retention
+}
+
+// SetRetention changes the configured retention.
+func (m *DVRManager) SetRetention(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.retention = d
+	m.mu.Unlock()
+}
+
+// LimitRetention shortens the retention for as long as disk space is low. Zero removes the limit.
+func (m *DVRManager) LimitRetention(d time.Duration) {
+	m.mu.Lock()
+	m.limit = d
+	m.mu.Unlock()
 }
 
 // ClipsDir returns the local directory where extracted MP4 clips are stored.
@@ -277,8 +308,8 @@ func (m *DVRManager) ListChunks(ctx context.Context, activePath string) ([]DVRCh
 
 	activeKey := normalizeTrackKey(activePath)
 	var cutoff time.Time
-	if m.retention > 0 {
-		cutoff = time.Now().Add(-m.retention)
+	if retention := m.Retention(); retention > 0 {
+		cutoff = time.Now().Add(-retention)
 	}
 	chunks := make([]DVRChunk, 0, len(entries))
 	for _, entry := range entries {
@@ -573,7 +604,7 @@ func (m *DVRManager) PruneOldChunks(activePath string) int {
 	}
 
 	now := time.Now()
-	cutoff := now.Add(-m.retention)
+	cutoff := now.Add(-m.Retention())
 	minSafeMod := now.Add(-2 * time.Minute)
 	activeKey := normalizeTrackKey(activePath)
 
@@ -636,7 +667,7 @@ func (m *DVRManager) PruneOldChunks(activePath string) int {
 	return deleted
 }
 
-// PruneCaches removes expired extracted clips, cached storyboard sprite sheets, stale concat lists, and stale HLS temp parts.
+// PruneCaches removes extracted clips older than maxClipAge, cached storyboard sprite sheets, stale concat lists, and stale HLS temp parts.
 func (m *DVRManager) PruneCaches(maxClipAge time.Duration) {
 	if maxClipAge <= 0 {
 		maxClipAge = 26 * time.Hour
@@ -644,11 +675,12 @@ func (m *DVRManager) PruneCaches(maxClipAge time.Duration) {
 	now := time.Now()
 	pruneMatchingFiles(m.clipsDir, now.Add(-maxClipAge), func(name string) bool {
 		lower := strings.ToLower(name)
-		return strings.HasSuffix(lower, ".mp4") ||
-			strings.HasSuffix(lower, ".jpg") ||
-			strings.HasSuffix(lower, ".tmp")
+		return strings.HasSuffix(lower, ".mp4") || strings.HasSuffix(lower, ".jpg")
 	})
-	pruneMatchingFiles(m.spritesDir, now.Add(-(m.retention + 2*time.Hour)), func(name string) bool {
+	pruneMatchingFiles(m.clipsDir, now.Add(-26*time.Hour), func(name string) bool {
+		return strings.HasSuffix(strings.ToLower(name), ".tmp")
+	})
+	pruneMatchingFiles(m.spritesDir, now.Add(-(m.Retention() + 2*time.Hour)), func(name string) bool {
 		lower := strings.ToLower(name)
 		return strings.HasSuffix(lower, ".jpg") ||
 			strings.HasSuffix(lower, ".jpg.json") ||
@@ -701,7 +733,7 @@ func (m *DVRManager) cachedDuration(ctx context.Context, ffprobeBin string, c DV
 	}
 
 	m.mu.Lock()
-	if len(m.durCache) > 512 {
+	if len(m.durCache) > 2048 {
 		m.durCache = make(map[string]float64)
 	}
 	m.durCache[c.ID] = probed
