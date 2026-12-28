@@ -68,6 +68,7 @@ var (
 	// Whole fail screens, taken from the part of the animation that holds still.
 	failTemplates = []screenTemplate{
 		mustTemplate("fail_dance", 64, 36, image.Rect(0, 0, 1, 1)),
+		mustTemplate("fail_best", 64, 36, image.Rect(0, 0, 1, 1)),
 	}
 )
 

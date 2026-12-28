@@ -39,39 +39,43 @@ func (titleOCR) RecognizeBatch(_ context.Context, images map[string]image.Image)
 }
 
 func TestGameDetectionLoopRecordsFailedSong(t *testing.T) {
-	cab := &frameOBS{fakeOBS: newFakeOBS(obs.Status{Connected: true, RecordingActive: true})}
-	d := New(Config{OCREngine: titleOCR{}}, cab, nil, nil)
-	d.gameType, d.obsCaptureSource = gamedetect.GamePIUPhoenix2, "Game"
+	for _, failScreen := range []string{"fail_dance", "fail_best"} {
+		t.Run(failScreen, func(t *testing.T) {
+			cab := &frameOBS{fakeOBS: newFakeOBS(obs.Status{Connected: true, RecordingActive: true})}
+			d := New(Config{OCREngine: titleOCR{}}, cab, nil, nil)
+			d.gameType, d.obsCaptureSource = gamedetect.GamePIUPhoenix2, "Game"
 
-	base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-	show := func(file string, from, to int) {
-		cab.path = filepath.Join("..", "gamedetect", "testdata", file)
-		for s := from; s <= to; s++ {
-			d.sampleGameDetection(context.Background(), base.Add(time.Duration(s)*time.Second))
-			d.gameReads.Wait()
-		}
-	}
-	show("select_1p.jpg", 18, 20)
-	show("select_ready.jpg", 21, 22)
-	show("screens/unknown_loading.jpg", 23, 26)
-	show("screens/stage_single.jpg", 27, 90)
-	if cab.width != gamedetect.ScreenCaptureWidth || cab.height != gamedetect.ScreenCaptureHeight {
-		t.Errorf("gameplay capture was %dx%d", cab.width, cab.height)
-	}
-	show("screens/fail_dance.jpg", 91, 95)
-	show("screens/unknown_game_over.jpg", 96, 100)
+			base := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+			show := func(file string, from, to int) {
+				cab.path = filepath.Join("..", "gamedetect", "testdata", file)
+				for s := from; s <= to; s++ {
+					d.sampleGameDetection(context.Background(), base.Add(time.Duration(s)*time.Second))
+					d.gameReads.Wait()
+				}
+			}
+			show("select_1p.jpg", 18, 20)
+			show("select_ready.jpg", 21, 22)
+			show("screens/unknown_loading.jpg", 23, 26)
+			show("screens/stage_single.jpg", 27, 90)
+			if cab.width != gamedetect.ScreenCaptureWidth || cab.height != gamedetect.ScreenCaptureHeight {
+				t.Errorf("gameplay capture was %dx%d", cab.width, cab.height)
+			}
+			show("screens/"+failScreen+".jpg", 91, 95)
+			show("screens/unknown_game_over.jpg", 96, 100)
 
-	songs := d.annotations.SnapshotSongs()
-	if len(songs) != 1 {
-		t.Fatalf("got songs %+v", songs)
-	}
-	s := songs[0]
-	if s.Outcome != cloudstore.SongOutcomeFailed || s.Title != "Gargoyle - FULL SONG -" ||
-		!s.StartTime.Equal(base.Add(17*time.Second)) || !s.EndTime.Equal(base.Add(100*time.Second)) {
-		t.Errorf("unexpected song: %+v", s)
-	}
-	if len(s.Players) != 1 || s.Players[0].RawTag != "ALICE#1234" || s.Players[0].Chart != "S21" {
-		t.Errorf("unexpected players: %+v", s.Players)
+			songs := d.annotations.SnapshotSongs()
+			if len(songs) != 1 {
+				t.Fatalf("got songs %+v", songs)
+			}
+			s := songs[0]
+			if s.Outcome != cloudstore.SongOutcomeFailed || s.Title != "Gargoyle - FULL SONG -" ||
+				!s.StartTime.Equal(base.Add(17*time.Second)) || !s.EndTime.Equal(base.Add(100*time.Second)) {
+				t.Errorf("unexpected song: %+v", s)
+			}
+			if len(s.Players) != 1 || s.Players[0].RawTag != "ALICE#1234" || s.Players[0].Chart != "S21" {
+				t.Errorf("unexpected players: %+v", s.Players)
+			}
+		})
 	}
 }
 
