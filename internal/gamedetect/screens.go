@@ -45,6 +45,12 @@ var (
 	// The STAGE plate is at the top: in the center for singles, and beside the lifebar for
 	// doubles. The number below it is left out because its color varies by player profile.
 	stageTemplate = mustTemplate("stage", screenGridW, screenGridH, image.Rect(0, 0, screenGridW, 3))
+	// The words DEMO PLAY near the bottom of each side while the idle cab plays a song by itself.
+	// The text between them is left out because it depends on the cab's credit settings.
+	demoTemplates = [2]screenTemplate{
+		mustTemplate("demo_play", screenGridW, screenGridH, image.Rect(91, 339, 94, 342)),
+		mustTemplate("demo_play", screenGridW, screenGridH, image.Rect(411, 339, 414, 342)),
+	}
 	// The judgment labels down the center of Stage Result, from PERFECT to KCAL.
 	resultTemplate = mustTemplate("result", screenGridW, screenGridH, image.Rect(290, 148, 293, 151))
 	// The blue SHIFT arrow in the bottom left corner of Song Select.
@@ -157,6 +163,12 @@ func (t screenTemplate) matchContrast(frame image.Image, contrastMin float64) fl
 func (piuPhoenix2Detector) Screen(frame image.Image) Screen {
 	if frame == nil || frame.Bounds().Dx() < screenGridW || frame.Bounds().Dy() < screenGridH {
 		return ScreenUnknown
+	}
+	// A demo shows STAGE too, so it is checked first. Arrows can cover the words on one side.
+	for _, t := range demoTemplates {
+		if t.match(frame) >= screenMatchMin {
+			return ScreenDemo
+		}
 	}
 	switch {
 	case stageTemplate.match(frame) >= screenMatchMin:

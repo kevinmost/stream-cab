@@ -49,6 +49,7 @@ type AnnotationTracker struct {
 	openSavedAt    time.Time
 	pendingStageAt time.Time
 	lastObservedAt time.Time
+	lastDemoAt     time.Time
 	selection      *DetectedSongResult
 	selectionAt    time.Time
 	// noPlateSince is when each side's final score was first seen without a plate, for the
@@ -140,6 +141,9 @@ func (t *AnnotationTracker) RecordFrame(now time.Time, res DetectionResult) bool
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if t.inDemoLocked(now) {
+		return false
+	}
 	changed := false
 	hasSideTags := res.P1Tag != "" || res.P2Tag != ""
 	if hasSideTags {

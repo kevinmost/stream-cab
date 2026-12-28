@@ -39,7 +39,7 @@ func TestScreenOnRealFrames(t *testing.T) {
 	for _, p := range paths {
 		name := strings.TrimSuffix(filepath.Base(p), ".jpg")
 		want := ScreenUnknown
-		for _, s := range []Screen{ScreenSongSelect, ScreenStage, ScreenFail, ScreenResult} {
+		for _, s := range []Screen{ScreenSongSelect, ScreenStage, ScreenFail, ScreenResult, ScreenDemo} {
 			if strings.HasPrefix(name, string(s)) {
 				want = s
 			}
@@ -47,6 +47,30 @@ func TestScreenOnRealFrames(t *testing.T) {
 		if got := (piuPhoenix2Detector{}).Screen(loadImage(t, p)); got != want {
 			t.Errorf("%s: got %q, want %q", name, got, want)
 		}
+	}
+}
+
+// The text in the middle shows FREE PLAY or credits, and arrows can cover one side's words.
+func TestScreenDemoNeedsOnlyOneDemoPlay(t *testing.T) {
+	for name, hidden := range map[string][]image.Rectangle{
+		"no FREE PLAY":  {image.Rect(240, 335, 400, 360)},
+		"left covered":  {image.Rect(90, 335, 400, 360)},
+		"right covered": {image.Rect(240, 335, 550, 360)},
+	} {
+		img := loadImage(t, "testdata/screens/demo_play.jpg")
+		for _, r := range hidden {
+			draw.Draw(img, r, image.Black, image.Point{}, draw.Src)
+		}
+		if got := (piuPhoenix2Detector{}).Screen(img); got != ScreenDemo {
+			t.Errorf("%s: got %q", name, got)
+		}
+	}
+	// Without DEMO PLAY the same frame is a normal song.
+	img := loadImage(t, "testdata/screens/demo_play.jpg")
+	draw.Draw(img, image.Rect(90, 335, 230, 360), image.Black, image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(410, 335, 550, 360), image.Black, image.Point{}, draw.Src)
+	if got := (piuPhoenix2Detector{}).Screen(img); got != ScreenStage {
+		t.Errorf("no DEMO PLAY: got %q", got)
 	}
 }
 

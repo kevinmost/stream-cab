@@ -76,6 +76,8 @@ const (
 	ScreenSongSelect Screen = "song_select"
 	// ScreenStage means the STAGE NN indicator is visible, so a song is being played.
 	ScreenStage Screen = "stage"
+	// ScreenDemo is a song the idle cab plays by itself, which is never tracked.
+	ScreenDemo Screen = "demo"
 	// ScreenFail is either of the fail screens.
 	ScreenFail Screen = "fail"
 	// ScreenResult is the per-song Stage Result screen.
