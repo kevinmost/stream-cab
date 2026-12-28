@@ -370,6 +370,8 @@ export interface MeResponse {
   cabs?: CabView[];
   clips?: ClipItem[];
   jobs?: JobItem[];
+  /** People waiting for access. Only sent to admins. */
+  access_requests?: AdminPlayer[];
 }
 
 export type CommandStatusValue = "pending" | "running" | "done" | "failed";

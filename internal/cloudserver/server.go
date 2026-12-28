@@ -1961,7 +1961,7 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		access = fullAccess
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	body := map[string]any{
 		"authenticated":    true,
 		"oauth_configured": oauthReady,
 		"arcade":           arcadeInfo,
@@ -1978,7 +1978,18 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		"cabs":  cabViews,
 		"clips": clips,
 		"jobs":  userJobs,
-	})
+	}
+	if isArcadeAdmin {
+		// The rest of the page still works without the requests.
+		if profiles, err := s.store.ListArcadeProfiles(r.Context(), arcade.Slug); err != nil {
+			s.cfg.Logger.Warn("ListArcadeProfiles failed in handleArcadeMe", "arcade", arcade.Slug, "err", err)
+		} else {
+			body["access_requests"] = slices.DeleteFunc(s.adminPlayers(r.Context(), arcade, profiles), func(p adminPlayerView) bool {
+				return p.Status != string(cloudstore.AccessPending)
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 type cabAuthResult struct {

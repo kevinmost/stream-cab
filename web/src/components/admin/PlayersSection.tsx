@@ -4,6 +4,7 @@ import { formatRelativeTime } from "../../lib/hub";
 import type { AdminPlayer, AdminUnmappedTag, GameProfile, PlayerRole } from "../../types";
 import { type ConfirmDialogOptions, useConfirmDialog } from "../ConfirmDialog";
 import { StatusChip } from "../CollapsibleCard";
+import { AccessRequests, requestsLabel } from "./AccessRequests";
 import {
   type Act,
   cardClass,
@@ -13,6 +14,7 @@ import {
   plainButton,
   primaryButton,
   Switch,
+  useBusy,
   useIsGone,
 } from "./ui";
 
@@ -39,15 +41,12 @@ export function PlayersSection({ api, players, games, unlinkedTags, act }: Playe
   const contentId = useId();
   const [open, setOpen] = useState(true);
   const byName = (a: AdminPlayer, b: AdminPlayer) => a.display_name.localeCompare(b.display_name);
-  const requests = players
-    .filter((p) => p.status === "pending")
-    .sort((a, b) => (a.requested_at ?? "").localeCompare(b.requested_at ?? ""));
+  const requests = players.filter((p) => p.status === "pending");
   const members = players
     .filter((p) => p.status === "approved" || p.status === "none")
     .sort((a, b) => Number(a.role === "player") - Number(b.role === "player") || byName(a, b));
   const blocked = players.filter((p) => p.status === "blocked").sort(byName);
   const approved = members.filter((p) => p.status === "approved");
-  const requestsLabel = requests.length === 1 ? "1 new request" : `${requests.length} new requests`;
 
   return (
     <section aria-labelledby={headingId}>
@@ -66,7 +65,7 @@ export function PlayersSection({ api, players, games, unlinkedTags, act }: Playe
             <span className="block text-xs text-subtle">Access covers every cab at this arcade</span>
           </span>
           {!open && requests.length > 0 ? (
-            <StatusChip label={requestsLabel} tone="warn" />
+            <StatusChip label={requestsLabel(requests.length)} tone="warn" />
           ) : null}
           <svg
             viewBox="0 0 20 20"
@@ -87,18 +86,7 @@ export function PlayersSection({ api, players, games, unlinkedTags, act }: Playe
 
       {/* Hidden instead of removed, so that a half-typed AMPass survives closing. */}
       <div id={contentId} hidden={!open} className={open ? "mt-3 space-y-3" : undefined}>
-        {requests.length > 0 ? (
-          <div className="rounded-2xl border border-warn/35 bg-warn/8 shadow-xl shadow-black/25">
-            <h3 className="px-4 pt-3 text-sm font-semibold text-amber-100 sm:px-5">
-              {requestsLabel}
-            </h3>
-            <ul className="divide-y divide-warn/20">
-              {requests.map((player) => (
-                <RequestRow key={player.user_sub} api={api} player={player} act={act} />
-              ))}
-            </ul>
-          </div>
-        ) : null}
+        <AccessRequests api={api} players={requests} act={act} />
 
         <div className={cardClass}>
           <ul className="divide-y divide-border/70">
@@ -145,64 +133,10 @@ export function PlayersSection({ api, players, games, unlinkedTags, act }: Playe
   );
 }
 
-function useBusy(act: Act): [boolean, Act] {
-  const [busy, setBusy] = useState(false);
-  return [
-    busy,
-    async (change) => {
-      setBusy(true);
-      try {
-        return await act(change);
-      } finally {
-        setBusy(false);
-      }
-    },
-  ];
-}
-
 interface RowProps {
   api: ArcadeAPI;
   player: AdminPlayer;
   act: Act;
-}
-
-function RequestRow({ api, player, act }: RowProps) {
-  const [busy, run] = useBusy(act);
-  const sub = player.user_sub;
-  return (
-    <li className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 sm:px-5">
-      <div className="min-w-40 flex-1">
-        <div className="truncate text-sm font-semibold text-ink">{player.display_name}</div>
-        {player.requested_at ? (
-          <div className="text-xs text-amber-100/75">
-            Asked {formatRelativeTime(player.requested_at)}
-          </div>
-        ) : null}
-      </div>
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void run(() => api.updatePlayer(sub, { status: "approved" }))}
-          className={primaryButton}
-        >
-          Approve
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => void run(() => api.updatePlayer(sub, { status: "blocked" }))}
-          className={plainButton}
-        >
-          Block
-        </button>
-        <Menu
-          label={`More for ${player.display_name}`}
-          items={[{ label: "Dismiss request", onSelect: () => void run(() => api.removePlayer(sub)) }]}
-        />
-      </div>
-    </li>
-  );
 }
 
 function BlockedRow({ api, player, act }: RowProps) {

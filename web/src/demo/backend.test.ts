@@ -185,6 +185,13 @@ describe("replies match the real server", () => {
     expect(last.status).toBe(contract[name].status);
   });
 
+  it("getMe as admin", async () => {
+    const me = await visit("admin", memoryStorage()).api.getMe();
+    const shape = contract["getMe as admin"].body as { access_requests: unknown };
+    expect(me.access_requests).toHaveLength(1);
+    expect(shapeErrors(me.access_requests, shape.access_requests)).toEqual([]);
+  });
+
   it("getMe signed out", async () => {
     const { api, backend } = visit("player", memoryStorage());
     await api.logout();
@@ -235,6 +242,16 @@ describe("the demo arcade", () => {
     expect((await access()).status).toBe("pending");
     pass(5_000);
     expect(await access()).toEqual({ status: "approved", auto_save: true, live_view: false });
+  });
+
+  it("shows waiting requests to admins only", async () => {
+    const storage = memoryStorage();
+    const { api } = visit("player", storage);
+    const { api: admin } = visit("admin", storage);
+    expect((await api.getMe()).access_requests).toBeUndefined();
+    expect((await admin.getMe()).access_requests!.map((p) => p.user_sub)).toEqual(["demo-request"]);
+    await admin.updatePlayer("demo-request", { status: "approved" });
+    expect((await admin.getMe()).access_requests).toEqual([]);
   });
 
   it("keeps visitors apart, and reset only affects the visitor who asked", async () => {

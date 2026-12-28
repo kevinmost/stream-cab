@@ -1,6 +1,8 @@
 import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AccountMenu } from "../components/AccountMenu";
+import { AccessRequests } from "../components/admin/AccessRequests";
+import type { Act } from "../components/admin/ui";
 import { AdminView } from "../components/AdminView";
 import { BrandHeader } from "../components/BrandHeader";
 import { DemoBanner } from "../components/DemoBanner";
@@ -15,7 +17,7 @@ import {
   parseHubPageConfig,
   upsertRecentArcade,
 } from "../lib/hub";
-import type { CabView, ClipItem, GameProfile, JobItem, UserProfile } from "../types";
+import type { AdminPlayer, CabView, ClipItem, GameProfile, JobItem, UserProfile } from "../types";
 import "../styles.css";
 
 const FAST_POLL_INTERVAL_MS = 3_000;
@@ -111,6 +113,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
   const [cabs, setCabs] = useState<CabView[]>([]);
   const [clips, setClips] = useState<ClipItem[]>([]);
   const [jobs, setJobs] = useState<JobItem[]>([]);
+  const [accessRequests, setAccessRequests] = useState<AdminPlayer[]>([]);
   const [showingAdmin, setShowingAdmin] = useState(cfg.mode === "admin");
   const [signingOut, setSigningOut] = useState(false);
   const [disconnectingYT, setDisconnectingYT] = useState(false);
@@ -150,6 +153,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
         setCabs([]);
         setClips([]);
         setJobs([]);
+        setAccessRequests([]);
         return;
       }
 
@@ -160,6 +164,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
       setCabs(nextCabs);
       setClips(data.clips || []);
       setJobs(data.jobs || []);
+      setAccessRequests(data.access_requests || []);
 
       if (slug) {
         document.title =
@@ -312,6 +317,21 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
       // Next poll or manual refresh will retry.
     }
   }, [refreshMe]);
+
+  const handleAccessRequest: Act = async (change) => {
+    setAlertMsg("");
+    let ok = true;
+    try {
+      await change();
+    } catch (err) {
+      ok = false;
+      setAlertMsg(err instanceof Error ? err.message : "That did not work.");
+    }
+    // Also after a failure, because another admin may have answered first.
+    bumpMutationSeq();
+    await handleRefreshMe();
+    return ok;
+  };
 
   const handleJoin = useCallback(
     async (displayName: string) => {
@@ -499,6 +519,18 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
           >
             Dismiss
           </button>
+        </div>
+      ) : null}
+
+      {/* AdminView has its own copy. */}
+      {canAccessAdmin && !isViewingAdmin && accessRequests.length > 0 ? (
+        <div className="mb-5">
+          <AccessRequests
+            api={api}
+            players={accessRequests}
+            act={handleAccessRequest}
+            heading="h2"
+          />
         </div>
       ) : null}
 

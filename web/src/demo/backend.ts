@@ -670,6 +670,13 @@ export class DemoBackend {
         .sort((a, b) => b.createdAt - a.createdAt)
         .map((c) => this.clipView(ctx, c)),
       jobs: [],
+      ...(admin
+        ? {
+            access_requests: store.profiles
+              .map((p) => this.playerView(store, p))
+              .filter((p) => p.status === "pending"),
+          }
+        : {}),
     };
   }
 

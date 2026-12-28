@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -969,10 +970,43 @@ func TestPlayerPermissions(t *testing.T) {
 		return ov.player("sub-player-a")
 	}
 
+	// The player page shows waiting requests to admins, and never to anyone else.
+	wantRequests := func(step string, subs ...string) {
+		t.Helper()
+		for cl, isAdmin := range map[*http.Client]bool{owner: true, player: false} {
+			resp, err := cl.Get(base + "/me")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var me struct {
+				Requests *[]adminPlayerView `json:"access_requests"`
+			}
+			err = json.NewDecoder(resp.Body).Decode(&me)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (me.Requests != nil) != isAdmin {
+				t.Fatalf("%s: requests sent = %v, admin = %v", step, me.Requests != nil, isAdmin)
+			}
+			if !isAdmin {
+				continue
+			}
+			got := []string{}
+			for _, p := range *me.Requests {
+				got = append(got, p.UserSub)
+			}
+			if !slices.Equal(got, append([]string{}, subs...)) {
+				t.Fatalf("%s: requests = %v, want %v", step, got, subs)
+			}
+		}
+	}
+
 	// Opening the page does not list someone as a player, and nobody can approve a stranger.
 	want("me", do(player, "GET", "/me", ""), http.StatusOK)
 	want("approve a stranger", do(owner, "PUT", target, `{"status":"approved"}`), http.StatusNotFound)
 	liveRoutes("before asking", false)
+	wantRequests("before asking")
 
 	want("join", do(player, "POST", "/join", `{"display_name":"Ann"}`), http.StatusOK)
 	first := status()
@@ -984,6 +1018,7 @@ func TestPlayerPermissions(t *testing.T) {
 		t.Fatalf("asking again moved the request from %v to %v", first.RequestedAt, again.RequestedAt)
 	}
 	liveRoutes("pending", false)
+	wantRequests("pending", "sub-player-a")
 	want("switch before approval", do(owner, "PUT", target, `{"live_view":true}`), http.StatusBadRequest)
 	want("player approves themselves", do(player, "PUT", target, `{"status":"approved"}`), http.StatusForbidden)
 
@@ -993,6 +1028,7 @@ func TestPlayerPermissions(t *testing.T) {
 		t.Fatalf("after approval: %+v", p)
 	}
 	liveRoutes("approved without live view", false)
+	wantRequests("approved")
 	want("live view on", do(owner, "PUT", target, `{"live_view":true}`), http.StatusOK)
 	liveRoutes("with live view", true)
 	want("auto-save off", do(owner, "PUT", target, `{"auto_save":false}`), http.StatusOK)
@@ -1006,6 +1042,7 @@ func TestPlayerPermissions(t *testing.T) {
 	want("live view on", do(owner, "PUT", target, `{"live_view":true}`), http.StatusOK)
 	want("block", do(owner, "PUT", target, `{"status":"blocked"}`), http.StatusOK)
 	liveRoutes("blocked", false)
+	wantRequests("blocked")
 	want("blocked join", do(player, "POST", "/join", `{"display_name":"Ann"}`), http.StatusForbidden)
 	want("unblock", do(owner, "PUT", target, `{"status":"approved"}`), http.StatusOK)
 	if p := status(); !p.AutoSave || p.LiveView {

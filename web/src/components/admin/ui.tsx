@@ -7,6 +7,21 @@ import { MenuList } from "../MenuList";
 /** Runs one change, shows its error if it fails, and reloads the page's data. Resolves to whether it worked. */
 export type Act = (change: () => Promise<unknown>) => Promise<boolean>;
 
+export function useBusy(act: Act): [boolean, Act] {
+  const [busy, setBusy] = useState(false);
+  return [
+    busy,
+    async (change) => {
+      setBusy(true);
+      try {
+        return await act(change);
+      } finally {
+        setBusy(false);
+      }
+    },
+  ];
+}
+
 const BUTTON =
   "inline-flex min-h-11 items-center justify-center rounded-xl px-4 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50";
 export const primaryButton = `${BUTTON} bg-accent text-white hover:bg-accent-hover`;

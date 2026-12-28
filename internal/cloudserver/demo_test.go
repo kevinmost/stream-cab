@@ -384,6 +384,7 @@ func TestDemoContractGolden(t *testing.T) {
 	call(alice, "getMe", "GET", arcade+"/me", "")
 	call(alice, "updateProfile", "PUT", arcade+"/profile", `{"display_name":"Alice"}`)
 	call(stranger, "join", "POST", arcade+"/join", `{"display_name":"New"}`)
+	call(owner, "getMe as admin", "GET", arcade+"/me", "")
 	call(alice, "getTimeline", "GET", cab+"/dvr/timeline", "")
 	call(owner, "getTimeline", "GET", arcade+"/cabs/bare-cab/dvr/timeline", "")
 	call(alice, "splitDVR", "POST", cab+"/dvr/split", "")

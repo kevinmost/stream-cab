@@ -326,6 +326,77 @@
     },
     "status": 200
   },
+  "getMe as admin": {
+    "body": {
+      "access_requests": [
+        {
+          "auto_save": "boolean",
+          "display_name": "string",
+          "live_view": "boolean",
+          "requested_at": "string",
+          "role": "string",
+          "status": "string",
+          "user_sub": "string"
+        }
+      ],
+      "arcade": {
+        "name": "string",
+        "slug": "string",
+        "timezone": "string",
+        "title_prefix": "string"
+      },
+      "authenticated": "boolean",
+      "cabs": [
+        {
+          "auto_save_disabled?": "boolean",
+          "auto_save_paused": "boolean",
+          "clip_retention_days": "number",
+          "dvr_chunk_count": "number",
+          "dvr_retention_hours": "number",
+          "dvr_span_sec": "number",
+          "game_type?": "string",
+          "id": "string",
+          "last_seen_at": "string",
+          "low_bitrate_preview?": "boolean",
+          "low_space": "boolean",
+          "max_clips_per_user": "number",
+          "name": "string",
+          "obs_capture_source?": "string",
+          "obs_connected": "boolean",
+          "obs_sources?": [
+            "string"
+          ],
+          "online": "boolean",
+          "recording_active": "boolean",
+          "recording_error?": "string",
+          "split_supported": "boolean"
+        }
+      ],
+      "clips": [],
+      "jobs": [],
+      "oauth_configured": "boolean",
+      "supported_games": [
+        {
+          "id": "string",
+          "name": "string"
+        }
+      ],
+      "user": {
+        "access": {
+          "auto_save": "boolean",
+          "live_view": "boolean",
+          "status": "string"
+        },
+        "display_name": "string",
+        "game_tags": "null",
+        "is_arcade_admin": "boolean",
+        "needs_reconnect": "boolean",
+        "sub": "string",
+        "youtube_connected": "boolean"
+      }
+    },
+    "status": 200
+  },
   "getMe signed out": {
     "body": {
       "arcade": {
