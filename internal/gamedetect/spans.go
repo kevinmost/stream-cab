@@ -18,7 +18,7 @@ import (
 // No trailing tail is needed because PIU Phoenix 2 shows the AMPass bar on Play Result.
 const DefaultBridgeWindow = 8 * time.Minute
 
-// defaultStageResultBridge merges consecutive samples of the same Stage Result screen.
+// defaultStageResultBridge merges consecutive samples of the same Stage Result or fail screen.
 const defaultStageResultBridge = 45 * time.Second
 
 // fallbackSongDuration is used when a Stage Result appears without a recent Song Select sighting.
@@ -27,6 +27,7 @@ const fallbackSongDuration = 2 * time.Minute
 type persistedTrackerState struct {
 	Spans []cloudstore.DVRAnnotation     `json:"spans,omitempty"`
 	Songs []cloudstore.DVRSongAnnotation `json:"songs,omitempty"`
+	Open  *openSong                      `json:"open_song,omitempty"`
 }
 
 // AnnotationTracker merges periodic raw tag sightings into contiguous DVRAnnotation spans
@@ -38,8 +39,22 @@ type AnnotationTracker struct {
 	bridgeWindow  time.Duration
 	spans         []cloudstore.DVRAnnotation
 	songs         []cloudstore.DVRSongAnnotation
-	lastPreSongAt    time.Time
-	inStageResult    bool
+	lastPreSongAt time.Time
+
+	// Warn, if set before use, logs unexpected tracking conditions.
+	Warn func(msg string, args ...any)
+
+	// STAGE-based song tracking; see songtrack.go.
+	open           *openSong
+	openSavedAt    time.Time
+	pendingStageAt time.Time
+	lastObservedAt time.Time
+	selection      *DetectedSongResult
+	selectionAt    time.Time
+	// noPlateSince is when each side's final score was first seen without a plate, for the
+	// song starting at noPlateSong.
+	noPlateSince [3]time.Time
+	noPlateSong  time.Time
 }
 
 // NewAnnotationTracker creates a tracker optionally backed by path.
@@ -76,6 +91,7 @@ func (t *AnnotationTracker) loadLocked() {
 	if err := json.Unmarshal([]byte(trimmed), &st); err == nil {
 		t.spans = st.Spans
 		t.songs = st.Songs
+		t.open = st.Open
 	}
 }
 
@@ -89,6 +105,7 @@ func (t *AnnotationTracker) saveLocked() {
 	raw, err := json.Marshal(persistedTrackerState{
 		Spans: t.spans,
 		Songs: t.songs,
+		Open:  t.open,
 	})
 	if err != nil {
 		return
@@ -113,7 +130,8 @@ func (t *AnnotationTracker) Record(now time.Time, tags []string) bool {
 	return false
 }
 
-// RecordFrame records both player tag sightings and optional Stage Result song detections.
+// RecordFrame records what OCR read from the frame captured at now: player tag sightings and
+// optional Stage Result song details. It may be called after RecordScreen has moved past now.
 // When P1Tag/P2Tag are populated, P1 and P2 spans are tracked independently so one player
 // joining or leaving does not split the other player's span.
 // Returns true if either player spans or song spans changed.
@@ -136,14 +154,13 @@ func (t *AnnotationTracker) RecordFrame(now time.Time, res DetectionResult) bool
 	}
 
 	hasAnyTag := hasSideTags || len(res.Tags) > 0
-	if res.IsStageResult && res.Song != nil && (strings.TrimSpace(res.Song.Title) != "" || len(res.Song.Players) > 0) {
-		if t.recordSongLocked(now, res.Song) {
+	if res.IsStageResult {
+		if t.recordOutcomeLocked(now, cloudstore.SongOutcomeFinished, res.Song) {
+			t.markPlayersWithoutPlateLocked(now, res.Song)
 			changed = true
 		}
-		t.inStageResult = true
-	} else if hasAnyTag && !res.IsStageResult {
+	} else if hasAnyTag {
 		t.lastPreSongAt = now
-		t.inStageResult = false
 	}
 
 	if changed {
@@ -228,51 +245,8 @@ func (t *AnnotationTracker) recordTagsLocked(now time.Time, tags []string) bool 
 	return true
 }
 
-func (t *AnnotationTracker) recordSongLocked(now time.Time, song *DetectedSongResult) bool {
-	title := strings.TrimSpace(song.Title)
-	players := make([]cloudstore.DVRSongPlayer, 0, len(song.Players))
-	for _, p := range song.Players {
-		rawTag := NormalizeGameTag(p.RawTag)
-		chart := strings.ToUpper(strings.TrimSpace(p.Chart))
-		score := p.Score
-		if score < 0 || score > 1_000_000 {
-			score = 0
-		}
-		if rawTag == "" && chart == "" && score <= 0 {
-			continue
-		}
-		players = append(players, cloudstore.DVRSongPlayer{
-			RawTag: rawTag,
-			Side:   p.Side,
-			Chart:  chart,
-			Score:  score,
-		})
-	}
-	sort.Slice(players, func(i, j int) bool {
-		return players[i].Side < players[j].Side
-	})
-
-	if n := len(t.songs); n > 0 {
-		last := &t.songs[n-1]
-		gap := now.Sub(last.EndTime)
-		if gap >= -time.Second && gap <= defaultStageResultBridge {
-			changed := false
-			if now.After(last.EndTime) {
-				last.EndTime = now
-				changed = true
-			}
-			// Keep the longer/non-empty title across multiple frames of the same result screen.
-			if title != "" && (last.Title == "" || len(title) > len(last.Title)) {
-				last.Title = title
-				changed = true
-			}
-			if mergeSongPlayers(last, players) {
-				changed = true
-			}
-			return changed
-		}
-	}
-
+// guessSongStartLocked estimates when the song whose result is on screen at now started.
+func (t *AnnotationTracker) guessSongStartLocked(now time.Time) time.Time {
 	start := now.Add(-fallbackSongDuration)
 	if !t.lastPreSongAt.IsZero() {
 		dur := now.Sub(t.lastPreSongAt)
@@ -286,16 +260,38 @@ func (t *AnnotationTracker) recordSongLocked(now time.Time, song *DetectedSongRe
 			start = now
 		}
 	}
-	t.songs = append(t.songs, cloudstore.DVRSongAnnotation{
-		StartTime: start,
-		EndTime:   now,
-		Title:     title,
-		Players:   players,
-	})
-	if len(t.songs) > 500 {
-		t.songs = t.songs[len(t.songs)-500:]
+	return start
+}
+
+func normalizeSongPlayers(in []DetectedSongPlayer) []cloudstore.DVRSongPlayer {
+	players := make([]cloudstore.DVRSongPlayer, 0, len(in))
+	for _, p := range in {
+		rawTag := NormalizeGameTag(p.RawTag)
+		chart := strings.ToUpper(strings.TrimSpace(p.Chart))
+		score := p.Score
+		if score < 0 || score > 1_000_000 {
+			score = 0
+		}
+		if rawTag == "" && chart == "" && score <= 0 {
+			continue
+		}
+		result := ""
+		if p.HasPlate {
+			result = cloudstore.PlayerPassed
+		}
+		players = append(players, cloudstore.DVRSongPlayer{
+			RawTag: rawTag,
+			Side:   p.Side,
+			Chart:  chart,
+			Score:  score,
+			Result: result,
+			Plate:  p.Plate,
+		})
 	}
-	return true
+	sort.Slice(players, func(i, j int) bool {
+		return players[i].Side < players[j].Side
+	})
+	return players
 }
 
 func mergeSongPlayers(dst *cloudstore.DVRSongAnnotation, incoming []cloudstore.DVRSongPlayer) bool {
@@ -321,6 +317,14 @@ func mergeSongPlayers(dst *cloudstore.DVRSongAnnotation, incoming []cloudstore.D
 		// The result screen animates in, so later frames are more complete.
 		if in.Chart != "" && cur.Chart != in.Chart {
 			cur.Chart = in.Chart
+			changed = true
+		}
+		if in.Result == cloudstore.PlayerPassed && cur.Result != in.Result {
+			cur.Result = in.Result
+			changed = true
+		}
+		if in.Plate != "" && cur.Plate != in.Plate {
+			cur.Plate = in.Plate
 			changed = true
 		}
 		// The score ticks up to its final value.
@@ -409,6 +413,8 @@ func (t *AnnotationTracker) SnapshotSongs() []cloudstore.DVRSongAnnotation {
 		out[i] = cloudstore.DVRSongAnnotation{
 			StartTime: s.StartTime,
 			EndTime:   s.EndTime,
+			TailSec:   s.TailSec,
+			Outcome:   s.Outcome,
 			Title:     s.Title,
 			Players:   players,
 		}

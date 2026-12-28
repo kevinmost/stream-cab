@@ -254,14 +254,41 @@ type DVRSongPlayer struct {
 	Side   int    `json:"side,omitempty" firestore:"side,omitempty"`
 	Chart  string `json:"chart,omitempty" firestore:"chart,omitempty"`
 	Score  int    `json:"score,omitempty" firestore:"score,omitempty"`
+	// Result is PlayerPassed, PlayerFailed, or "" if unknown.
+	Result string `json:"result,omitempty" firestore:"result,omitempty"`
+	// Plate is the award a passing player got, such as "ROUGH", or "" if unknown.
+	Plate string `json:"plate,omitempty" firestore:"plate,omitempty"`
 }
 
-// DVRSongAnnotation represents a single played song span detected from a Stage Result screen.
+// DVRSongPlayer results.
+const (
+	PlayerPassed = "passed"
+	PlayerFailed = "failed"
+)
+
+// How a song ended.
+const (
+	SongOutcomeFinished = ""
+	SongOutcomeFailed   = "failed"
+	// SongOutcomeEndedEarly means play stopped with no result or fail screen, such as a cab reset.
+	SongOutcomeEndedEarly = "ended_early"
+)
+
+// DVRSongAnnotation represents a single played song span.
 type DVRSongAnnotation struct {
-	StartTime time.Time       `json:"start_time" firestore:"start_time"`
-	EndTime   time.Time       `json:"end_time" firestore:"end_time"`
-	Title     string          `json:"title,omitempty" firestore:"title,omitempty"`
-	Players   []DVRSongPlayer `json:"players,omitempty" firestore:"players,omitempty"`
+	StartTime time.Time `json:"start_time" firestore:"start_time"`
+	EndTime   time.Time `json:"end_time" firestore:"end_time"`
+	// TailSec is how much of the end of the range is padding after the last sighting of the
+	// song's final screen. It is 0 for daemons that do not pad ranges.
+	TailSec float64         `json:"tail_sec,omitempty" firestore:"tail_sec,omitempty"`
+	Outcome string          `json:"outcome,omitempty" firestore:"outcome,omitempty"`
+	Title   string          `json:"title,omitempty" firestore:"title,omitempty"`
+	Players []DVRSongPlayer `json:"players,omitempty" firestore:"players,omitempty"`
+}
+
+// SightedEnd returns when the song's final screen was last seen, without padding.
+func (s DVRSongAnnotation) SightedEnd() time.Time {
+	return s.EndTime.Add(-time.Duration(s.TailSec * float64(time.Second)))
 }
 
 // CabTimeline holds the latest rolling DVR chunk manifest, HLS generations, and annotations synced by a cab daemon.

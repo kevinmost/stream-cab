@@ -56,6 +56,10 @@ type DetectedSongPlayer struct {
 	Side   int    `json:"side,omitempty"`
 	Chart  string `json:"chart,omitempty"`
 	Score  int    `json:"score,omitempty"`
+	// HasPlate reports whether a plate is showing. Only players who passed get one, but it
+	// appears shortly after the score. Plate is its name, or "" if unreadable.
+	HasPlate bool   `json:"has_plate,omitempty"`
+	Plate    string `json:"plate,omitempty"`
 }
 
 // DetectedSongResult holds song metadata detected from a single Stage Result screen.
@@ -63,6 +67,20 @@ type DetectedSongResult struct {
 	Title   string               `json:"title,omitempty"`
 	Players []DetectedSongPlayer `json:"players,omitempty"`
 }
+
+// Screen identifies which game screen a frame shows.
+type Screen string
+
+const (
+	ScreenUnknown    Screen = ""
+	ScreenSongSelect Screen = "song_select"
+	// ScreenStage means the STAGE NN indicator is visible, so a song is being played.
+	ScreenStage Screen = "stage"
+	// ScreenFail is either of the fail screens.
+	ScreenFail Screen = "fail"
+	// ScreenResult is the per-song Stage Result screen.
+	ScreenResult Screen = "result"
+)
 
 // DetectionResult contains normalized player tags and optional Stage Result song metadata detected in a single frame.
 type DetectionResult struct {
@@ -72,14 +90,29 @@ type DetectionResult struct {
 	IgnoredRivals []string            `json:"ignored_rivals,omitempty"`
 	IsStageResult bool                `json:"is_stage_result,omitempty"`
 	Song          *DetectedSongResult `json:"song,omitempty"`
+	Screen        Screen              `json:"screen,omitempty"`
 	Regions       []DebugRegion       `json:"regions,omitempty"`
 	FrameDataURL  string              `json:"frame_data_url,omitempty"`
 }
 
-// Detector inspects a raw game capture frame and extracts active player tags.
+// SongSelectView is what can be read from a Song Select frame without OCR.
+type SongSelectView struct {
+	// TitleImage is the song title ready for OCR, or nil if something covers it.
+	TitleImage image.Image
+	// Players holds each side's chosen chart. It is empty until a chart is being chosen.
+	Players []DetectedSongPlayer
+}
+
+// Detector inspects raw game capture frames.
 type Detector interface {
 	ID() string
 	DisplayName() string
+	// Screen identifies the screen without OCR, cheaply enough to call every second. The
+	// frame may be as small as ScreenCaptureWidth x ScreenCaptureHeight.
+	Screen(frame image.Image) Screen
+	// ReadSongSelect reads a full size Song Select frame.
+	ReadSongSelect(frame image.Image) SongSelectView
+	// Detect reads player tags and Stage Result details with OCR.
 	Detect(ctx context.Context, frame image.Image, ocr OCREngine, includeDebug bool) (DetectionResult, error)
 }
 
