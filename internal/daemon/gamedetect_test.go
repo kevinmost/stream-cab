@@ -79,7 +79,7 @@ func TestGameDetectionLoopRecordsFailedSong(t *testing.T) {
 	}
 }
 
-func TestGameDetectionLoopIgnoresDemoAndBasicMode(t *testing.T) {
+func TestGameDetectionLoopWithDemoAndBasicMode(t *testing.T) {
 	for name, screens := range map[string][]string{
 		"demo":       {"demo_play"},
 		"basic mode": {"basic_select_browse", "basic_select_chart", "unknown_loading", "stage_versus", "basic_result", "unknown_play_result"},
@@ -98,7 +98,15 @@ func TestGameDetectionLoopIgnoresDemoAndBasicMode(t *testing.T) {
 					d.gameReads.Wait()
 				}
 			}
-			if songs, spans := d.annotations.SnapshotSongs(), d.annotations.Snapshot(); len(songs) != 0 || len(spans) != 0 {
+			songs, spans := d.annotations.SnapshotSongs(), d.annotations.Snapshot()
+			if name == "basic mode" {
+				// Only the time it was played is recorded.
+				if len(spans) != 1 || !spans[0].BasicMode || len(spans[0].RawTags) != 0 || spans[0].EndTime.Sub(spans[0].StartTime) < 290*time.Second {
+					t.Errorf("got spans %+v", spans)
+				}
+				spans = nil
+			}
+			if len(songs) != 0 || len(spans) != 0 {
 				t.Errorf("got songs %+v, spans %+v", songs, spans)
 			}
 		})

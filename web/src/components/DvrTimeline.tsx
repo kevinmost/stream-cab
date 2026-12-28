@@ -545,6 +545,13 @@ export function DvrTimeline({
     annotations.forEach((ann, idx) => {
       const rawStart = Date.parse(ann.start_time);
       const rawEnd = Date.parse(ann.end_time);
+      if (ann.basic_mode) {
+        // Basic Mode always turns on both sides of the cab.
+        const p = { label: "Basic Mode", raw_tag: "", mapped: false, is_me: false };
+        pushPlayer(0, `basic-p1-${ann.start_time}-${idx}`, rawStart, rawEnd, p);
+        pushPlayer(1, `basic-p2-${ann.start_time}-${idx}`, rawStart, rawEnd, p);
+        return;
+      }
       if (ann.side === 1 || ann.side === 2) {
         const laneIdx: 0 | 1 = ann.side === 1 ? 0 : 1;
         if (ann.players.length > 0) {

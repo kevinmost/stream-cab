@@ -42,6 +42,8 @@ const (
 	// basicModeTimeout ends Basic Mode if its screens have not been seen for this long. It is
 	// longer than any song.
 	basicModeTimeout = 10 * time.Minute
+	// basicSpanInterval limits how often a Basic Mode span is extended and saved.
+	basicSpanInterval = 5 * time.Second
 	// minEndedEarlyPlay drops songs that were cut off after less play time than this.
 	minEndedEarlyPlay = 15 * time.Second
 	// preSongInfoWindow is how recent Song Select data and AMPass tags must be when STAGE appears.
@@ -112,7 +114,7 @@ func (t *AnnotationTracker) recordScreenLocked(now time.Time, screen Screen) boo
 		t.basicSightings = 0
 	}
 	if t.inBasicModeLocked(now) {
-		return false
+		return t.recordBasicPlayLocked(now, screen)
 	}
 
 	changed := false
@@ -163,10 +165,14 @@ func (t *AnnotationTracker) dropDemoSongLocked(now time.Time) bool {
 }
 
 // recordBasicLocked handles a Song Select or Stage Result sighting without player names. It
-// returns true if a song was published.
+// returns true if a song was published or the Basic Mode span changed.
 func (t *AnnotationTracker) recordBasicLocked(now time.Time, screen Screen) bool {
 	if !t.inBasicModeLocked(now) && now.Sub(t.basicAt) > basicConfirmGap {
 		t.basicSightings = 0
+	}
+	if t.basicSightings == 0 || t.basicSightings >= basicConfirmSightings {
+		// Once Basic Mode is confirmed, a new span starts right away.
+		t.basicSince = now
 	}
 	t.basicSightings++
 	t.basicAt = now
@@ -175,16 +181,59 @@ func (t *AnnotationTracker) recordBasicLocked(now time.Time, screen Screen) bool
 	}
 	t.pendingStageAt = time.Time{}
 	if t.open == nil {
-		return false
+		return t.extendBasicSpanLocked(t.basicSince, now)
 	}
 	if screen == ScreenBasicSelect {
 		// An earlier player's song was cut off before this Basic Mode session.
-		return t.endOpenSongEarlyLocked()
+		published := t.endOpenSongEarlyLocked()
+		return t.extendBasicSpanLocked(t.basicSince, now) || published
 	}
 	// The result belongs to the open song, so that was played in Basic Mode.
+	start := t.open.FirstStage
 	t.open = nil
 	t.saveLocked()
-	return false
+	return t.extendBasicSpanLocked(start, now)
+}
+
+// recordBasicPlayLocked handles screens that look the same in Basic Mode as with players. It
+// returns true if the Basic Mode span changed.
+func (t *AnnotationTracker) recordBasicPlayLocked(now time.Time, screen Screen) bool {
+	switch screen {
+	case ScreenStage:
+		if now.Sub(t.basicStageAt) > stageResumeGrace {
+			t.basicStageSince = now
+		}
+		t.basicStageAt = now
+		// The idle cab's demo can show STAGE for a moment before the words DEMO PLAY.
+		if now.Sub(t.basicStageSince) < demoGrace {
+			return false
+		}
+	case ScreenFail:
+	default:
+		return false
+	}
+	return t.extendBasicSpanLocked(now, now)
+}
+
+// extendBasicSpanLocked extends the current Basic Mode span to now, or adds one from start if
+// the cab was idle or someone else played since the last one. It returns true if the span
+// changed, which is at most once per basicSpanInterval.
+func (t *AnnotationTracker) extendBasicSpanLocked(start, now time.Time) bool {
+	if n := len(t.spans); n > 0 && t.spans[n-1].BasicMode {
+		last := &t.spans[n-1]
+		if now.Sub(last.EndTime) <= t.bridgeWindow && !t.lastDemoAt.After(last.EndTime) {
+			if now.Sub(last.EndTime) < basicSpanInterval {
+				return false
+			}
+			last.EndTime = now
+			return true
+		}
+	}
+	t.spans = append(t.spans, cloudstore.DVRAnnotation{StartTime: start, EndTime: now, BasicMode: true})
+	if len(t.spans) > 500 {
+		t.spans = t.spans[len(t.spans)-500:]
+	}
+	return true
 }
 
 func (t *AnnotationTracker) inBasicModeLocked(now time.Time) bool {
@@ -192,7 +241,7 @@ func (t *AnnotationTracker) inBasicModeLocked(now time.Time) bool {
 }
 
 // InBasicMode reports whether the cab is being played in Basic Mode, which has no player
-// accounts and is not tracked.
+// accounts, so only the time it was played is tracked.
 func (t *AnnotationTracker) InBasicMode(now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()

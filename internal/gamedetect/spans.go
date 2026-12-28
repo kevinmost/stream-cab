@@ -50,11 +50,17 @@ type AnnotationTracker struct {
 	pendingStageAt time.Time
 	lastObservedAt time.Time
 	lastDemoAt     time.Time
-	// basicSightings counts Basic Mode screens in a row; basicAt is the latest one.
+	// basicSightings counts Basic Mode screens in a row. basicAt is the latest one, and
+	// basicSince is where a new span would start.
 	basicSightings int
+	basicSince     time.Time
 	basicAt        time.Time
-	selection      *DetectedSongResult
-	selectionAt    time.Time
+	// basicStageSince and basicStageAt are the first and latest STAGE sightings of the current
+	// Basic Mode song.
+	basicStageSince time.Time
+	basicStageAt    time.Time
+	selection       *DetectedSongResult
+	selectionAt     time.Time
 	// noPlateSince is when each side's final score was first seen without a plate, for the
 	// song starting at noPlateSong.
 	noPlateSince [3]time.Time
@@ -183,6 +189,10 @@ func (t *AnnotationTracker) recordSideTagLocked(now time.Time, side int, rawTag 
 	}
 	for i := len(t.spans) - 1; i >= 0; i-- {
 		sp := &t.spans[i]
+		if sp.BasicMode {
+			// Someone else played in between.
+			break
+		}
 		if sp.Side != side {
 			continue
 		}
@@ -398,6 +408,7 @@ func (t *AnnotationTracker) Snapshot() []cloudstore.DVRAnnotation {
 			EndTime:   sp.EndTime,
 			Side:      sp.Side,
 			RawTags:   append([]string(nil), sp.RawTags...),
+			BasicMode: sp.BasicMode,
 		}
 	}
 	return out

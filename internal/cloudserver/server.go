@@ -1783,6 +1783,8 @@ type dvrAnnotationView struct {
 	EndTime   time.Time                 `json:"end_time"`
 	Side      int                       `json:"side,omitempty"`
 	Players   []dvrAnnotationPlayerView `json:"players"`
+	// BasicMode spans have no Side or Players.
+	BasicMode bool `json:"basic_mode,omitempty"`
 }
 
 type dvrSongPlayerView struct {
@@ -2248,6 +2250,15 @@ func resolveTimelineAnnotations(ctx context.Context, store cloudstore.Store, arc
 	profiles, _ := store.ListArcadeProfiles(ctx, arcadeSlug)
 	out := make([]dvrAnnotationView, 0, len(raw))
 	for _, ann := range raw {
+		if ann.BasicMode {
+			out = append(out, dvrAnnotationView{
+				StartTime: ann.StartTime.UTC(),
+				EndTime:   ann.EndTime.UTC(),
+				Players:   []dvrAnnotationPlayerView{},
+				BasicMode: true,
+			})
+			continue
+		}
 		if len(ann.RawTags) == 0 {
 			continue
 		}
@@ -4250,7 +4261,7 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			rawAnns = rawAnns[len(rawAnns)-500:]
 		}
 		for _, a := range rawAnns {
-			if a.StartTime.IsZero() || a.EndTime.IsZero() || len(a.RawTags) == 0 {
+			if a.StartTime.IsZero() || a.EndTime.IsZero() || (len(a.RawTags) == 0 && !a.BasicMode) {
 				continue
 			}
 			tags := make([]string, 0, min(4, len(a.RawTags)))
@@ -4262,7 +4273,9 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 					tags = append(tags, norm)
 				}
 			}
-			if len(tags) == 0 {
+			if a.BasicMode {
+				tags = nil
+			} else if len(tags) == 0 {
 				continue
 			}
 			start := a.StartTime.UTC()
@@ -4271,7 +4284,7 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 				end = start
 			}
 			side := a.Side
-			if side != 1 && side != 2 {
+			if a.BasicMode || (side != 1 && side != 2) {
 				side = 0
 			}
 			annotations = append(annotations, cloudstore.DVRAnnotation{
@@ -4279,6 +4292,7 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 				EndTime:   end,
 				Side:      side,
 				RawTags:   tags,
+				BasicMode: a.BasicMode,
 			})
 		}
 	}

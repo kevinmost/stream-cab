@@ -1598,6 +1598,12 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 				"side":       1,
 				"raw_tags":   []string{"spark #5258"},
 			},
+			{
+				"start_time": now.Add(-20 * time.Minute),
+				"end_time":   now.Add(-10 * time.Minute),
+				"raw_tags":   nil,
+				"basic_mode": true,
+			},
 		},
 		"songs": []map[string]any{
 			{
@@ -1660,8 +1666,9 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 	}
 	var getTLOut struct {
 		Annotations []struct {
-			Side    int `json:"side"`
-			Players []struct {
+			Side      int  `json:"side"`
+			BasicMode bool `json:"basic_mode"`
+			Players   []struct {
 				Label  string `json:"label"`
 				Mapped bool   `json:"mapped"`
 				IsMe   bool   `json:"is_me"`
@@ -1682,8 +1689,11 @@ func TestGameDetectionAdminAndTimelineAnnotations(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = getTLResp.Body.Close()
-	if len(getTLOut.Annotations) != 1 || getTLOut.Annotations[0].Side != 1 || len(getTLOut.Annotations[0].Players) != 1 {
+	if len(getTLOut.Annotations) != 2 || getTLOut.Annotations[0].Side != 1 || len(getTLOut.Annotations[0].Players) != 1 {
 		t.Fatalf("unexpected annotations: %+v", getTLOut.Annotations)
+	}
+	if a := getTLOut.Annotations[1]; !a.BasicMode || a.Side != 0 || a.Players == nil || len(a.Players) != 0 {
+		t.Fatalf("unexpected Basic Mode annotation: %+v", a)
 	}
 	p := getTLOut.Annotations[0].Players[0]
 	if p.Label != "Alice" || !p.Mapped || !p.IsMe {

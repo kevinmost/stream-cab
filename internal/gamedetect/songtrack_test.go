@@ -322,6 +322,7 @@ func TestStageTrackingIgnoresBasicMode(t *testing.T) {
 		t.Error("not in Basic Mode")
 	}
 	wantSongs(t, tr, 0)
+	wantBasicSpans(t, tr, [2]int{0, 246})
 
 	// A player with a name comes next.
 	feedSelect(tr, 280, 300)
@@ -339,6 +340,58 @@ func TestStageTrackingDropsSongWithBasicResult(t *testing.T) {
 	feed(tr, 64, 80, ScreenBasicResult)
 	feed(tr, 81, 120, ScreenUnknown)
 	wantSongs(t, tr, 0)
+	wantBasicSpans(t, tr, [2]int{0, 80})
+}
+
+// wantBasicSpans checks the Basic Mode spans, whose ends may be up to basicSpanInterval early.
+func wantBasicSpans(t *testing.T, tr *AnnotationTracker, want ...[2]int) {
+	t.Helper()
+	var got []cloudstore.DVRAnnotation
+	for _, sp := range tr.Snapshot() {
+		if sp.BasicMode {
+			got = append(got, sp)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got Basic Mode spans %+v, want %v", got, want)
+	}
+	for i, sp := range got {
+		end := at(want[i][1])
+		if !sp.StartTime.Equal(at(want[i][0])) || sp.EndTime.After(end) || end.Sub(sp.EndTime) >= basicSpanInterval ||
+			sp.Side != 0 || len(sp.RawTags) != 0 {
+			t.Errorf("got Basic Mode span %+v, want %v", sp, want[i])
+		}
+	}
+}
+
+func TestBasicModeSpanLeavesOutIdleTime(t *testing.T) {
+	tr := NewAnnotationTracker("")
+	feed(tr, 0, 20, ScreenBasicSelect)
+	feed(tr, 26, 120, ScreenStage)
+	feed(tr, 123, 140, ScreenBasicResult)
+	feed(tr, 141, 199, ScreenUnknown)
+	// The idle cab's demo shows STAGE first.
+	feed(tr, 200, 203, ScreenStage)
+	feed(tr, 204, 260, ScreenDemo)
+	feed(tr, 261, 299, ScreenUnknown)
+	wantBasicSpans(t, tr, [2]int{0, 140})
+	feed(tr, 300, 320, ScreenBasicSelect)
+	wantBasicSpans(t, tr, [2]int{0, 140}, [2]int{300, 320})
+}
+
+func TestBasicModeSplitsPlayerSpan(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "annotations.json")
+	tr := NewAnnotationTracker(path)
+	feedSelect(tr, 0, 30)
+	feed(tr, 60, 90, ScreenBasicSelect)
+	feedSelect(tr, 100, 120)
+	feed(tr, 130, 150, ScreenBasicSelect)
+
+	tr = NewAnnotationTracker(path)
+	wantBasicSpans(t, tr, [2]int{60, 90}, [2]int{130, 150})
+	if spans := tr.Snapshot(); len(spans) != 4 || !spans[0].EndTime.Equal(at(30)) || !spans[2].StartTime.Equal(at(120)) {
+		t.Fatalf("got spans %+v", spans)
+	}
 }
 
 func TestStageTrackingKeepsSongWhenNamesFadeIn(t *testing.T) {

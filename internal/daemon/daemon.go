@@ -1678,7 +1678,7 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 		} else if res.Screen == gamedetect.ScreenDemo {
 			detail = "Demo play found. Demos are not recorded as songs."
 		} else if res.Screen == gamedetect.ScreenBasicSelect || res.Screen == gamedetect.ScreenBasicResult {
-			detail = "Basic Mode found (no player names). Basic Mode is not recorded as songs."
+			detail = "Basic Mode found (no player names). The timeline shows when it was played, but not the songs."
 		} else if res.Screen == gamedetect.ScreenFail {
 			detail = "Fail screen found."
 		}

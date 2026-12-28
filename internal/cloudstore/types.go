@@ -254,12 +254,15 @@ type HLSGeneration struct {
 	DurationsMs []int     `json:"durations_ms" firestore:"durations_ms"`
 }
 
-// DVRAnnotation represents a contiguous time span where one or more raw game tags were detected.
+// DVRAnnotation represents a contiguous time span where one or more raw game tags were detected,
+// or where the cab was played in Basic Mode, which has no player accounts.
 type DVRAnnotation struct {
 	StartTime time.Time `json:"start_time" firestore:"start_time"`
 	EndTime   time.Time `json:"end_time" firestore:"end_time"`
 	Side      int       `json:"side,omitempty" firestore:"side,omitempty"`
 	RawTags   []string  `json:"raw_tags" firestore:"raw_tags"`
+	// BasicMode spans have no Side or RawTags.
+	BasicMode bool `json:"basic_mode,omitempty" firestore:"basic_mode,omitempty"`
 }
 
 // DVRSongPlayer represents one non-rival player's chart and score on a Stage Result screen.

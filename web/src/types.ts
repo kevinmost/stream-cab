@@ -197,6 +197,8 @@ export interface DVRAnnotationItem {
   end_time: string;
   side?: number;
   players: DVRAnnotationPlayer[];
+  /** The cab was played in Basic Mode, which has no player accounts. */
+  basic_mode?: boolean;
 }
 
 export interface DVRSongPlayer {
