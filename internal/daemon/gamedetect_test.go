@@ -75,18 +75,28 @@ func TestGameDetectionLoopRecordsFailedSong(t *testing.T) {
 	}
 }
 
-func TestGameDetectionLoopIgnoresDemo(t *testing.T) {
-	cab := &frameOBS{fakeOBS: newFakeOBS(obs.Status{Connected: true, RecordingActive: true})}
-	// titleOCR finds a tag in every frame it is given, so any OCR would add a span.
-	d := New(Config{OCREngine: titleOCR{}}, cab, nil, nil)
-	d.gameType, d.obsCaptureSource = gamedetect.GamePIUPhoenix2, "Game"
-	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
-	cab.path = filepath.Join("..", "gamedetect", "testdata", "screens", "demo_play.jpg")
-	for s := range 90 {
-		d.sampleGameDetection(context.Background(), base.Add(time.Duration(s)*time.Second))
-		d.gameReads.Wait()
-	}
-	if songs, spans := d.annotations.SnapshotSongs(), d.annotations.Snapshot(); len(songs) != 0 || len(spans) != 0 {
-		t.Errorf("got songs %+v, spans %+v", songs, spans)
+func TestGameDetectionLoopIgnoresDemoAndBasicMode(t *testing.T) {
+	for name, screens := range map[string][]string{
+		"demo":       {"demo_play"},
+		"basic mode": {"basic_select_browse", "basic_select_chart", "unknown_loading", "stage_versus", "basic_result", "unknown_play_result"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cab := &frameOBS{fakeOBS: newFakeOBS(obs.Status{Connected: true, RecordingActive: true})}
+			// titleOCR finds a tag in every frame it is given, so any OCR would add a span.
+			d := New(Config{OCREngine: titleOCR{}}, cab, nil, nil)
+			d.gameType, d.obsCaptureSource = gamedetect.GamePIUPhoenix2, "Game"
+			now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+			for _, screen := range screens {
+				cab.path = filepath.Join("..", "gamedetect", "testdata", "screens", screen+".jpg")
+				for range 60 {
+					now = now.Add(time.Second)
+					d.sampleGameDetection(context.Background(), now)
+					d.gameReads.Wait()
+				}
+			}
+			if songs, spans := d.annotations.SnapshotSongs(), d.annotations.Snapshot(); len(songs) != 0 || len(spans) != 0 {
+				t.Errorf("got songs %+v, spans %+v", songs, spans)
+			}
+		})
 	}
 }

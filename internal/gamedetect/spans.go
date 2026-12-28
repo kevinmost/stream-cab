@@ -50,6 +50,9 @@ type AnnotationTracker struct {
 	pendingStageAt time.Time
 	lastObservedAt time.Time
 	lastDemoAt     time.Time
+	// basicSightings counts Basic Mode screens in a row; basicAt is the latest one.
+	basicSightings int
+	basicAt        time.Time
 	selection      *DetectedSongResult
 	selectionAt    time.Time
 	// noPlateSince is when each side's final score was first seen without a plate, for the
@@ -141,7 +144,7 @@ func (t *AnnotationTracker) RecordFrame(now time.Time, res DetectionResult) bool
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.inDemoLocked(now) {
+	if t.inDemoLocked(now) || t.inBasicModeLocked(now) {
 		return false
 	}
 	changed := false

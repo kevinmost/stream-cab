@@ -82,6 +82,10 @@ const (
 	ScreenFail Screen = "fail"
 	// ScreenResult is the per-song Stage Result screen.
 	ScreenResult Screen = "result"
+	// ScreenBasicSelect and ScreenBasicResult are Song Select and Stage Result without any
+	// player's name, as in Basic Mode. The names also hide for a moment while a screen fades.
+	ScreenBasicSelect Screen = "basic_select"
+	ScreenBasicResult Screen = "basic_result"
 )
 
 // DetectionResult contains normalized player tags and optional Stage Result song metadata detected in a single frame.
