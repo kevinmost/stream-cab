@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ArcadeAPI } from "../lib/api";
 import { trimTrailingSlash } from "../lib/hub";
+import { drives, formatGB, formatHours } from "../lib/storage";
 import type { AdminOverviewResponse } from "../types";
+import { storageSectionID } from "./admin/CabStorageSettings";
 import { CabsSection } from "./admin/CabsSection";
 import { DangerZone } from "./admin/DangerZone";
 import { PlayersSection } from "./admin/PlayersSection";
 import { SettingsCard } from "./admin/SettingsCard";
 import { type Act, plainButton, useIsGone } from "./admin/ui";
+import { LowSpaceBanner } from "./LowSpaceBanner";
+
 
 const POLL_INTERVAL_MS = 5_000;
 
@@ -23,6 +27,7 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
   const [data, setData] = useState<AdminOverviewResponse | null>(null);
   const [loadError, setLoadError] = useState("");
   const [actionError, setActionError] = useState("");
+  const [openCabID, setOpenCabID] = useState("");
   const isGone = useIsGone();
   // Goes up with every load and change, so that an older reply never replaces newer data.
   const seqRef = useRef(0);
@@ -80,6 +85,14 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
     );
   }
 
+  const showStorage = (cabID: string) => {
+    setOpenCabID(cabID);
+    // The section only exists once its card has opened.
+    window.setTimeout(() => {
+      document.getElementById(storageSectionID(cabID))?.scrollIntoView({ behavior: "smooth" });
+    });
+  };
+
   const publicURL = trimTrailingSlash(data.public_url || baseUrl || window.location.origin);
   return (
     <div className="space-y-8">
@@ -91,6 +104,24 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
           This page may be out of date: {loadError}
         </p>
       ) : null}
+      {data.cabs
+        .filter((cab) => cab.low_space)
+        .map((cab) => (
+          <LowSpaceBanner key={cab.id} cabName={cab.name} autoSavePaused={cab.auto_save_paused}>
+            {cab.storage ? (
+              <p>
+                {drives(cab.storage)
+                  .map((d) => `${d.label}: ${formatGB(d.free)} free`)
+                  .join(" · ")}
+                . Live view keeps {formatHours(cab.storage.live_hours)} of the{" "}
+                {formatHours(cab.live_retention_hours)} you set.
+              </p>
+            ) : null}
+            <button type="button" onClick={() => showStorage(cab.id)} className={plainButton}>
+              Open storage settings
+            </button>
+          </LowSpaceBanner>
+        ))}
       <PlayersSection
         api={api}
         players={data.players}
@@ -106,6 +137,8 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
         publicURL={publicURL}
         githubRepo={githubRepo}
         act={act}
+        openCabID={openCabID}
+        onOpenCab={setOpenCabID}
       />
       <SettingsCard
         api={api}

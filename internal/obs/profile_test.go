@@ -359,3 +359,63 @@ func TestClientProfileDriftDetectionAndProfileChanged(t *testing.T) {
 		t.Fatalf("expected drift warning cleared after CurrentProfileChanged, got %+v", st)
 	}
 }
+
+func connectMockOBS(t *testing.T, params map[string]string) (*Client, *mockOBSProfileServer) {
+	t.Helper()
+	srv, mock := newMockOBSProfileServer(t, "Arcade", params)
+	mock.recording = true
+	client := NewClient("ws"+strings.TrimPrefix(srv.URL, "http"), "", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go client.Run(ctx)
+	for deadline := time.Now().Add(5 * time.Second); !client.Status().ProfileChecked; {
+		if time.Now().After(deadline) {
+			t.Fatal("never connected")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return client, mock
+}
+
+func (m *mockOBSProfileServer) taken() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return strings.Join(m.events, " ")
+}
+
+func TestApplySplitMinutesChangesNothingElse(t *testing.T) {
+	good := map[string]string{
+		"Output/Mode": "Advanced", "AdvOut/RecType": "Standard", "AdvOut/RecFormat2": "hybrid_mp4",
+		"AdvOut/RecSplitFile": "true", "AdvOut/RecSplitFileType": "Time", "AdvOut/RecSplitFileTime": "5",
+	}
+	client, mock := connectMockOBS(t, good)
+	if err := client.ApplySplitMinutes(context.Background(), 5); err != nil || mock.taken() != "" {
+		t.Fatalf("no change needed: %v %q", err, mock.taken())
+	}
+	if err := client.ApplySplitMinutes(context.Background(), 10); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.taken(); got != "stop set:AdvOut/RecSplitFileTime=10 start" {
+		t.Fatalf("events = %q", got)
+	}
+	// The format still differs, and is offered as a recommended setting.
+	if ch := client.Status().ProfileChanges; len(ch) != 1 || ch[0].Name != "RecFormat2" {
+		t.Fatalf("changes = %+v", ch)
+	}
+	if res, err := client.ApplyRecommendedSettings(context.Background()); err != nil || len(res.Applied) != 1 || !res.RestartedRecording {
+		t.Fatalf("apply = %+v %v", res, err)
+	}
+	if ch := client.Status().ProfileChanges; len(ch) != 0 {
+		t.Fatalf("changes left = %+v", ch)
+	}
+}
+
+func TestApplySplitMinutesLeavesOtherProfilesAlone(t *testing.T) {
+	client, mock := connectMockOBS(t, map[string]string{"Output/Mode": "Simple"})
+	if err := client.ApplySplitMinutes(context.Background(), 10); err != nil || mock.taken() != "" {
+		t.Fatalf("%v %q", err, mock.taken())
+	}
+	if len(client.Status().ProfileChanges) == 0 {
+		t.Fatal("the recommended settings are not offered")
+	}
+}

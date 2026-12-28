@@ -2,6 +2,7 @@ import { type FormEvent, useId, useState } from "react";
 import type { ArcadeAPI } from "../../lib/api";
 import { formatRelativeTime } from "../../lib/hub";
 import type { AdminPlayer, AdminUnmappedTag, GameProfile, PlayerRole } from "../../types";
+import { StatusChip } from "../CollapsibleCard";
 import {
   type Act,
   cardClass,
@@ -10,7 +11,6 @@ import {
   type MenuItem,
   plainButton,
   primaryButton,
-  SectionHeading,
   Switch,
 } from "./ui";
 
@@ -33,6 +33,8 @@ export interface PlayersSectionProps {
 
 export function PlayersSection({ api, players, games, unlinkedTags, act }: PlayersSectionProps) {
   const headingId = useId();
+  const contentId = useId();
+  const [open, setOpen] = useState(true);
   const byName = (a: AdminPlayer, b: AdminPlayer) => a.display_name.localeCompare(b.display_name);
   const requests = players
     .filter((p) => p.status === "pending")
@@ -42,56 +44,92 @@ export function PlayersSection({ api, players, games, unlinkedTags, act }: Playe
     .sort((a, b) => Number(a.role === "player") - Number(b.role === "player") || byName(a, b));
   const blocked = players.filter((p) => p.status === "blocked").sort(byName);
   const approved = members.filter((p) => p.status === "approved");
+  const requestsLabel = requests.length === 1 ? "1 new request" : `${requests.length} new requests`;
 
   return (
-    <section aria-labelledby={headingId} className="space-y-3">
-      <SectionHeading id={headingId} title="Players" hint="Access covers every cab at this arcade" />
+    <section aria-labelledby={headingId}>
+      <h2>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={contentId}
+          onClick={() => setOpen((prev) => !prev)}
+          className="group flex min-h-11 w-full items-center gap-3 text-left"
+        >
+          <span className="min-w-0 flex-1 space-y-0.5">
+            <span id={headingId} className="block text-base font-semibold text-ink">
+              Players
+            </span>
+            <span className="block text-xs text-subtle">Access covers every cab at this arcade</span>
+          </span>
+          {!open && requests.length > 0 ? (
+            <StatusChip label={requestsLabel} tone="warn" />
+          ) : null}
+          <svg
+            viewBox="0 0 20 20"
+            fill="currentColor"
+            aria-hidden="true"
+            className={`mr-4 h-5 w-5 shrink-0 text-muted transition-transform duration-200 group-hover:text-ink sm:mr-5 ${
+              open ? "rotate-180" : ""
+            }`}
+          >
+            <path
+              fillRule="evenodd"
+              d="M5.22 8.22a.75.75 0 0 1 1.06 0L10 11.94l3.72-3.72a.75.75 0 1 1 1.06 1.06l-4.25 4.25a.75.75 0 0 1-1.06 0L5.22 9.28a.75.75 0 0 1 0-1.06Z"
+              clipRule="evenodd"
+            />
+          </svg>
+        </button>
+      </h2>
 
-      {requests.length > 0 ? (
-        <div className="rounded-2xl border border-warn/35 bg-warn/8 shadow-xl shadow-black/25">
-          <h3 className="px-4 pt-3 text-sm font-semibold text-amber-100 sm:px-5">
-            {requests.length === 1 ? "1 new request" : `${requests.length} new requests`}
-          </h3>
-          <ul className="divide-y divide-warn/20">
-            {requests.map((player) => (
-              <RequestRow key={player.user_sub} api={api} player={player} act={act} />
+      {/* Hidden instead of removed, so that a half-typed AMPass survives closing. */}
+      <div id={contentId} hidden={!open} className={open ? "mt-3 space-y-3" : undefined}>
+        {requests.length > 0 ? (
+          <div className="rounded-2xl border border-warn/35 bg-warn/8 shadow-xl shadow-black/25">
+            <h3 className="px-4 pt-3 text-sm font-semibold text-amber-100 sm:px-5">
+              {requestsLabel}
+            </h3>
+            <ul className="divide-y divide-warn/20">
+              {requests.map((player) => (
+                <RequestRow key={player.user_sub} api={api} player={player} act={act} />
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
+        <div className={cardClass}>
+          <ul className="divide-y divide-border/70">
+            {members.map((player) => (
+              <PlayerRow key={player.user_sub} api={api} player={player} games={games} act={act} />
             ))}
           </ul>
+          {approved.every((p) => p.role !== "player") && requests.length === 0 ? (
+            <p className="border-t border-border/70 px-4 py-4 text-xs text-muted sm:px-5">
+              No players yet. Share the player link from Arcade settings so they can ask for access.
+            </p>
+          ) : null}
         </div>
-      ) : null}
 
-      <div className={cardClass}>
-        <ul className="divide-y divide-border/70">
-          {members.map((player) => (
-            <PlayerRow key={player.user_sub} api={api} player={player} games={games} act={act} />
-          ))}
-        </ul>
-        {approved.every((p) => p.role !== "player") && requests.length === 0 ? (
-          <p className="border-t border-border/70 px-4 py-4 text-xs text-muted sm:px-5">
-            No players yet. Share the player link from Arcade settings so they can ask for access.
-          </p>
+        {unlinkedTags.length > 0 ? (
+          <UnlinkedTags api={api} tags={unlinkedTags} games={games} players={approved} act={act} />
+        ) : null}
+
+        {blocked.length > 0 ? (
+          <details className={`group ${cardClass}`}>
+            <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between px-4 text-sm font-medium text-muted hover:text-ink sm:px-5 [&::-webkit-details-marker]:hidden">
+              Blocked ({blocked.length})
+              <span aria-hidden="true" className="transition group-open:rotate-180">
+                ▾
+              </span>
+            </summary>
+            <ul className="divide-y divide-border/70 border-t border-border/70">
+              {blocked.map((player) => (
+                <BlockedRow key={player.user_sub} api={api} player={player} act={act} />
+              ))}
+            </ul>
+          </details>
         ) : null}
       </div>
-
-      {unlinkedTags.length > 0 ? (
-        <UnlinkedTags api={api} tags={unlinkedTags} games={games} players={approved} act={act} />
-      ) : null}
-
-      {blocked.length > 0 ? (
-        <details className={`group ${cardClass}`}>
-          <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between px-4 text-sm font-medium text-muted hover:text-ink sm:px-5 [&::-webkit-details-marker]:hidden">
-            Blocked ({blocked.length})
-            <span aria-hidden="true" className="transition group-open:rotate-180">
-              ▾
-            </span>
-          </summary>
-          <ul className="divide-y divide-border/70 border-t border-border/70">
-            {blocked.map((player) => (
-              <BlockedRow key={player.user_sub} api={api} player={player} act={act} />
-            ))}
-          </ul>
-        </details>
-      ) : null}
     </section>
   );
 }

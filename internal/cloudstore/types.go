@@ -152,44 +152,55 @@ func (a PlayerAccess) CanLiveView() bool { return a.Status == AccessApproved && 
 
 // CabHeartbeat reports live daemon, OBS continuous recording, and local DVR status.
 type CabHeartbeat struct {
-	OBSConnected      bool      `json:"obs_connected"`
-	RecordingActive   bool      `json:"recording_active"`
-	SplitSupported    bool      `json:"split_supported"`
-	RecordingError    string    `json:"recording_error,omitempty"`
-	DVRRetentionHours int       `json:"dvr_retention_hours"`
-	DVRChunkCount     int       `json:"dvr_chunk_count"`
-	DVRSpanSec        float64   `json:"dvr_span_sec"`
-	OBSVersion        string    `json:"obs_version,omitempty"`
-	DaemonVersion     string    `json:"daemon_version,omitempty"`
-	OBSSources        []string  `json:"obs_sources,omitempty"`
-	SeenAt            time.Time `json:"seen_at"`
+	OBSConnected      bool     `json:"obs_connected"`
+	RecordingActive   bool     `json:"recording_active"`
+	SplitSupported    bool     `json:"split_supported"`
+	RecordingError    string   `json:"recording_error,omitempty"`
+	DVRRetentionHours int      `json:"dvr_retention_hours"`
+	DVRChunkCount     int      `json:"dvr_chunk_count"`
+	DVRSpanSec        float64  `json:"dvr_span_sec"`
+	OBSVersion        string   `json:"obs_version,omitempty"`
+	DaemonVersion     string   `json:"daemon_version,omitempty"`
+	OBSSources        []string `json:"obs_sources,omitempty"`
+	// Report is nil from daemons that do not send it.
+	Report *CabReport `json:"report,omitempty"`
+	SeenAt time.Time  `json:"seen_at"`
 }
 
 // Cab represents one arcade capture PC and its live DVR recording state.
 type Cab struct {
-	ID                string    `json:"id" firestore:"-"`
-	ArcadeSlug        string    `json:"arcade_slug" firestore:"arcade_slug"`
-	Name              string    `json:"name" firestore:"name"`
-	GameType          string    `json:"game_type,omitempty" firestore:"game_type,omitempty"`
-	OBSCaptureSource  string    `json:"obs_capture_source,omitempty" firestore:"obs_capture_source,omitempty"`
-	OBSSources        []string  `json:"obs_sources,omitempty" firestore:"obs_sources,omitempty"`
-	AutoSaveDisabled  bool      `json:"auto_save_disabled,omitempty" firestore:"auto_save_disabled,omitempty"`
-	LowBitratePreview bool      `json:"low_bitrate_preview,omitempty" firestore:"low_bitrate_preview,omitempty"`
-	DaemonTokenHash   string    `json:"-" firestore:"daemon_token_hash"`
-	OBSConnected      bool      `json:"obs_connected" firestore:"obs_connected"`
-	RecordingActive   bool      `json:"recording_active" firestore:"recording_active"`
-	SplitSupported    bool      `json:"split_supported" firestore:"split_supported"`
-	RecordingError    string    `json:"recording_error,omitempty" firestore:"recording_error"`
-	DVRRetentionHours int       `json:"dvr_retention_hours" firestore:"dvr_retention_hours"`
-	DVRChunkCount     int       `json:"dvr_chunk_count" firestore:"dvr_chunk_count"`
-	DVRSpanSec        float64   `json:"dvr_span_sec" firestore:"dvr_span_sec"`
-	OBSVersion        string    `json:"obs_version,omitempty" firestore:"obs_version"`
-	DaemonVersion     string    `json:"daemon_version,omitempty" firestore:"daemon_version"`
-	LastSeenAt        time.Time `json:"last_seen_at" firestore:"last_seen_at"`
-	ActiveUntil       time.Time `json:"-" firestore:"active_until"`
-	LastSplitAt       time.Time `json:"last_split_at" firestore:"last_split_at"`
-	CreatedAt         time.Time `json:"created_at" firestore:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at" firestore:"updated_at"`
+	ID                string   `json:"id" firestore:"-"`
+	ArcadeSlug        string   `json:"arcade_slug" firestore:"arcade_slug"`
+	Name              string   `json:"name" firestore:"name"`
+	GameType          string   `json:"game_type,omitempty" firestore:"game_type,omitempty"`
+	OBSCaptureSource  string   `json:"obs_capture_source,omitempty" firestore:"obs_capture_source,omitempty"`
+	OBSSources        []string `json:"obs_sources,omitempty" firestore:"obs_sources,omitempty"`
+	AutoSaveDisabled  bool     `json:"auto_save_disabled,omitempty" firestore:"auto_save_disabled,omitempty"`
+	LowBitratePreview bool     `json:"low_bitrate_preview,omitempty" firestore:"low_bitrate_preview,omitempty"`
+	// Zero or nil until an admin saves a value. Read them through LiveHours, ClipDays, ClipLimit,
+	// SplitLength and KeepsRecording.
+	LiveRetentionHours int   `json:"live_retention_hours,omitempty" firestore:"live_retention_hours,omitempty"`
+	ClipRetentionDays  int   `json:"clip_retention_days,omitempty" firestore:"clip_retention_days,omitempty"`
+	MaxClipsPerUser    int   `json:"max_clips_per_user,omitempty" firestore:"max_clips_per_user,omitempty"`
+	SplitMinutes       int   `json:"split_minutes,omitempty" firestore:"split_minutes,omitempty"`
+	KeepRecording      *bool `json:"keep_recording,omitempty" firestore:"keep_recording,omitempty"`
+
+	Report            *CabReport `json:"report,omitempty" firestore:"report,omitempty"`
+	DaemonTokenHash   string     `json:"-" firestore:"daemon_token_hash"`
+	OBSConnected      bool       `json:"obs_connected" firestore:"obs_connected"`
+	RecordingActive   bool       `json:"recording_active" firestore:"recording_active"`
+	SplitSupported    bool       `json:"split_supported" firestore:"split_supported"`
+	RecordingError    string     `json:"recording_error,omitempty" firestore:"recording_error"`
+	DVRRetentionHours int        `json:"dvr_retention_hours" firestore:"dvr_retention_hours"`
+	DVRChunkCount     int        `json:"dvr_chunk_count" firestore:"dvr_chunk_count"`
+	DVRSpanSec        float64    `json:"dvr_span_sec" firestore:"dvr_span_sec"`
+	OBSVersion        string     `json:"obs_version,omitempty" firestore:"obs_version"`
+	DaemonVersion     string     `json:"daemon_version,omitempty" firestore:"daemon_version"`
+	LastSeenAt        time.Time  `json:"last_seen_at" firestore:"last_seen_at"`
+	ActiveUntil       time.Time  `json:"-" firestore:"active_until"`
+	LastSplitAt       time.Time  `json:"last_split_at" firestore:"last_split_at"`
+	CreatedAt         time.Time  `json:"created_at" firestore:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at" firestore:"updated_at"`
 }
 
 // Online reports whether the cab daemon checked in within the last 45 seconds.
@@ -205,6 +216,12 @@ type CabSettings struct {
 	OBSCaptureSource  *string
 	AutoSaveDisabled  *bool
 	LowBitratePreview *bool
+
+	LiveRetentionHours *int
+	ClipRetentionDays  *int
+	MaxClipsPerUser    *int
+	SplitMinutes       *int
+	KeepRecording      *bool
 }
 
 // DVRChunkMeta describes one local recording chunk (or live-edge snapshot) and its filmstrip metadata.
@@ -313,7 +330,7 @@ const (
 	ClipStatusFailed     ClipStatus = "failed"
 )
 
-// Clip represents a private, 24-hour player-extracted MP4 clip stored on the cab PC and streamed over the tunnel.
+// Clip represents a private MP4 clip, kept for its cab's clip retention, stored on the cab PC and streamed over the tunnel.
 type Clip struct {
 	ID            string     `json:"id" firestore:"id"`
 	ArcadeSlug    string     `json:"arcade_slug" firestore:"arcade_slug"`

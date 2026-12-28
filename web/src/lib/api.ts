@@ -16,12 +16,15 @@ import type {
   PlatformMeResponse,
   RedeemCoAdminResponse,
   RedeemInviteResponse,
+  ReplaceableClip,
   RotateTokenResponse,
   SlugCheckResponse,
   UpdateArcadeSettingsRequest,
   UpdateArcadeSettingsResponse,
+  UpdateCabRecordingRequest,
   UpdateCabRequest,
   UpdateCabResponse,
+  UpdateCabStorageRequest,
   UpdatePlayerRequest,
   UpdatePlayerResponse,
 } from "../types";
@@ -29,18 +32,25 @@ import type {
 export class APIError extends Error {
   status: number;
   code?: string;
+  /** Saving again with this clip's ID deletes it to make room. */
+  replace?: ReplaceableClip;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, replace?: ReplaceableClip) {
     super(message);
     this.name = "APIError";
     this.status = status;
     this.code = code;
+    this.replace = replace;
   }
 }
 
 async function readError(resp: Response, fallback: string): Promise<APIError> {
-  const data = (await resp.json().catch(() => ({}))) as { error?: string; error_code?: string };
-  return new APIError(data.error || fallback, resp.status, data.error_code);
+  const data = (await resp.json().catch(() => ({}))) as {
+    error?: string;
+    error_code?: string;
+    replace?: ReplaceableClip;
+  };
+  return new APIError(data.error || fallback, resp.status, data.error_code, data.replace);
 }
 
 type Transport = (path: string, init: RequestInit) => Promise<Response>;
@@ -294,6 +304,38 @@ export function createArcadeAPI(slug: string) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+    },
+
+    updateCabStorage(cabID: string, payload: UpdateCabStorageRequest): Promise<{ ok: boolean }> {
+      return fetchJSON<{ ok: boolean }>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/storage`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+      );
+    },
+
+    updateCabRecording(
+      cabID: string,
+      payload: UpdateCabRecordingRequest,
+    ): Promise<{ ok: boolean }> {
+      return fetchJSON<{ ok: boolean }>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/recording`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+      );
+    },
+
+    configureOBS(cabID: string): Promise<{ command: CommandStatus }> {
+      return fetchJSON<{ command: CommandStatus }>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/configure-obs`,
+        { method: "POST" },
+      );
     },
 
     testCabDetection(cabID: string): Promise<{ command: CommandStatus }> {

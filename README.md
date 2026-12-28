@@ -1,6 +1,6 @@
 # Stream Cab
 
-A privacy-first, multi-tenant arcade DVR and clip uploader for rhythm-game and arcade communities. Arcade PCs record continuously to local `.mkv` chunks and live 4-second HLS segments, players watch and scrub a 6-hour live DVR timeline directly from their phone over the cab's outbound tunnel, extract any range into a private 24-hour MP4 clip, and optionally send it straight to their personal YouTube channel as an unlisted video—with **zero Google PII** collected (`openid` only; no email, name, or profile photo requested) and zero OAuth secrets on the arcade PC.
+A privacy-first, multi-tenant arcade DVR and clip uploader for rhythm-game and arcade communities. Arcade PCs record continuously to local `.mkv` chunks and live 4-second HLS segments, players watch and scrub a 6-hour live DVR timeline directly from their phone over the cab's outbound tunnel, extract any range into a private MP4 clip that deletes itself after a time the arcade sets (24 hours by default), and optionally send it straight to their personal YouTube channel as an unlisted video—with **zero Google PII** collected (`openid` only; no email, name, or profile photo requested) and zero OAuth secrets on the arcade PC.
 
 See [DESIGN.md](DESIGN.md) for architecture details and [docs/self-hosting.md](docs/self-hosting.md) to run your own instance.
 
@@ -45,7 +45,7 @@ Player's Phone ──HTTPS──▶ Stream Cab Server — Ubuntu VPS + Caddy + s
                             │
 Windows OBS PC (stream-cab-daemon.exe)
    ├─ Windows DPAPI vault: cab_token + obs_ws_password (no OAuth secrets on disk)
-   ├─ Continuous .mkv recording + live fMP4/HLS segmenting (~4s segments, 6h SSD retention)
+   ├─ Continuous .mkv recording + live fMP4/HLS segmenting (~4s segments, 1–24h SSD retention)
    ├─ Optional per-cab 720p30 (~2 Mbps) low-bandwidth preview toggle (clips stay full quality)
    ├─ Compact 240×136 filmstrip & audio waveform peaks updated near the live edge
    ├─ Lossless multi-chunk ffmpeg concat (auto-splits active .mkv for live-edge clips)
@@ -58,11 +58,11 @@ Windows OBS PC (stream-cab-daemon.exe)
 
 - **Zero Google PII:** Sign-in requests `openid` only (not `email` or `profile`). Accounts are keyed by opaque Google `sub` identifiers, and players pick a display name per arcade.
 - **True live 6-hour DVR video player:** Watch playable HLS video (native on iOS/Safari, `hls.js` on desktop/Android) within ~5–10 seconds of the live edge, bidirectionally synced with a zoomable dual-lane **audio waveform** and **240×136 filmstrip** scrubber.
-- **Private 24-hour MP4 clips (no cloud object storage):** Drag Start/End handles (or tap **Set Start Here / Set End Here** or **Last 2m / 5m / 15m / 30m** presets) to extract a lossless MP4 clip stored on the cab PC and streamed privately over the tunnel with automatic 24-hour expiration.
+- **Private, self-deleting MP4 clips (no cloud object storage):** Drag Start/End handles (or tap **Set Start Here / Set End Here** or **Last 2m / 5m / 15m / 30m** presets) to extract a lossless MP4 clip stored on the cab PC and streamed privately over the tunnel with automatic expiration (24 hours by default, up to 30 days).
 - **No length cap:** Extract and download clips of any length inside your cab's retention window; the UI shows an amber warning above `14:55` because unverified YouTube accounts cap uploads at 15 minutes.
 - **Optional direct YouTube upload:** Connect `youtube.upload` per arcade only when you want to send a clip directly to your channel as `unlisted`. Raw video streams directly from the arcade PC to YouTube using a short-lived upload token minted per job.
 - **One-time invite codes & admin approvals:** Operators create arcades and invite co-admins with single-use invite codes, and approve players by self-chosen display name.
-- **Remote cabinet management:** Monitor live daemon/OBS health and profile drift, toggle **Low-bandwidth live preview (720p30)** per cab, trigger **Test DVR Split** or **Test Detection**, and safely restart the cab daemon remotely from `/admin/<slug>`.
+- **Remote cabinet management:** Monitor live daemon/OBS health and profile drift, toggle **Low-bandwidth live preview (720p30)** per cab, trigger **Test DVR Split** or **Test Detection**, and safely restart the cab daemon remotely from `/admin/<slug>`. Set how long live view and clips are kept against live disk usage, turn recording on or off, and apply the recommended OBS settings in one click.
 - **Minimal arcade PC footprint:** Only a revocable `cab_token` and local OBS WebSocket password live on the Windows PC, encrypted with Windows DPAPI (`CryptProtectData`).
 
 ---
@@ -75,11 +75,11 @@ No app install or arcade PC login is required—everything runs in your phone's 
 2. **Sign in with Google:** Tap **Sign in with Google**. Stream Cab requests `openid` **only**—zero email address, display name, or profile photo is shared with Stream Cab or your arcade.
 3. **Request access:** Enter a **display name** (what the arcade admin will recognize).
 4. **Wait for arcade admin approval:** An arcade admin approves you once for every cab in the arcade. Songs played under your linked game tag are then saved for you automatically.
-5. **Watch & scrub the live timeline** (if an admin has given you **Live view**)**:** Play live DVR video across the **6-hour** buffer with audio waveform and filmstrip scrubbing right up to ~5–10 seconds behind live.
+5. **Watch & scrub the live timeline** (if an admin has given you **Live view**)**:** Play live DVR video across the cab's buffer (**6 hours** by default) with audio waveform and filmstrip scrubbing right up to ~5–10 seconds behind live.
 6. **Extract a private MP4 clip:** Drag the **Start** and **End** handles (or tap **Set Start Here / Set End Here** or the **Last 2m / 5m / 15m / 30m** presets) and extract your clip. There is **no length cap**—clips longer than **14:55** show an amber warning in case your YouTube account isn't verified for uploads over 15 minutes.
-7. **Preview, download, or upload to YouTube:** Preview and download your private MP4 streamed directly from the cab PC (automatically deleted after 24 hours). Optionally connect **`youtube.upload`** to send the clip straight from the arcade PC to your personal YouTube channel as an **unlisted** video.
+7. **Preview, download, or upload to YouTube:** Preview and download your private MP4 streamed directly from the cab PC (automatically deleted after the time your arcade sets, 24 hours by default). Optionally connect **`youtube.upload`** to send the clip straight from the arcade PC to your personal YouTube channel as an **unlisted** video.
 
-**Privacy:** Your Google email, name, and profile picture are never requested or stored. YouTube upload tokens are encrypted at rest and never touch the arcade PC. Extracted MP4 clips expire automatically after 24 hours. See `/privacy` and `/terms` on your instance for full details.
+**Privacy:** Your Google email, name, and profile picture are never requested or stored. YouTube upload tokens are encrypted at rest and never touch the arcade PC. Extracted MP4 clips expire automatically after the time your arcade sets (24 hours by default). See `/privacy` and `/terms` on your instance for full details.
 
 ---
 
@@ -113,7 +113,7 @@ During setup, the daemon automatically:
 - **Detects or enables OBS WebSocket** by reading/updating OBS's `plugin_config/obs-websocket/config.json` (generating and sealing a password if needed — no copy-pasting required).
 - **Inspects and configures your active OBS profile** over WebSocket v5: sets Output Mode to `Advanced`, Recording Format to `Matroska Video (.mkv)` (avoiding Hybrid MP4's time-splitting bug), Recording Type to `Standard`, and enables **Automatic File Splitting** by time (default `5` min). If migrating from Simple mode, it preserves your existing recording folder and selects `(Use stream encoder)` for zero extra encoding overhead.
 
-> **Existing cabs / profile switches:** Run `C:\stream-cab-daemon\stream-cab-daemon.exe configure-obs` anytime to inspect or re-apply recommended OBS DVR settings. The daemon also monitors your active OBS profile for drift and surfaces an amber **OBS Config Warning** on `/admin/<slug>` if settings change.
+> **Existing cabs / profile switches:** Use **Apply recommended settings** under **Recording** on `/admin/<slug>`, or run `C:\stream-cab-daemon\stream-cab-daemon.exe configure-obs` on the PC, to inspect or re-apply recommended OBS DVR settings. The daemon also monitors your active OBS profile for drift and surfaces an amber **OBS Config Warning** on `/admin/<slug>` if settings change.
 
 <details>
 <summary>Manual OBS setup reference</summary>
@@ -128,14 +128,25 @@ During setup, the daemon automatically:
 </details>
 
 **Daemon defaults:**
-- **Local SSD retention:** `6` hours (configurable; older chunks are pruned safely)
-- **DVR chunk split interval:** `5` minutes (configurable)
-- **Auto-start recording:** `ON` (starts OBS recording automatically if stopped when OBS connects)
+- **Live view retention:** `6` hours
+- **DVR chunk split interval:** `5` minutes
+- **Keep recording:** `ON` (starts OBS recording again whenever it stops)
 - **Auto-updates:** Locked to match the Stream Cab server's exact GitHub release tag
 
 4. Back in **`https://stream.cab/admin`**, confirm the cabinet reports healthy daemon connectivity, active OBS recording, and split support.
 
-### 3. Approve Players by Display Name
+### 3. Set Storage & Recording Remotely
+
+Open a cab on `/admin/<slug>` while it is online:
+
+- **Storage:** live view retention (1–24 hours), saved clip retention (1–30 days, for new clips), and max clips per player on that cab (10–500, default 50). The page shows free space and what your choices would take up, and refuses ones that do not fit.
+- **Recording:** keep recording on or off, the split length, and the recommended OBS settings.
+
+Values saved here replace the ones in the cab's `daemon.json`.
+
+At the clip limit, a new clip replaces the player's oldest automatic clip. Clips saved by hand are never replaced. To keep 10 GB free, a cab shortens live view (to 1 hour at least) and then pauses automatic clips; it never deletes saved clips early for space. Players and admins see a banner while that lasts.
+
+### 4. Approve Players by Display Name
 
 When players request access from `https://stream.cab/a/<slug>`, they appear at the top of **Players** on `/admin/<slug>` under their chosen **display name** (no email addresses are ever collected). Approving or blocking a player covers every cab in the arcade.
 

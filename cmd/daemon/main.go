@@ -301,6 +301,7 @@ func main() {
 	obsClient := obs.NewClient(cfg.OBSWsURL, cfg.OBSWsPassword, logger)
 	obsClient.SetAutoStartRecording(autoStart)
 	obsClient.SetTargetChunkMinutes(cfg.DVRChunkMinutes)
+	obsClient.SetTargetRecordDir(cfg.DVRDir)
 
 	dvr := media.NewDVRManager(
 		cfg.DVRDir,
@@ -329,6 +330,7 @@ func main() {
 		ReleaseRepo:      cfg.GitHubRepo,
 		UploadWorkers:    cfg.UploadWorkers,
 		DVRChunkInterval: time.Duration(cfg.DVRChunkMinutes) * time.Minute,
+		ManualRecording:  !autoStart,
 		Logger:           logger,
 	}
 	taskName := strings.TrimSpace(*taskNameFlag)

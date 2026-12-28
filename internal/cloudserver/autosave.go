@@ -18,7 +18,6 @@ const (
 	// autoSaveTailBuffer pads songs from daemons that do not pad the range themselves.
 	autoSaveTailBuffer        = 5 * time.Second
 	autoSaveFallbackChunkWait = 6 * time.Minute
-	maxAutoSavedClipsPerUser  = 50
 	maxAutoSaveClipTitleRunes = 100
 )
 
@@ -259,29 +258,15 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 	if len(candidates) == 0 || len(eligible) == 0 {
 		return
 	}
+	if st := cabStorage(cab); st != nil && st.AutoSavePaused {
+		return // Songs that are still in the recording once there is space again get saved then.
+	}
 
 	loc := s.arcadeLocation(arcade)
 	prefix := s.arcadeTitlePrefix(arcade)
-	activeAutoCounts := make(map[string]int, len(eligible))
-
-	countActiveAuto := func(userSub string) (int, bool) {
-		if count, ok := activeAutoCounts[userSub]; ok {
-			return count, true
-		}
-		existingClips, err := s.store.ListClipsByUserAndArcade(ctx, userSub, cab.ArcadeSlug, 200)
-		if err != nil {
-			s.cfg.Logger.Warn("ListClipsByUserAndArcade failed during auto-save cap check", "arcade", cab.ArcadeSlug, "user_sub", userSub, "err", err)
-			return 0, false
-		}
-		count := 0
-		for _, cl := range existingClips {
-			if cl.AutoSaved && cl.ExpiresAt.After(now) {
-				count++
-			}
-		}
-		activeAutoCounts[userSub] = count
-		return count, true
-	}
+	shelves := make(map[string]*clipShelf, len(eligible))
+	s.clipLimitMu.Lock()
+	defer s.clipLimitMu.Unlock()
 
 	for _, cand := range candidates {
 		players := resolveAutoSaveSongPlayers(cand.song, tl.Annotations)
@@ -306,19 +291,36 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 			if matched == nil {
 				continue
 			}
-			activeCount, ok := countActiveAuto(prof.UserSub)
-			if !ok || activeCount >= maxAutoSavedClipsPerUser {
-				continue
-			}
-
 			claimID := autoSaveClaimID(cab.ID, prof.UserSub, songStart)
-			claimed, err := s.store.RecordAutoSaveClaim(ctx, claimID, now.Add(clipRetention))
+			claimed, err := s.store.RecordAutoSaveClaim(ctx, claimID, now.Add(max(cab.ClipRetention(), minClaimLifetime)))
 			if err != nil {
 				s.cfg.Logger.Warn("RecordAutoSaveClaim failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "user_sub", prof.UserSub, "err", err)
 				continue
 			}
 			if !claimed {
 				continue
+			}
+			unclaim := func() {
+				if err := s.store.DeleteAutoSaveClaim(ctx, claimID); err != nil {
+					s.cfg.Logger.Warn("DeleteAutoSaveClaim rollback failed", "claim_id", claimID, "err", err)
+				}
+			}
+
+			shelf := shelves[prof.UserSub]
+			if shelf == nil {
+				if shelf, err = s.loadClipShelf(ctx, prof.UserSub, cab, now); err != nil {
+					s.cfg.Logger.Warn("Counting clips failed during auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "user_sub", prof.UserSub, "err", err)
+					unclaim()
+					continue
+				}
+				shelves[prof.UserSub] = shelf
+			}
+			var replaced *cloudstore.Clip
+			if len(shelf.clips) >= cab.ClipLimit() {
+				if replaced = shelf.oldestAutoSaved(); replaced == nil {
+					unclaim() // The song is saved later if the player makes room while it is still recorded.
+					continue
+				}
 			}
 
 			clipID := uuid.NewString()
@@ -338,16 +340,19 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 				AutoSaved:    true,
 				CreatedAt:    now,
 				UpdatedAt:    now,
-				ExpiresAt:    now.Add(clipRetention),
+				ExpiresAt:    now.Add(cab.ClipRetention()),
 			}
 			if err := s.store.CreateClip(ctx, clip); err != nil {
 				s.cfg.Logger.Warn("CreateClip failed for auto-save; rolling back claim", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "clip_id", clipID, "err", err)
-				if delErr := s.store.DeleteAutoSaveClaim(ctx, claimID); delErr != nil {
-					s.cfg.Logger.Warn("DeleteAutoSaveClaim rollback failed", "claim_id", claimID, "err", delErr)
-				}
+				unclaim()
 				continue
 			}
-			activeAutoCounts[prof.UserSub] = activeCount + 1
+			if replaced != nil {
+				if err := s.deleteClip(ctx, *replaced); err != nil {
+					s.cfg.Logger.Warn("Deleting the oldest auto-saved clip failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "clip_id", replaced.ID, "err", err)
+				}
+			}
+			shelf.replace(replaced, clip)
 		}
 	}
 }

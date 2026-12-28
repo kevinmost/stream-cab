@@ -11,6 +11,23 @@
     },
     "status": 200
   },
+  "configureOBS": {
+    "body": {
+      "command": {
+        "arcade_slug": "string",
+        "cab_id": "string",
+        "created_at": "string",
+        "expires_at": "string",
+        "id": "string",
+        "requested_by_sub": "string",
+        "status": "string",
+        "status_detail": "string",
+        "type": "string",
+        "updated_at": "string"
+      }
+    },
+    "status": 202
+  },
   "createCab": {
     "body": {
       "cab": {
@@ -106,16 +123,30 @@
       "cabs": [
         {
           "auto_save_disabled?": "boolean",
+          "auto_save_paused": "boolean",
+          "clip_retention_days": "number",
+          "controllable": "boolean",
           "daemon_version?": "string",
           "dvr_chunk_count": "number",
           "dvr_retention_hours": "number",
           "dvr_span_sec": "number",
           "game_type?": "string",
           "id": "string",
+          "keep_recording": "boolean",
           "last_seen_at": "string",
+          "live_retention_hours": "number",
           "low_bitrate_preview?": "boolean",
+          "low_space": "boolean",
+          "max_clips_per_user": "number",
           "name": "string",
           "obs_capture_source?": "string",
+          "obs_changes": [
+            {
+              "current": "string",
+              "desired": "string",
+              "label": "string"
+            }
+          ],
           "obs_connected": "boolean",
           "obs_sources?": [
             "string"
@@ -124,7 +155,24 @@
           "online": "boolean",
           "recording_active": "boolean",
           "recording_error?": "string",
-          "split_supported": "boolean"
+          "split_minutes": "number",
+          "split_supported": "boolean",
+          "storage?": {
+            "auto_save_paused": "boolean",
+            "clip_bytes_per_day": "number",
+            "clips_bytes": "number",
+            "data_free_bytes": "number",
+            "data_total_bytes": "number",
+            "live_hours": "number",
+            "low_space": "boolean",
+            "preview_bytes": "number",
+            "preview_bytes_per_hour": "number",
+            "recordings_bytes": "number",
+            "recordings_bytes_per_hour": "number",
+            "recordings_free_bytes": "number",
+            "recordings_total_bytes": "number",
+            "same_drive": "boolean"
+          }
         }
       ],
       "coadmin_invites": [
@@ -204,6 +252,8 @@
       "cabs": [
         {
           "auto_save_disabled?": "boolean",
+          "auto_save_paused": "boolean",
+          "clip_retention_days": "number",
           "dvr_chunk_count": "number",
           "dvr_retention_hours": "number",
           "dvr_span_sec": "number",
@@ -211,6 +261,8 @@
           "id": "string",
           "last_seen_at": "string",
           "low_bitrate_preview?": "boolean",
+          "low_space": "boolean",
+          "max_clips_per_user": "number",
           "name": "string",
           "obs_capture_source?": "string",
           "obs_connected": "boolean",
@@ -307,6 +359,8 @@
       ],
       "cab": {
         "auto_save_disabled?": "boolean",
+        "auto_save_paused": "boolean",
+        "clip_retention_days": "number",
         "dvr_chunk_count": "number",
         "dvr_retention_hours": "number",
         "dvr_span_sec": "number",
@@ -314,6 +368,8 @@
         "id": "string",
         "last_seen_at": "string",
         "low_bitrate_preview?": "boolean",
+        "low_space": "boolean",
+        "max_clips_per_user": "number",
         "name": "string",
         "obs_capture_source?": "string",
         "obs_connected": "boolean",
@@ -511,9 +567,48 @@
         "obs_version?": "string",
         "recording_active": "boolean",
         "recording_error?": "string",
+        "report?": {
+          "keep_recording": "boolean",
+          "obs_changes": [
+            {
+              "current": "string",
+              "desired": "string",
+              "label": "string"
+            }
+          ],
+          "split_minutes": "number",
+          "storage": {
+            "auto_save_paused": "boolean",
+            "clip_bytes_per_day": "number",
+            "clips_bytes": "number",
+            "data_free_bytes": "number",
+            "data_total_bytes": "number",
+            "live_hours": "number",
+            "low_space": "boolean",
+            "preview_bytes": "number",
+            "preview_bytes_per_hour": "number",
+            "recordings_bytes": "number",
+            "recordings_bytes_per_hour": "number",
+            "recordings_free_bytes": "number",
+            "recordings_total_bytes": "number",
+            "same_drive": "boolean"
+          }
+        },
         "split_supported": "boolean",
         "updated_at": "string"
       }
+    },
+    "status": 200
+  },
+  "updateCabRecording": {
+    "body": {
+      "ok": "boolean"
+    },
+    "status": 200
+  },
+  "updateCabStorage": {
+    "body": {
+      "ok": "boolean"
     },
     "status": 200
   },
