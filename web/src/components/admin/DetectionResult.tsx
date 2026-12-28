@@ -46,7 +46,7 @@ export function DetectionResult({ result }: { result: TestDetectionResult }) {
           <a
             href={result.frame_data_url}
             download="detection-frame.jpg"
-            className="inline-flex min-h-8 items-center font-semibold text-accent hover:underline"
+            className="inline-flex min-h-8 pointer-coarse:min-h-11 items-center font-semibold text-accent hover:underline"
           >
             Save frame
           </a>

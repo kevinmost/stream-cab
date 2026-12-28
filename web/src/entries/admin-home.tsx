@@ -241,7 +241,7 @@ function AdminHomeApp() {
               <button
                 type="button"
                 onClick={() => void handleCopySub()}
-                className="shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
+                className="min-h-6 pointer-coarse:min-h-11 shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
               >
                 {subCopied ? "Copied ✓" : "Copy"}
               </button>

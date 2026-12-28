@@ -114,7 +114,7 @@ export function ConfirmDialog({ options, onResult }: ConfirmDialogProps) {
             <h1 id={titleId} className="text-base font-semibold tracking-tight break-words text-ink">
               {options.title}
             </h1>
-            <p id={descId} className="text-sm leading-relaxed break-words text-muted">
+            <p id={descId} className="text-sm leading-relaxed break-words whitespace-pre-line text-muted">
               {options.message}
             </p>
           </div>

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { APIError, type ArcadeAPI } from "../lib/api";
-import { arcadeLoginURL } from "../lib/hub";
+import { arcadeLoginURL, scrollBehavior } from "../lib/hub";
 import { clipRetentionText, clipsFullMessage } from "../lib/storage";
 import type { CabView, ClipItem, JobItem, PlayerAccess } from "../types";
 import { AccessGate } from "./AccessGate";
@@ -105,14 +105,12 @@ export function PlayerView({
 
   const sortedClips = useMemo(
     () =>
-      clips
-        .slice()
-        .sort(
-          (a, b) =>
-            new Date(b.created_at).getTime() - new Date(a.created_at).getTime() ||
-            // Songs auto-saved in one batch share created_at.
-            new Date(b.start_time).getTime() - new Date(a.start_time).getTime(),
-        ),
+      clips.toSorted(
+        (a, b) =>
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime() ||
+          // Songs auto-saved in one batch share created_at.
+          new Date(b.start_time).getTime() - new Date(a.start_time).getTime(),
+      ),
     [clips],
   );
 
@@ -155,7 +153,7 @@ export function PlayerView({
         ),
       );
       window.requestAnimationFrame(() => {
-        clipsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+        clipsSectionRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
       });
     },
     [onClipsUpdated],

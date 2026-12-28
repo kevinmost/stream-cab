@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { ArcadeAPI } from "../../lib/api";
 import type { AdminCabSummary } from "../../types";
+import { useConfirmDialog } from "../ConfirmDialog";
 import { whyNotControllable } from "./CabStorageSettings";
 import {
   type Act,
@@ -27,6 +28,7 @@ export function CabRecording({
   const [split, setSplit] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const { job, runJob } = useCabJob(api);
+  const { confirm, dialog: confirmDialog } = useConfirmDialog();
 
   const blocked = whyNotControllable(cab);
   const splitMinutes = split ?? cab.split_minutes;
@@ -36,9 +38,12 @@ export function CabRecording({
   const setKeepRecording = async (on: boolean) => {
     if (
       !on &&
-      !window.confirm(
-        `Stop recording on ${cab.name}? Live view stops and no new clips are saved until you turn it back on. Footage that is already saved stays for its usual time.`,
-      )
+      !(await confirm({
+        title: `Stop recording on ${cab.name}?`,
+        message:
+          "Live view stops and no new clips are saved until you turn it back on. Footage that is already saved stays for its usual time.",
+        confirmLabel: "Stop recording",
+      }))
     ) {
       return;
     }
@@ -52,14 +57,17 @@ export function CabRecording({
     if (ok) setSplit((now) => (now === splitMinutes ? null : now));
   };
 
-  const applyRecommended = () => {
+  const applyRecommended = async () => {
     const list = changes
       .map((c) => `• ${c.label}: ${c.current || "not set"} → ${c.desired}`)
       .join("\n");
     if (
-      window.confirm(
-        `Change these OBS settings on ${cab.name}?\n\n${list}\n\nRecording pauses for a few seconds.`,
-      )
+      await confirm({
+        title: `Change these OBS settings on ${cab.name}?`,
+        message: `${list}\n\nRecording pauses for a few seconds.`,
+        confirmLabel: "Change settings",
+        tone: "warn",
+      })
     ) {
       void runJob("configure", () => api.configureOBS(cab.id), 60_000);
     }
@@ -136,7 +144,7 @@ export function CabRecording({
             <button
               type="button"
               disabled={job?.running}
-              onClick={applyRecommended}
+              onClick={() => void applyRecommended()}
               className={plainButton}
             >
               Apply recommended settings
@@ -145,6 +153,7 @@ export function CabRecording({
         )}
       </fieldset>
       {job ? <Notice tone={job.tone}>{job.message}</Notice> : null}
+      {confirmDialog}
     </div>
   );
 }

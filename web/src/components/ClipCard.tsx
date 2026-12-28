@@ -3,6 +3,7 @@ import { formatDuration, formatRecordedAt } from "../lib/hub";
 import type { ClipItem, JobItem } from "../types";
 import { ClipPlayer } from "./ClipPlayer";
 import { HintButton } from "./HintButton";
+import { MenuList } from "./MenuList";
 
 export const YOUTUBE_UNVERIFIED_LIMIT_SEC = 895;
 
@@ -78,21 +79,18 @@ export function ClipCard({
         setMenuOpen(false);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setMenuOpen(false);
-        menuButtonRef.current?.focus();
-      }
-    };
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("touchstart", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("touchstart", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
     };
   }, [menuOpen]);
+
+  const closeMenu = (returnFocus: boolean) => {
+    setMenuOpen(false);
+    if (returnFocus) menuButtonRef.current?.focus();
+  };
 
   const title = clip.title || "Untitled clip";
   const isReady = clip.status === "ready";
@@ -367,16 +365,18 @@ export function ClipCard({
                   <span aria-hidden="true">⋯</span>
                 </button>
                 {menuOpen ? (
-                  <div
-                    role="menu"
+                  <MenuList
+                    label="More options"
+                    onClose={closeMenu}
                     className="absolute right-0 bottom-full z-20 mb-1.5 min-w-36 rounded-xl border border-border-strong bg-elevated p-1 shadow-xl shadow-black/50"
                   >
                     <button
                       type="button"
                       role="menuitem"
+                      tabIndex={-1}
                       disabled={isDeleting || isUploadingToYT}
                       onClick={() => {
-                        setMenuOpen(false);
+                        closeMenu(true);
                         menuButtonRef.current?.focus();
                         onDelete(clip);
                       }}
@@ -384,7 +384,7 @@ export function ClipCard({
                     >
                       {isDeleting ? "Deleting…" : "Delete"}
                     </button>
-                  </div>
+                  </MenuList>
                 ) : null}
               </div>
             </div>
@@ -422,16 +422,18 @@ export function ClipCard({
                 <span aria-hidden="true">⋯</span>
               </button>
               {menuOpen ? (
-                <div
-                  role="menu"
+                <MenuList
+                  label="More options"
+                  onClose={closeMenu}
                   className="absolute right-0 bottom-full z-20 mb-1.5 min-w-36 rounded-xl border border-border-strong bg-elevated p-1 shadow-xl shadow-black/50"
                 >
                   <button
                     type="button"
                     role="menuitem"
+                    tabIndex={-1}
                     disabled={isDeleting}
                     onClick={() => {
-                      setMenuOpen(false);
+                      closeMenu(true);
                       menuButtonRef.current?.focus();
                       onDelete(clip);
                     }}
@@ -439,7 +441,7 @@ export function ClipCard({
                   >
                     {isDeleting ? "Deleting…" : "Delete"}
                   </button>
-                </div>
+                </MenuList>
               ) : null}
             </div>
           </div>

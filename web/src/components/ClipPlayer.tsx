@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { MenuList } from "./MenuList";
 
 export interface ClipPlayerProps {
   src: string;
@@ -53,6 +54,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<VideoWithRVFC | null>(null);
   const seekBarRef = useRef<HTMLDivElement | null>(null);
+  const speedButtonRef = useRef<HTMLButtonElement | null>(null);
   const frameSecRef = useRef<number>(DEFAULT_FRAME_SEC);
   const hideTimerRef = useRef<number | null>(null);
   const osdTimerRef = useRef<number | null>(null);
@@ -123,6 +125,13 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
   }, [clearHideTimer]);
 
   // Start playback immediately when mounted from a user tapping a clip thumbnail.
+  // The thumbnail that started this player is gone, and the focus with it.
+  useEffect(() => {
+    if (autoPlay && document.activeElement === document.body) {
+      containerRef.current?.focus({ preventScroll: true });
+    }
+  }, [autoPlay]);
+
   useEffect(() => {
     if (!autoPlay) return;
     const video = videoRef.current;
@@ -181,7 +190,13 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
       }
     };
     document.addEventListener("mousedown", onDocDown);
-    return () => document.removeEventListener("mousedown", onDocDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      // The focused speed went away with the menu.
+      if (document.activeElement === document.body) {
+        speedButtonRef.current?.focus({ preventScroll: true });
+      }
+    };
   }, [speedMenuOpen]);
 
   const updateBuffered = useCallback(() => {
@@ -335,6 +350,8 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
       return;
     }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    // Space presses a focused button. Clicking one leaves the focus on the player instead.
+    if (e.code === "Space" && target?.closest("button")) return;
 
     if (e.code === "Space" || e.key === "k" || e.key === "K") {
       e.preventDefault();
@@ -393,6 +410,18 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
     if (rect.width <= 0) return { pct: 0, sec: 0 };
     const pct = clamp((clientX - rect.left) / rect.width, 0, 1);
     return { pct, sec: pct * duration };
+  };
+
+  const handleSeekKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const video = videoRef.current;
+    if (!video || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Home") seekTo(0);
+    else if (e.key === "End") seekTo(duration);
+    else if (e.key === "ArrowUp") seekBy(5, "+5s");
+    else if (e.key === "ArrowDown") seekBy(-5, "-5s");
+    else return; // The player handles left and right.
+    e.preventDefault();
+    e.stopPropagation();
   };
 
   const handleSeekPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -536,15 +565,25 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
       {/* Bottom YouTube-style control overlay */}
       <div
         className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-3 pt-8 pb-2.5 transition-opacity duration-200 ${
-          showControls ? "opacity-100" : "pointer-events-none opacity-0"
+          showControls
+            ? "opacity-100"
+            : "pointer-events-none opacity-0 has-focus-visible:pointer-events-auto has-focus-visible:opacity-100"
         }`}
         onPointerUp={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          // detail is 0 for key presses.
+          if (e.detail > 0 && (e.target as HTMLElement).closest("button")) {
+            containerRef.current?.focus({ preventScroll: true });
+          }
+        }}
       >
         {/* Interactive seek bar */}
         <div
           ref={seekBarRef}
           role="slider"
+          tabIndex={0}
           aria-label="Seek clip"
+          onKeyDown={handleSeekKeyDown}
           aria-valuemin={0}
           aria-valuemax={Math.round(duration)}
           aria-valuenow={Math.round(currentTime)}
@@ -556,7 +595,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
           onPointerLeave={() => {
             if (!draggingSeek) setHoverSeekSec(null);
           }}
-          className="group/seek relative mb-2 flex h-4 cursor-pointer touch-none items-center"
+          className="group/seek relative mb-2 flex h-4 cursor-pointer touch-none items-center rounded focus:outline-none focus-visible:outline-2 focus-visible:outline-white"
         >
           {hoverSeekSec !== null ? (
             <div
@@ -595,7 +634,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
               aria-label={playing ? "Pause (k)" : "Play (k)"}
               title={playing ? "Pause (k)" : "Play (k)"}
               onClick={() => togglePlay(false)}
-              className="flex h-8 w-8 items-center justify-center rounded-md text-white/95 transition hover:bg-white/15 hover:text-white"
+              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-md text-white/95 transition hover:bg-white/15 hover:text-white"
             >
               {playing ? (
                 <svg className="h-5 w-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -614,7 +653,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
               aria-label="Previous frame (,)"
               title="Previous frame (,)"
               onClick={() => stepFrame(-1)}
-              className="flex h-8 w-8 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
+              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
             >
               <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                 <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z" />
@@ -627,7 +666,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
               aria-label="Next frame (.)"
               title="Next frame (.)"
               onClick={() => stepFrame(1)}
-              className="flex h-8 w-8 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
+              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
             >
               <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                 <path d="M16 6h2v12h-2zM6 6l8.5 6L6 18z" />
@@ -641,7 +680,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
                 aria-label={effectiveVolume === 0 ? "Unmute (m)" : "Mute (m)"}
                 title={effectiveVolume === 0 ? "Unmute (m)" : "Mute (m)"}
                 onClick={toggleMute}
-                className="flex h-8 w-8 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
+                className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
               >
                 {effectiveVolume === 0 ? (
                   <svg className="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -683,21 +722,27 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
             {/* Playback speed selector */}
             <div className="relative">
               <button
+                ref={speedButtonRef}
                 type="button"
                 aria-haspopup="menu"
                 aria-expanded={speedMenuOpen}
                 aria-label="Playback speed"
                 title="Playback speed (Shift + < / >)"
                 onClick={() => setSpeedMenuOpen((open) => !open)}
-                className="flex h-8 min-w-[2.75rem] items-center justify-center rounded-md px-2 font-mono text-xs font-semibold text-white/95 transition hover:bg-white/15 hover:text-white"
+                className="flex h-8 min-w-[2.75rem] pointer-coarse:h-11 items-center justify-center rounded-md px-2 font-mono text-xs font-semibold text-white/95 transition hover:bg-white/15 hover:text-white"
               >
                 {formatRateLabel(playbackRate)}
               </button>
               {speedMenuOpen ? (
-                <div
-                  role="menu"
-                  aria-label="Playback speed options"
-                  className="absolute right-0 bottom-10 z-30 min-w-[7.5rem] rounded-xl border border-white/15 bg-neutral-900/95 p-1 shadow-xl backdrop-blur-md"
+                <MenuList
+                  label="Playback speed options"
+                  onClose={(returnFocus) => {
+                    setSpeedMenuOpen(false);
+                    if (returnFocus) speedButtonRef.current?.focus();
+                  }}
+                  // Scrolls when the player is too small for the whole list.
+                  style={{ maxHeight: Math.max(96, (containerRef.current?.clientHeight ?? 320) - 72) }}
+                  className="absolute right-0 bottom-10 pointer-coarse:bottom-12 z-30 min-w-[7.5rem] overflow-y-auto overscroll-contain rounded-xl border border-white/15 bg-neutral-900/95 p-1 shadow-xl backdrop-blur-md"
                 >
                   {PLAYBACK_RATES.map((rate) => {
                     const active = Math.abs(playbackRate - rate) < 0.01;
@@ -706,9 +751,10 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
                         key={rate}
                         type="button"
                         role="menuitemradio"
+                        tabIndex={-1}
                         aria-checked={active}
                         onClick={() => setRate(rate)}
-                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 font-mono text-xs transition ${
+                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 pointer-coarse:min-h-11 font-mono text-xs transition ${
                           active
                             ? "bg-indigo-500/25 font-semibold text-indigo-200"
                             : "text-white/85 hover:bg-white/10 hover:text-white"
@@ -722,7 +768,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
                   <div className="mt-1 border-t border-white/10 px-2.5 pt-1 pb-0.5 text-[10px] text-white/45">
                     Shift + &lt; / &gt;
                   </div>
-                </div>
+                </MenuList>
               ) : null}
             </div>
 
@@ -732,7 +778,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
               aria-label={isFullscreen ? "Exit fullscreen (f)" : "Fullscreen (f)"}
               title={isFullscreen ? "Exit fullscreen (f)" : "Fullscreen (f)"}
               onClick={toggleFullscreen}
-              className="flex h-8 w-8 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
+              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
             >
               {isFullscreen ? (
                 <svg className="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">

@@ -374,7 +374,7 @@ function TagEditor({
         type="button"
         aria-label={`Edit AMPass of ${name}`}
         onClick={() => setDraft(tag)}
-        className="-mx-1 inline-flex min-h-8 max-w-full items-center gap-1.5 rounded-md px-1 text-xs text-muted transition hover:text-ink"
+        className="-mx-1 inline-flex min-h-8 pointer-coarse:min-h-11 max-w-full items-center gap-1.5 rounded-md px-1 text-xs text-muted transition hover:text-ink"
       >
         {game ? <span className="text-subtle">{game}</span> : null}
         {tag ? (

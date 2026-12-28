@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { APIError, type ArcadeAPI } from "../../lib/api";
 import { copyToClipboard } from "../../lib/hub";
 import type { CommandStatus } from "../../types";
+import { MenuList } from "../MenuList";
 
 /** Runs one change, shows its error if it fails, and reloads the page's data. Resolves to whether it worked. */
 export type Act = (change: () => Promise<unknown>) => Promise<boolean>;
@@ -164,17 +165,8 @@ export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
     const onPointerDown = (e: PointerEvent) => {
       if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      setOpen(false);
-      buttonRef.current?.focus();
-    };
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
+    return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [open]);
 
   return (
@@ -183,6 +175,7 @@ export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
         ref={buttonRef}
         type="button"
         aria-label={label}
+        aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((prev) => !prev)}
         className="inline-flex h-11 w-11 items-center justify-center rounded-xl text-muted transition hover:bg-elevated hover:text-ink"
@@ -194,13 +187,23 @@ export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
         </svg>
       </button>
       {open ? (
-        <div className="absolute top-full right-0 z-20 mt-1 w-48 rounded-xl border border-border-strong bg-elevated p-1 shadow-xl shadow-black/50">
+        <MenuList
+          label={label}
+          onClose={(returnFocus) => {
+            setOpen(false);
+            if (returnFocus) buttonRef.current?.focus();
+          }}
+          className="absolute top-full right-0 z-20 mt-1 w-48 rounded-xl border border-border-strong bg-elevated p-1 shadow-xl shadow-black/50"
+        >
           {items.map((item) => (
             <button
               key={item.label}
               type="button"
+              role="menuitem"
+              tabIndex={-1}
               onClick={() => {
                 setOpen(false);
+                buttonRef.current?.focus();
                 item.onSelect();
               }}
               className={`flex min-h-11 w-full items-center rounded-lg px-3 text-left text-sm transition hover:bg-border ${
@@ -210,7 +213,7 @@ export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
               {item.label}
             </button>
           ))}
-        </div>
+        </MenuList>
       ) : null}
     </div>
   );

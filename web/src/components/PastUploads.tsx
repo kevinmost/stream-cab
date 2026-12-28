@@ -52,9 +52,7 @@ export function PastUploads({
 
   const sortedJobs = useMemo(
     () =>
-      jobs
-        .slice()
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()),
+      jobs.toSorted((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()),
     [jobs],
   );
   const activeJobs = useMemo(() => sortedJobs.filter((j) => !j.archived), [sortedJobs]);
@@ -120,7 +118,7 @@ export function PastUploads({
               href={`https://youtu.be/${encodeURIComponent(job.youtube_video_id)}`}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex min-h-9 items-center rounded-lg border border-border-strong bg-elevated px-2.5 text-xs font-medium text-ink transition hover:bg-border"
+              className="inline-flex min-h-9 pointer-coarse:min-h-11 items-center rounded-lg border border-border-strong bg-elevated px-2.5 text-xs font-medium text-ink transition hover:bg-border"
             >
               Watch
             </a>
@@ -128,7 +126,7 @@ export function PastUploads({
               href={`https://studio.youtube.com/video/${encodeURIComponent(job.youtube_video_id)}/edit`}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex min-h-9 items-center rounded-lg border border-border-strong bg-elevated px-2.5 text-xs font-medium text-ink transition hover:bg-border"
+              className="inline-flex min-h-9 pointer-coarse:min-h-11 items-center rounded-lg border border-border-strong bg-elevated px-2.5 text-xs font-medium text-ink transition hover:bg-border"
             >
               Edit in Studio
             </a>
@@ -136,7 +134,7 @@ export function PastUploads({
               type="button"
               disabled={isArchiving}
               onClick={() => onSetJobArchived(job.id, !job.archived)}
-              className="ml-auto inline-flex min-h-9 items-center rounded-lg border border-border bg-surface px-2.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+              className="ml-auto inline-flex min-h-9 pointer-coarse:min-h-11 items-center rounded-lg border border-border bg-surface px-2.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
             >
               {archivingJobIDs.has(job.id)
                 ? job.archived
@@ -158,7 +156,7 @@ export function PastUploads({
                   href="https://www.youtube.com/verify"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex min-h-9 items-center rounded-lg border border-warn/40 bg-warn/15 px-2.5 text-xs font-semibold text-amber-100 transition hover:bg-warn/25"
+                  className="inline-flex min-h-9 pointer-coarse:min-h-11 items-center rounded-lg border border-warn/40 bg-warn/15 px-2.5 text-xs font-semibold text-amber-100 transition hover:bg-warn/25"
                 >
                   Verify channel
                 </a>
@@ -166,7 +164,7 @@ export function PastUploads({
               {needsReauth && connectHref ? (
                 <a
                   href={connectHref}
-                  className="inline-flex min-h-9 items-center rounded-lg bg-accent px-2.5 text-xs font-semibold text-white transition hover:bg-accent-hover"
+                  className="inline-flex min-h-9 pointer-coarse:min-h-11 items-center rounded-lg bg-accent px-2.5 text-xs font-semibold text-white transition hover:bg-accent-hover"
                 >
                   Reconnect YouTube
                 </a>
@@ -176,7 +174,7 @@ export function PastUploads({
                   type="button"
                   disabled={isRetrying}
                   onClick={() => onRetryJob(job.id)}
-                  className="inline-flex min-h-9 items-center rounded-lg border border-border-strong bg-elevated px-2.5 text-xs font-semibold text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex min-h-9 pointer-coarse:min-h-11 items-center rounded-lg border border-border-strong bg-elevated px-2.5 text-xs font-semibold text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {isRetrying ? "Retrying…" : "Retry"}
                 </button>
@@ -231,7 +229,7 @@ export function PastUploads({
                 type="button"
                 disabled={archivingAllJobs}
                 onClick={onArchiveAllJobs}
-                className="inline-flex min-h-9 items-center rounded-lg border border-border bg-bg px-2.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex min-h-9 pointer-coarse:min-h-11 items-center rounded-lg border border-border bg-bg px-2.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {archivingAllJobs ? "Archiving…" : "Archive all"}
               </button>
@@ -246,7 +244,7 @@ export function PastUploads({
                 type="button"
                 aria-expanded={showArchivedJobs}
                 onClick={() => setShowArchivedJobs((prev) => !prev)}
-                className="inline-flex min-h-10 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted transition hover:bg-elevated hover:text-ink"
+                className="inline-flex min-h-10 pointer-coarse:min-h-11 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-muted transition hover:bg-elevated hover:text-ink"
               >
                 <svg
                   viewBox="0 0 20 20"

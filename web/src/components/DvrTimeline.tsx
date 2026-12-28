@@ -5,11 +5,12 @@ import {
   type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { formatClockTime, formatDuration, formatScoreShort, formatSpanDuration, gradeForScore, songClipTitle } from "../lib/hub";
+import { formatClockTime, formatDuration, formatScoreShort, formatSpanDuration, gradeForScore, scrollBehavior, songClipTitle } from "../lib/hub";
 import type {
   CabView,
   DVRAnnotationItem,
@@ -1032,7 +1033,7 @@ export function DvrTimeline({
       totalW - viewW,
     );
     if (behavior === "smooth") {
-      el.scrollTo({ left: nextLeft, behavior: "smooth" });
+      el.scrollTo({ left: nextLeft, behavior: scrollBehavior() });
     } else {
       el.scrollLeft = nextLeft;
     }
@@ -1059,7 +1060,7 @@ export function DvrTimeline({
     const ratio = clamp((targetMs - minStartMs) / spanMs, 0, 1);
     const targetX = ratio * totalW;
     const nextLeft = clamp(align === "end" ? targetX - viewW + 24 : targetX - viewW / 2, 0, totalW - viewW);
-    el.scrollTo({ left: nextLeft, behavior: "smooth" });
+    el.scrollTo({ left: nextLeft, behavior: scrollBehavior() });
     setScrollLeft(Math.round(nextLeft));
   };
 
@@ -1301,7 +1302,7 @@ export function DvrTimeline({
   }, [effectiveScrollLeft, hasTimelineData, innerTrackWidthPx, maxEndMs, minStartMs, spanMs, viewportWidth]);
 
   const setZoomAnchored = (nextZoomRaw: number, anchorTsOverride?: number) => {
-    const nextZoom = clamp(Math.round(nextZoomRaw * 4) / 4, 1, maxZoom);
+    const nextZoom = clamp(nextZoomRaw, 1, maxZoom);
     if (nextZoom === clampedZoom) return;
     const el = scrollRef.current;
     const anchorMs =
@@ -1471,13 +1472,26 @@ export function DvrTimeline({
     }
   };
 
-  const handleViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+  // Trackpad pinches arrive as many small steps, and mouse wheels as a few big ones.
+  const handleViewportWheel = (e: WheelEvent) => {
     if ((!e.ctrlKey && !e.metaKey) || maxZoom <= 1) return;
     e.preventDefault();
-    const anchorTs = timeFromClientX(e.clientX);
-    const factor = e.deltaY < 0 ? 1.3 : 1 / 1.3;
-    setZoomAnchored(clampedZoom * factor, anchorTs);
+    const deltaPx = e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? e.deltaY : e.deltaY * 16;
+    const factor = Math.exp(-clamp(deltaPx, -50, 50) * 0.005);
+    setZoomAnchored(clampedZoom * factor, timeFromClientX(e.clientX));
   };
+  const wheelHandlerRef = useRef(handleViewportWheel);
+  useLayoutEffect(() => {
+    wheelHandlerRef.current = handleViewportWheel;
+  });
+  // React's onWheel is passive, so it cannot stop the browser from zooming the whole page.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => wheelHandlerRef.current(e);
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [hasTimelineData]);
 
   const applyPreset = (durationMs: number) => {
     if (!hasTimelineData) return;
@@ -1554,7 +1568,7 @@ export function DvrTimeline({
             type="button"
             disabled={loading}
             onClick={onRefresh}
-            className="rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+            className="pointer-coarse:min-h-11 rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
           >
             {loading ? "Refreshing…" : "Refresh"}
           </button>
@@ -1661,7 +1675,7 @@ export function DvrTimeline({
                     <button
                       type="button"
                       onClick={handleRetryHls}
-                      className="rounded border border-amber-300/45 bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-100 transition hover:bg-amber-500/35"
+                      className="min-h-6 pointer-coarse:min-h-11 rounded border border-amber-300/45 bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-100 transition hover:bg-amber-500/35"
                     >
                       Retry
                     </button>
@@ -1707,7 +1721,7 @@ export function DvrTimeline({
                         : null;
                       applyStart(wall ?? effectivePlayheadMs);
                     }}
-                    className="rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 font-semibold text-indigo-100 transition hover:bg-indigo-500/25"
+                    className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 font-semibold text-indigo-100 transition hover:bg-indigo-500/25"
                   >
                     Set Start Here
                   </button>
@@ -1720,7 +1734,7 @@ export function DvrTimeline({
                         : null;
                       applyEnd(wall ?? effectivePlayheadMs);
                     }}
-                    className="rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
+                    className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
                   >
                     Set End Here
                   </button>
@@ -1803,7 +1817,7 @@ export function DvrTimeline({
                   <button
                     type="button"
                     onClick={() => setZoomAnchored(1)}
-                    className="rounded-md border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                    className="min-h-6 pointer-coarse:min-h-11 rounded-md border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
                   >
                     Reset
                   </button>
@@ -1813,7 +1827,7 @@ export function DvrTimeline({
                     type="button"
                     onClick={() => zoomToSelection(effectiveStartMs, effectiveEndMs)}
                     title="Zoom so selected range fills ~50% of the view"
-                    className="rounded-md border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                    className="min-h-6 pointer-coarse:min-h-11 rounded-md border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
                   >
                     Auto
                   </button>
@@ -1834,7 +1848,7 @@ export function DvrTimeline({
                       seekVideoToWallMs(nextStart);
                       zoomToSelection(nextStart, nextEnd);
                     }}
-                    className="rounded-md border border-indigo-400/50 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25"
+                    className="min-h-6 pointer-coarse:min-h-11 rounded-md border border-indigo-400/50 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25"
                   >
                     My Sets ({mySets.length})
                   </button>
@@ -1842,7 +1856,7 @@ export function DvrTimeline({
               </div>
 
               {maxZoom > 1 ? (
-                <div role="group" aria-label="Show last" className="flex items-center gap-1.5">
+                <div role="group" aria-label="Show last" className="flex flex-wrap items-center gap-1.5">
                   <span className="mr-0.5 font-medium">Show last:</span>
                   {ZOOM_WINDOWS.map(({ label, ms }) => {
                     const active = Math.abs(spanMs / clampedZoom - ms) < ms * 0.05 && maxScrollLeft - effectiveScrollLeft < 2;
@@ -1852,7 +1866,7 @@ export function DvrTimeline({
                         type="button"
                         aria-pressed={active}
                         onClick={() => showLast(ms)}
-                        className={`h-6 rounded-md border px-2 text-[11px] font-medium transition ${
+                        className={`h-6 pointer-coarse:h-11 pointer-coarse:min-w-11 rounded-md border px-2 text-[11px] font-medium transition ${
                           active
                             ? "border-indigo-400/60 bg-indigo-500/20 text-indigo-100"
                             : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
@@ -1911,7 +1925,6 @@ export function DvrTimeline({
               <div
                 ref={scrollRef}
                 onScroll={(e) => setScrollLeft(Math.round(e.currentTarget.scrollLeft))}
-                onWheel={handleViewportWheel}
                 className={`min-w-0 flex-1 overflow-x-auto overflow-y-hidden ${clampedZoom > 1 ? "touch-pan-x" : ""}`}
               >
                 <div
@@ -2150,7 +2163,7 @@ export function DvrTimeline({
                 type="button"
                 disabled={effectiveStartMs <= minStartMs}
                 onClick={() => applyStart(effectiveStartMs - NUDGE_MS, true)}
-                className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
+                className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
               >
                 -5s
               </button>
@@ -2158,7 +2171,7 @@ export function DvrTimeline({
                 type="button"
                 disabled={effectiveStartMs >= effectiveEndMs - minSelectionMs}
                 onClick={() => applyStart(effectiveStartMs + NUDGE_MS, true)}
-                className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
+                className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
               >
                 +5s
               </button>
@@ -2176,7 +2189,7 @@ export function DvrTimeline({
                 type="button"
                 disabled={effectiveEndMs <= effectiveStartMs + minSelectionMs}
                 onClick={() => applyEnd(effectiveEndMs - NUDGE_MS, true)}
-                className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
+                className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
               >
                 -5s
               </button>
@@ -2184,7 +2197,7 @@ export function DvrTimeline({
                 type="button"
                 disabled={effectiveEndMs >= maxEndMs}
                 onClick={() => applyEnd(effectiveEndMs + NUDGE_MS, true)}
-                className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
+                className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
               >
                 +5s
               </button>
@@ -2201,7 +2214,7 @@ export function DvrTimeline({
                 key={preset.label}
                 type="button"
                 onClick={() => applyPreset(preset.ms)}
-                className="rounded-lg border border-border bg-elevated px-2.5 py-1 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border bg-elevated px-2.5 py-1 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
               >
                 {preset.label}
               </button>
@@ -2246,7 +2259,7 @@ export function DvrTimeline({
               type="button"
               disabled={extracting || selectedSec <= 0}
               onClick={() => void handleSubmitExtract()}
-              className="inline-flex shrink-0 items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+              className="inline-flex pointer-coarse:min-h-11 shrink-0 items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
             >
               {extracting ? "Queueing Extract…" : "Extract Clip"}
             </button>

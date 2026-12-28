@@ -784,7 +784,10 @@ func TestPublicPagesLegalRoutesAndSecurityHeaders(t *testing.T) {
 		}
 		if resp.Header.Get("X-Content-Type-Options") != "nosniff" ||
 			resp.Header.Get("X-Frame-Options") != "DENY" ||
-			resp.Header.Get("Referrer-Policy") != "no-referrer" {
+			resp.Header.Get("Referrer-Policy") != "no-referrer" ||
+			resp.Header.Get("Cross-Origin-Opener-Policy") != "same-origin-allow-popups" ||
+			!strings.Contains(resp.Header.Get("Permissions-Policy"), "camera=()") ||
+			!strings.Contains(resp.Header.Get("Content-Security-Policy"), "form-action 'self'") {
 			t.Fatalf("GET %s missing security headers: %+v", tc.path, resp.Header)
 		}
 	}

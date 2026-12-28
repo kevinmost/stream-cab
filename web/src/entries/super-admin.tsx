@@ -62,7 +62,7 @@ function InviteCodeList({
                 <button
                   type="button"
                   onClick={() => onCopy(inv.code)}
-                  className="rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
+                  className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
                 >
                   {copiedCode === inv.code ? "Copied ✓" : "Copy"}
                 </button>
@@ -70,7 +70,7 @@ function InviteCodeList({
                   type="button"
                   disabled={revoking}
                   onClick={() => onRevoke(inv.code)}
-                  className="rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {revoking ? "Revoking…" : "Revoke"}
                 </button>
@@ -483,7 +483,7 @@ function SuperAdminApp() {
               <button
                 type="button"
                 onClick={() => void handleCopySub()}
-                className="shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
+                className="min-h-6 pointer-coarse:min-h-11 shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
               >
                 {subCopied ? "Copied ✓" : "Copy"}
               </button>
@@ -629,7 +629,7 @@ function SuperAdminApp() {
                       <button
                         type="button"
                         onClick={() => void handleCopyCode(freshArcadeCode)}
-                        className="rounded-lg border border-ok/40 bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
+                        className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-ok/40 bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
                       >
                         {copiedCode === freshArcadeCode ? "Copied ✓" : "Copy Code"}
                       </button>
@@ -723,7 +723,7 @@ function SuperAdminApp() {
                       <button
                         type="button"
                         onClick={() => void handleCopyCode(freshSuperCode)}
-                        className="rounded-lg border border-ok/40 bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
+                        className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-ok/40 bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
                       >
                         {copiedCode === freshSuperCode ? "Copied ✓" : "Copy Code"}
                       </button>
@@ -780,7 +780,7 @@ function SuperAdminApp() {
                                   : "Cannot remove the last super-admin"
                               }
                               onClick={() => void handleRemoveSuperAdmin(sub)}
-                              className="shrink-0 rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-45"
+                              className="min-h-6 pointer-coarse:min-h-11 shrink-0 rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               {removing ? "Removing…" : "Remove"}
                             </button>

@@ -10,6 +10,7 @@ import type {
   HLSGenerationItem,
 } from "../types";
 import { cabStatus, CollapsibleCard } from "./CollapsibleCard";
+import { useConfirmDialog } from "./ConfirmDialog";
 
 const LazyDvrTimeline = lazy(() =>
   import("./DvrTimeline").then((m) => ({ default: m.DvrTimeline })),
@@ -74,6 +75,7 @@ function CabLivePanel({
   const [songs, setSongs] = useState<DVRSongItem[]>([]);
   const [loadingTimeline, setLoadingTimeline] = useState(false);
   const [extracting, setExtracting] = useState(false);
+  const { confirm, dialog: confirmDialog } = useConfirmDialog();
 
   const mountedRef = useRef(true);
   const timelineReqSeqRef = useRef(0);
@@ -188,9 +190,11 @@ function CabLivePanel({
           const old = err instanceof APIError ? err.replace : undefined;
           if (!old || !mountedRef.current) throw err;
           if (
-            !window.confirm(
-              `You have as many clips as ${cab.name} keeps for you. Saving this one deletes your oldest automatic clip:\n\n${old.title}\nSaved ${formatRecordedAt(old.created_at, timezone)}`,
-            )
+            !(await confirm({
+              title: "Replace your oldest automatic clip?",
+              message: `You have as many clips as ${cab.name} keeps for you. Saving this one deletes your oldest automatic clip:\n\n${old.title}\nSaved ${formatRecordedAt(old.created_at, timezone)}`,
+              confirmLabel: "Replace clip",
+            }))
           ) {
             return false;
           }
@@ -208,26 +212,29 @@ function CabLivePanel({
   };
 
   return (
-    <Suspense
-      fallback={
-        <div className="p-8 text-center text-sm text-muted">
-          Loading live timeline…
-        </div>
-      }
-    >
-      <LazyDvrTimeline
-        cab={cab}
-        chunks={chunks}
-        hlsGenerations={hlsGenerations}
-        hlsPlaylistUrl={hlsPlaylistURL}
-        annotations={annotations}
-        songs={songs}
-        timezone={timezone}
-        loading={loadingTimeline}
-        extracting={extracting}
-        onRefresh={() => void loadTimeline()}
-        onExtract={handleExtractClip}
-      />
-    </Suspense>
+    <>
+      {confirmDialog}
+      <Suspense
+        fallback={
+          <div className="p-8 text-center text-sm text-muted">
+            Loading live timeline…
+          </div>
+        }
+      >
+        <LazyDvrTimeline
+          cab={cab}
+          chunks={chunks}
+          hlsGenerations={hlsGenerations}
+          hlsPlaylistUrl={hlsPlaylistURL}
+          annotations={annotations}
+          songs={songs}
+          timezone={timezone}
+          loading={loadingTimeline}
+          extracting={extracting}
+          onRefresh={() => void loadTimeline()}
+          onExtract={handleExtractClip}
+        />
+      </Suspense>
+    </>
   );
 }

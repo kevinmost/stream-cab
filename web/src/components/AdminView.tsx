@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ArcadeAPI } from "../lib/api";
-import { trimTrailingSlash } from "../lib/hub";
+import { scrollBehavior, trimTrailingSlash } from "../lib/hub";
 import { drives, formatGB, formatHours } from "../lib/storage";
 import type { AdminOverviewResponse } from "../types";
 import { storageSectionID } from "./admin/CabStorageSettings";
@@ -89,7 +89,7 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
     setOpenCabID(cabID);
     // The section only exists once its card has opened.
     window.setTimeout(() => {
-      document.getElementById(storageSectionID(cabID))?.scrollIntoView({ behavior: "smooth" });
+      document.getElementById(storageSectionID(cabID))?.scrollIntoView({ behavior: scrollBehavior() });
     });
   };
 
@@ -161,7 +161,7 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
       {actionError ? (
         <div
           role="alert"
-          className="fixed inset-x-4 bottom-4 z-40 mx-auto flex max-w-lg items-center justify-between gap-3 rounded-2xl border border-danger/45 bg-surface px-4 py-2 text-sm text-red-200 shadow-xl shadow-black/60"
+          className="fixed inset-x-4 bottom-[max(1rem,env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-lg items-center justify-between gap-3 rounded-2xl border border-danger/45 bg-surface px-4 py-2 text-sm text-red-200 shadow-xl shadow-black/60"
         >
           <span>{actionError}</span>
           <button

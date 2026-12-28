@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { APIError, platformAPI } from "../lib/api";
 import { formatExpiresIn, formatRelativeTime, slugify } from "../lib/hub";
@@ -145,6 +145,8 @@ export function CreateArcadeForm({
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
   const [slugEditedManually, setSlugEditedManually] = useState(false);
+  const slugId = useId();
+  const slugStatusId = useId();
   const [slugStatus, setSlugStatus] = useState<SlugStatus>({ state: "idle" });
   const [timezone, setTimezone] = useState(detectedTZ);
   const [titlePrefix, setTitlePrefix] = useState("Cab Replay");
@@ -292,13 +294,18 @@ export function CreateArcadeForm({
           />
         </label>
 
-        <label className="block space-y-1.5">
-          <span className="text-xs font-medium text-muted">URL Slug</span>
+        <div className="space-y-1.5">
+          <label htmlFor={slugId} className="block text-xs font-medium text-muted">
+            URL Slug
+          </label>
           <div className="flex items-center overflow-hidden rounded-xl border border-border-strong bg-elevated focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/25">
             <span className="shrink-0 border-r border-border bg-bg/50 px-2.5 py-2.5 font-mono text-xs text-subtle">
               /a/
             </span>
             <input
+              id={slugId}
+              aria-invalid={slugStatus.state === "unavailable"}
+              aria-describedby={slugStatusId}
               type="text"
               required
               maxLength={40}
@@ -313,14 +320,17 @@ export function CreateArcadeForm({
           </div>
           {slugStatus.state === "checking" ? (
             <span className="block text-[11px] text-subtle">Checking availability…</span>
-          ) : slugStatus.state === "available" ? (
-            <span className="block text-[11px] text-emerald-300">
-              Available: {host}/a/{slugStatus.slug}
-            </span>
-          ) : slugStatus.state === "unavailable" ? (
-            <span className="block text-[11px] text-red-300">{slugStatus.message}</span>
           ) : null}
-        </label>
+          <span id={slugStatusId} role="status" className="block text-[11px]">
+            {slugStatus.state === "available" ? (
+              <span className="text-emerald-300">
+                Available: {host}/a/{slugStatus.slug}
+              </span>
+            ) : slugStatus.state === "unavailable" ? (
+              <span className="text-red-300">{slugStatus.message}</span>
+            ) : null}
+          </span>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

@@ -42,6 +42,7 @@ export function AccountMenu({
   const [nameError, setNameError] = useState("");
 
   const panelId = useId();
+  const nameErrorId = useId();
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const wasOpenRef = useRef(false);
@@ -54,6 +55,8 @@ export function AccountMenu({
   useEffect(() => {
     if (wasOpenRef.current && !open) {
       triggerRef.current?.focus();
+    } else if (open) {
+      panelRef.current?.focus({ preventScroll: true });
     }
     wasOpenRef.current = open;
   }, [open]);
@@ -160,7 +163,8 @@ export function AccountMenu({
             id={panelId}
             role="dialog"
             aria-label="Account"
-            className="fixed inset-x-0 bottom-0 z-50 max-h-[85vh] overflow-y-auto rounded-t-2xl border border-border-strong bg-surface p-4 shadow-2xl shadow-black/60 sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:bottom-auto sm:mt-2 sm:w-96 sm:rounded-2xl"
+            tabIndex={-1}
+            className="fixed inset-x-0 bottom-0 z-50 max-h-[85vh] overflow-y-auto rounded-t-2xl border border-border-strong bg-surface p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl shadow-black/60 focus:outline-none sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:bottom-auto sm:mt-2 sm:w-96 sm:pb-4 sm:rounded-2xl"
           >
             {/* Header + display name */}
             <div className="space-y-3 border-b border-border pb-3.5">
@@ -181,9 +185,15 @@ export function AccountMenu({
                         onChange={(e) => setNameDraft(e.target.value)}
                         placeholder="Display name"
                         aria-label="Display name"
+                        aria-invalid={Boolean(nameError)}
+                        aria-describedby={nameError ? nameErrorId : undefined}
                         className="min-h-11 w-full rounded-xl border border-border-strong bg-bg px-3 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
                       />
-                      {nameError ? <p className="text-xs text-red-200">{nameError}</p> : null}
+                      {nameError ? (
+                        <p id={nameErrorId} role="alert" className="text-xs text-red-200">
+                          {nameError}
+                        </p>
+                      ) : null}
                       <div className="flex items-center gap-2">
                         <button
                           type="submit"
@@ -217,7 +227,7 @@ export function AccountMenu({
                           setNameError("");
                           setEditingName(true);
                         }}
-                        className="inline-flex min-h-8 shrink-0 items-center rounded-lg border border-border bg-bg px-2.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                        className="inline-flex min-h-8 pointer-coarse:min-h-11 shrink-0 items-center rounded-lg border border-border bg-bg px-2.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
                       >
                         {displayName ? "Edit" : "Set name"}
                       </button>

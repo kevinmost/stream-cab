@@ -8,8 +8,8 @@
   --color-border-strong: #323e57;
   --color-ink: #edf2ff;
   --color-muted: #9aa7bd;
-  --color-subtle: #6b7891;
-  --color-accent: #6366f1;
+  --color-subtle: #8390aa;
+  --color-accent: #6062f0;
   --color-accent-hover: #5255e5;
   --color-ok: #10b981;
   --color-warn: #f59e0b;
@@ -19,6 +19,10 @@
 }
 
 @layer base {
+  :root {
+    color-scheme: dark;
+  }
+
   html,
   body {
     background: radial-gradient(circle at 18% 0%, #161e31 0%, #0b0e14 55%) fixed;
@@ -26,6 +30,11 @@
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     min-height: 100%;
+  }
+
+  body {
+    padding-right: env(safe-area-inset-right);
+    padding-left: env(safe-area-inset-left);
   }
 
   button:not(:disabled),
@@ -63,6 +72,22 @@
 
 .animate-pulse-dot {
   animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+/* iPhones zoom in on a tapped field whose text is smaller than 16px. */
+@media (pointer: coarse) {
+  input,
+  select,
+  textarea {
+    font-size: max(1rem, 16px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse-dot,
+  .animate-pulse {
+    animation: none;
+  }
 }
 
 dialog:modal {

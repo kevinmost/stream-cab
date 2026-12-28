@@ -5,6 +5,8 @@
 
 {{HOST}} {
 	{{TLS}}
+	# Text only: Caddy leaves video and images alone.
+	encode zstd gzip
 	# No stream_timeout: a cab tunnel (/daemon/v1/tunnel) stays open as long as both ends keep it.
 	reverse_proxy 127.0.0.1:8080
 }

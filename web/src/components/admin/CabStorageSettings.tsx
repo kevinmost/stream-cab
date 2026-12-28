@@ -10,6 +10,7 @@ import {
   storageEstimates,
 } from "../../lib/storage";
 import type { AdminCabSummary, UpdateCabStorageRequest } from "../../types";
+import { useConfirmDialog } from "../ConfirmDialog";
 import { type Act, Field, inputClass, Notice, primaryButton } from "./ui";
 
 /** Same limits as internal/cloudstore/cabcontrol.go. */
@@ -40,6 +41,7 @@ export function CabStorageSettings({
   // Only what was typed, so that a reload does not undo it.
   const [edits, setEdits] = useState<Partial<Record<keyof UpdateCabStorageRequest, string>>>({});
   const [saving, setSaving] = useState(false);
+  const { confirm, dialog: confirmDialog } = useConfirmDialog();
 
   const text = (key: keyof UpdateCabStorageRequest) => edits[key] ?? String(cab[key]);
   const next = Object.fromEntries(
@@ -66,9 +68,11 @@ export function CabStorageSettings({
     if (
       next.live_retention_hours < cab.live_retention_hours &&
       lost >= 0.1 &&
-      !window.confirm(
-        `Keep only ${formatHours(next.live_retention_hours)} of live view on ${cab.name}? This deletes about ${formatHours(lost)} of footage. Saved clips stay.`,
-      )
+      !(await confirm({
+        title: `Keep only ${formatHours(next.live_retention_hours)} of live view on ${cab.name}?`,
+        message: `This deletes about ${formatHours(lost)} of footage. Saved clips stay.`,
+        confirmLabel: "Delete footage",
+      }))
     ) {
       return;
     }
@@ -80,69 +84,73 @@ export function CabStorageSettings({
   };
 
   return (
-    <form
-      id={storageSectionID(cab.id)}
-      className="scroll-mt-4 space-y-3 border-t border-border/70 pt-4"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void save();
-      }}
-    >
-      <h4 className="text-sm font-semibold text-ink">Storage</h4>
-      {blocked ? <p className="text-xs text-subtle">{blocked}</p> : null}
-      {storage ? (
-        drives(storage).map((drive) => <DriveBar key={drive.label} drive={drive} />)
-      ) : blocked ? null : (
-        <p className="text-xs text-subtle">
-          The cab has not reported its disk space yet. It does once OBS has connected.
-        </p>
-      )}
-      <fieldset disabled={Boolean(blocked)} className="space-y-3 disabled:opacity-60">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          {FIELDS.map(({ key, label, min, max }) => (
-            <Field key={key} label={`${label}, ${min}–${max}`}>
-              <input
-                type="number"
-                inputMode="numeric"
-                required
-                min={min}
-                max={max}
-                step={1}
-                value={text(key)}
-                onChange={(e) => {
-                  const value = e.target.value;
-                  setEdits((prev) => ({ ...prev, [key]: value }));
-                }}
-                className={inputClass}
-              />
-            </Field>
-          ))}
-        </div>
-        {storage && valid ? (
-          <p className="text-xs leading-relaxed text-muted">
-            {storageEstimates(storage, next.live_retention_hours, next.clip_retention_days).join(" ")}
+    <>
+      {/* Outside the form, which would otherwise also get the dialog's submit event. */}
+      {confirmDialog}
+      <form
+        id={storageSectionID(cab.id)}
+        className="scroll-mt-4 space-y-3 border-t border-border/70 pt-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <h4 className="text-sm font-semibold text-ink">Storage</h4>
+        {blocked ? <p className="text-xs text-subtle">{blocked}</p> : null}
+        {storage ? (
+          drives(storage).map((drive) => <DriveBar key={drive.label} drive={drive} />)
+        ) : blocked ? null : (
+          <p className="text-xs text-subtle">
+            The cab has not reported its disk space yet. It does once OBS has connected.
           </p>
-        ) : null}
-        {tooBig ? (
-          <Notice tone={grows ? "err" : "warn"}>
-            {grows
-              ? "That does not fit on this cab's disk. Choose shorter times or free up space."
-              : "This is more than the disk has room for, so live view is kept for a shorter time."}
-          </Notice>
-        ) : null}
-        <p className="text-xs leading-relaxed text-subtle">
-          A new clip time only affects new clips. At the limit, a player&apos;s next clip replaces
-          their oldest automatic one.
-        </p>
-        <button
-          type="submit"
-          disabled={!dirty || !valid || (tooBig && grows) || saving}
-          className={primaryButton}
-        >
-          {saving ? "Saving…" : "Save storage"}
-        </button>
-      </fieldset>
-    </form>
+        )}
+        <fieldset disabled={Boolean(blocked)} className="space-y-3 disabled:opacity-60">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            {FIELDS.map(({ key, label, min, max }) => (
+              <Field key={key} label={`${label}, ${min}–${max}`}>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  required
+                  min={min}
+                  max={max}
+                  step={1}
+                  value={text(key)}
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    setEdits((prev) => ({ ...prev, [key]: value }));
+                  }}
+                  className={inputClass}
+                />
+              </Field>
+            ))}
+          </div>
+          {storage && valid ? (
+            <p className="text-xs leading-relaxed text-muted">
+              {storageEstimates(storage, next.live_retention_hours, next.clip_retention_days).join(" ")}
+            </p>
+          ) : null}
+          {tooBig ? (
+            <Notice tone={grows ? "err" : "warn"}>
+              {grows
+                ? "That does not fit on this cab's disk. Choose shorter times or free up space."
+                : "This is more than the disk has room for, so live view is kept for a shorter time."}
+            </Notice>
+          ) : null}
+          <p className="text-xs leading-relaxed text-subtle">
+            A new clip time only affects new clips. At the limit, a player&apos;s next clip replaces
+            their oldest automatic one.
+          </p>
+          <button
+            type="submit"
+            disabled={!dirty || !valid || (tooBig && grows) || saving}
+            className={primaryButton}
+          >
+            {saving ? "Saving…" : "Save storage"}
+          </button>
+        </fieldset>
+      </form>
+    </>
   );
 }
 
