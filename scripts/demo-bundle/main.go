@@ -377,7 +377,7 @@ func addTimelineFile(m *demo.Manifest, o options) error {
 	}
 	since := func(t time.Time) int64 { return t.Sub(start).Milliseconds() }
 	for _, s := range tl.Songs {
-		m.Songs = append(m.Songs, demo.Song{StartMs: since(s.StartTime), EndMs: since(s.EndTime), Outcome: s.Outcome, Title: s.Title, Players: s.Players})
+		m.Songs = append(m.Songs, demo.Song{StartMs: since(s.StartTime), EndMs: since(s.EndTime), TailSec: s.TailSec, Outcome: s.Outcome, Title: s.Title, Players: s.Players})
 	}
 	for _, a := range tl.Annotations {
 		ann := demo.Annotation{StartMs: since(a.StartTime), EndMs: since(a.EndTime), Side: a.Side}
@@ -391,6 +391,14 @@ func addTimelineFile(m *demo.Manifest, o options) error {
 
 // trimToLoop drops songs that the recording does not fully show and shortens tag spans to fit.
 func trimToLoop(m *demo.Manifest, loopMs int64) {
+	for i := range m.Songs {
+		// The padding after a song's final screen may run past the end of the recording.
+		song := &m.Songs[i]
+		if over := song.EndMs - loopMs; over > 0 && over <= int64(song.TailSec*1000) {
+			song.EndMs = loopMs
+			song.TailSec -= float64(over) / 1000
+		}
+	}
 	m.Songs = slices.DeleteFunc(m.Songs, func(s demo.Song) bool {
 		outside := s.StartMs < 0 || s.EndMs > loopMs || s.EndMs-s.StartMs < 1000
 		if outside {
