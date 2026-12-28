@@ -7,6 +7,10 @@
 	{{TLS}}
 	# Text only: Caddy leaves video and images alone.
 	encode zstd gzip
+	# Live view playlists are text too, but not on Caddy's own list.
+	encode zstd gzip {
+		match header Content-Type application/vnd.apple.mpegurl*
+	}
 	# No stream_timeout: a cab tunnel (/daemon/v1/tunnel) stays open as long as both ends keep it.
 	reverse_proxy 127.0.0.1:8080
 }
