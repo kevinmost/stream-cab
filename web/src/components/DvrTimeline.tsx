@@ -583,7 +583,9 @@ export function DvrTimeline({
         const scoreK = formatScoreShort(p?.score);
         const resultLabel = outcomeLabel || (p?.result === "failed" ? "Failed" : "");
         const clipTitle = songClipTitle(baseTitle, p);
-        const pillLabel = clipTitle || resultLabel || "Song";
+        // The player's name is in the row above, so the label leaves it out.
+        const pillLabel =
+          songClipTitle(baseTitle, p && { ...p, raw_tag: undefined }) || resultLabel || "Song";
         const exactScore = p?.score && p.score > 0 ? p.score.toLocaleString() : "";
         const tipDetails = [p?.label, p?.chart, exactScore || scoreK, gradeForScore(p?.score)].filter(Boolean).join(" ");
         const plate = p?.plate ? `${p.plate} GAME` : "";

@@ -2,7 +2,7 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { type ArcadeAPI, platformAPI } from "../../lib/api";
 import type { AdminArcadeSettings, AdminCabSummary } from "../../types";
 import { CollapsibleCard } from "../CollapsibleCard";
-import { type Act, CopyRow, dangerButton, plainButton, warnButton } from "./ui";
+import { type Act, CopyRow, dangerButton, inputClass, plainButton, warnButton } from "./ui";
 
 export interface DangerZoneProps {
   api: ArcadeAPI;
@@ -15,6 +15,8 @@ export interface DangerZoneProps {
 
 interface Confirmation {
   title: string;
+  /** Has to be typed to unlock the button. */
+  name: string;
   /** What happens once it is confirmed. */
   effects: string[];
   confirmLabel: string;
@@ -34,6 +36,7 @@ export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: Dange
   const rotateToken = (cab: AdminCabSummary) =>
     setAsking({
       title: `Rotate the token of ${cab.name}?`,
+      name: cab.name,
       effects: [
         "The current token stops working right away, and the cab goes offline.",
         "You get a new token, which is shown only once.",
@@ -52,6 +55,7 @@ export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: Dange
   const deleteCab = (cab: AdminCabSummary) =>
     setAsking({
       title: `Delete ${cab.name}?`,
+      name: cab.name,
       effects: [
         "The cab disconnects right away and disappears for every player.",
         "Its settings, token, and timeline of recorded songs are deleted.",
@@ -68,6 +72,7 @@ export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: Dange
   const deleteArcade = () =>
     setAsking({
       title: `Delete ${arcade.name}?`,
+      name: arcade.name,
       effects: [
         "The arcade's page stops working for every player and admin.",
         cabs.length === 0
@@ -152,8 +157,12 @@ export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: Dange
   );
 }
 
+// A page shows a run of spaces as one, so nobody could tell that they have to type more.
+const squeeze = (text: string) => text.trim().replace(/\s+/g, " ");
+
 function ConfirmDialog({
   title,
+  name,
   effects,
   confirmLabel,
   busyLabel,
@@ -166,6 +175,8 @@ function ConfirmDialog({
   const effectsId = useId();
   const ref = useRef<HTMLDialogElement | null>(null);
   const [busy, setBusy] = useState(false);
+  const [typed, setTyped] = useState("");
+  const unlocked = squeeze(typed) === squeeze(name);
 
   // A layout effect, because it has to close while it is still on the page to give the focus back
   // to the button that opened it.
@@ -176,6 +187,7 @@ function ConfirmDialog({
   }, []);
 
   const confirm = async () => {
+    if (busy || !unlocked) return;
     setBusy(true);
     // If it fails, the page shows why. The dialog would cover that, so it closes either way.
     await act(change);
@@ -215,19 +227,42 @@ function ConfirmDialog({
             ))}
           </ul>
         </div>
-        <div className="flex flex-wrap justify-end gap-2">
-          <button type="button" disabled={busy} onClick={onClose} className={plainButton}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void confirm()}
-            className={tone === "warn" ? warnButton : dangerButton}
-          >
-            {busy ? busyLabel : confirmLabel}
-          </button>
-        </div>
+        <form
+          className="space-y-4 border-t border-border/70 pt-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void confirm();
+          }}
+        >
+          <label className="block space-y-2 text-sm text-muted">
+            <span className="block break-words">
+              Type <strong className="font-semibold text-ink select-all">{name}</strong> to confirm.
+            </span>
+            <input
+              type="text"
+              value={typed}
+              disabled={busy}
+              onChange={(e) => setTyped(e.target.value)}
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              className={inputClass}
+            />
+          </label>
+          <div className="flex flex-wrap justify-end gap-2">
+            <button type="button" disabled={busy} onClick={onClose} className={plainButton}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={busy || !unlocked}
+              className={tone === "warn" ? warnButton : dangerButton}
+            >
+              {busy ? busyLabel : confirmLabel}
+            </button>
+          </div>
+        </form>
       </div>
     </dialog>
   );
