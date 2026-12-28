@@ -144,6 +144,9 @@ run = "fnox exec -- bash deploy/cf-dmarc.sh check-security-txt"
 hint = "Deploy the latest server so /.well-known/security.txt returns HTTP 200."
 timeout = "15s"
 
+[skills.modern-web-guidance]
+source = "github:GoogleChrome/modern-web-guidance"
+
 [tasks."gcloud:auth"]
 description = "Sign into Google Cloud interactively inside the hermetic .gcloud/ dir"
 run = "sh -c 'unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE; exec gcloud auth login'"
