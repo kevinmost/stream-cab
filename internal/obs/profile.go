@@ -2,6 +2,7 @@ package obs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -39,7 +40,7 @@ func (r DVRProfileReport) WarningSummary() string {
 	if len(r.Warnings) == 0 {
 		return ""
 	}
-	return "OBS DVR config issue: " + strings.Join(r.Warnings, "; ") + ". Run stream-cab-daemon.exe configure-obs on the cab PC."
+	return "OBS DVR config issue: " + strings.Join(r.Warnings, "; ") + ". Apply the recommended settings on the arcade's admin page, or run stream-cab-daemon.exe configure-obs on the cab PC."
 }
 
 // ConfigureDVROptions controls how ConfigureDVRProfile updates the active OBS profile.
@@ -226,19 +227,69 @@ func (c *Client) InspectDVRProfile(ctx context.Context, targetChunkMinutes int, 
 }
 
 // ConfigureDVRProfile applies all recommended DVR settings to the active OBS profile.
-// If recording is active, it stops recording before applying changes and restarts afterward.
 func (c *Client) ConfigureDVRProfile(ctx context.Context, opts ConfigureDVROptions) (ConfigureDVRResult, error) {
 	report, err := c.InspectDVRProfile(ctx, opts.ChunkMinutes, opts.RecordDir)
 	if err != nil {
 		return ConfigureDVRResult{}, err
 	}
 
-	res := ConfigureDVRResult{
-		ProfileName: report.ProfileName,
+	return c.applyProfileChanges(ctx, report, report.Changes, opts)
+}
+
+// ApplyRecommendedSettings brings the active OBS profile in line with the configured targets.
+func (c *Client) ApplyRecommendedSettings(ctx context.Context) (ConfigureDVRResult, error) {
+	c.mu.RLock()
+	opts := ConfigureDVROptions{ChunkMinutes: c.targetChunkMinutes, RecordDir: c.targetRecordDir}
+	c.mu.RUnlock()
+	return c.ConfigureDVRProfile(ctx, opts)
+}
+
+// ApplySplitMinutes sets the recording split interval and nothing else. A profile that does not
+// split by time yet is left for ApplyRecommendedSettings, which an admin has to ask for.
+func (c *Client) ApplySplitMinutes(ctx context.Context, minutes int) error {
+	c.SetTargetChunkMinutes(minutes)
+	report, err := c.InspectDVRProfile(ctx, minutes, "")
+	if err != nil {
+		return err
 	}
-	if len(report.Changes) == 0 {
+	if !report.SplitConfigOK || !strings.EqualFold(report.SplitType, "Time") {
+		c.refreshProfileConfig(ctx)
+		return nil
+	}
+	var changes []ProfileChange
+	for _, ch := range report.Changes {
+		if ch.Name == "RecSplitFileTime" {
+			changes = append(changes, ch)
+		}
+	}
+	_, err = c.applyProfileChanges(ctx, report, changes, ConfigureDVROptions{})
+	return err
+}
+
+// applyProfileChanges pauses recording around the changes, because OBS only reads them when a
+// recording starts. Recording starts again even if a change fails.
+func (c *Client) applyProfileChanges(ctx context.Context, report DVRProfileReport, changes []ProfileChange, opts ConfigureDVROptions) (res ConfigureDVRResult, err error) {
+	res.ProfileName = report.ProfileName
+	if len(changes) == 0 {
 		return res, nil
 	}
+
+	c.mu.Lock()
+	if c.configuring {
+		c.mu.Unlock()
+		return res, errors.New("OBS settings are already being changed")
+	}
+	c.configuring = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.configuring = false
+		c.mu.Unlock()
+		c.wakeRecordWatchdog()
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		c.refreshProfileConfig(refreshCtx)
+	}()
 
 	active, _, statusErr := c.GetRecordStatus(ctx)
 	if statusErr == nil && active {
@@ -246,6 +297,16 @@ func (c *Client) ConfigureDVRProfile(ctx context.Context, opts ConfigureDVROptio
 		if _, err := c.StopRecord(ctx); err != nil {
 			return res, fmt.Errorf("stop recording before applying OBS settings: %w", err)
 		}
+		defer func() {
+			if err == nil {
+				return
+			}
+			startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if startErr := c.StartRecord(startCtx); startErr != nil {
+				c.logger.Warn("Could not start recording again after OBS settings failed to apply", "err", startErr)
+			}
+		}()
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			stillActive, _, err := c.GetRecordStatus(ctx)
@@ -260,7 +321,7 @@ func (c *Client) ConfigureDVRProfile(ctx context.Context, opts ConfigureDVROptio
 		}
 	}
 
-	for _, ch := range report.Changes {
+	for _, ch := range changes {
 		if err := c.SetProfileParameter(ctx, ch.Category, ch.Name, ch.Desired); err != nil {
 			return res, fmt.Errorf("set %s/%s=%q: %w", ch.Category, ch.Name, ch.Desired, err)
 		}

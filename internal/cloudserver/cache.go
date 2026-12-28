@@ -329,6 +329,20 @@ func (c *TunnelCache) evictLocked() {
 	}
 }
 
+// Remove drops one file from the cache.
+func (c *TunnelCache) Remove(key string) {
+	hash := cacheKeyHash(key)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent := c.entries[hash]
+	if ent == nil {
+		return
+	}
+	delete(c.entries, hash)
+	c.totalBytes -= ent.size
+	_ = os.Remove(c.filePath(hash))
+}
+
 // TotalBytes returns the current disk usage tracked by the cache.
 func (c *TunnelCache) TotalBytes() int64 {
 	c.mu.Lock()

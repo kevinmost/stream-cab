@@ -124,7 +124,43 @@ export interface PlayerAccess {
   live_view: boolean;
 }
 
-export interface CabView {
+/** Storage settings of a cab that players notice. */
+export interface CabLimits {
+  clip_retention_days: number;
+  max_clips_per_user: number;
+  /** Live view footage is being deleted early to make room. */
+  low_space: boolean;
+  auto_save_paused: boolean;
+}
+
+/** One OBS setting that differs from what Stream Cab recommends. */
+export interface OBSChange {
+  label: string;
+  current: string;
+  desired: string;
+}
+
+/** What a cab measured on its disks. Rates are 0 until there is enough footage. */
+export interface CabStorage {
+  recordings_free_bytes: number;
+  recordings_total_bytes: number;
+  data_free_bytes: number;
+  data_total_bytes: number;
+  /** OBS recordings and Stream Cab's own files share one drive. */
+  same_drive: boolean;
+  recordings_bytes: number;
+  preview_bytes: number;
+  clips_bytes: number;
+  recordings_bytes_per_hour: number;
+  preview_bytes_per_hour: number;
+  clip_bytes_per_day: number;
+  /** How much live view the cab keeps now. */
+  live_hours: number;
+  low_space: boolean;
+  auto_save_paused: boolean;
+}
+
+export interface CabView extends CabLimits {
   id: string;
   name: string;
   game_type?: string;
@@ -290,6 +326,15 @@ export interface ExtractClipRequest {
   start_time: string;
   end_time: string;
   title: string;
+  /** The clip that the player agreed to delete to make room. */
+  replace_clip_id?: string;
+}
+
+/** The clip that has to go before a full cab can save another. */
+export interface ReplaceableClip {
+  id: string;
+  title: string;
+  created_at: string;
 }
 
 export type JobStatus = "queued" | "uploading" | "done" | "failed";
@@ -349,7 +394,14 @@ export interface AdminArcadeSettings {
   coadmin_count: number;
 }
 
-export interface AdminCabSummary {
+export interface AdminCabSummary extends CabLimits {
+  /** The cab's version follows the storage and recording settings. */
+  controllable: boolean;
+  live_retention_hours: number;
+  split_minutes: number;
+  keep_recording: boolean;
+  obs_changes: OBSChange[];
+  storage?: CabStorage;
   id: string;
   name: string;
   game_type?: string;
@@ -417,7 +469,7 @@ export interface CreateCabRequest {
 }
 
 export interface CreateCabResponse {
-  cab: AdminCabSummary;
+  cab: { id: string; name: string };
   cab_token?: string;
 }
 
@@ -429,8 +481,19 @@ export interface UpdateCabRequest {
   low_bitrate_preview?: boolean;
 }
 
+export interface UpdateCabStorageRequest {
+  live_retention_hours: number;
+  clip_retention_days: number;
+  max_clips_per_user: number;
+}
+
+export interface UpdateCabRecordingRequest {
+  split_minutes?: number;
+  keep_recording?: boolean;
+}
+
 export interface UpdateCabResponse {
-  cab: AdminCabSummary;
+  cab: { id: string; name: string };
 }
 
 export interface UpdatePlayerRequest {

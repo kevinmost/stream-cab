@@ -153,6 +153,10 @@ describe("replies match the real server", () => {
     removeArcadeAdmin: ({ admin }) => admin.removeArcadeAdmin("demo-coadmin"),
     createCab: ({ admin }) => admin.createCab({ id: "new-cab", name: "New" }),
     updateCab: ({ admin }) => admin.updateCab("demo-cab-1", { name: "Renamed", low_bitrate_preview: true }),
+    updateCabStorage: ({ admin }) =>
+      admin.updateCabStorage("demo-cab-1", { live_retention_hours: 2, clip_retention_days: 7, max_clips_per_user: 10 }),
+    updateCabRecording: ({ admin }) => admin.updateCabRecording("demo-cab-1", { split_minutes: 10 }),
+    configureOBS: ({ admin }) => admin.configureOBS("demo-cab-2"),
     testCabDetection: ({ admin }) => admin.testCabDetection("demo-cab-1"),
     restartCab: ({ admin }) => admin.restartCab("demo-cab-1"),
     setMemberGameTag: ({ admin }) => admin.setMemberGameTag("demo-member", footage.game_type, "a # 1"),
@@ -266,6 +270,45 @@ describe("the demo arcade", () => {
     pass(2_000);
     const got = (await api.getMe()).clips!.find((c) => c.id === clip.id)!;
     expect(got).toMatchObject({ status: "ready", video_url: footage.song_clips[0]!.video_url });
+  });
+
+  it("replaces the oldest automatic clip once a cab is full, and never one saved by hand", async () => {
+    const storage = memoryStorage();
+    const { api } = visit("player", storage);
+    const { api: admin } = visit("admin", storage);
+    await admin.updateCabStorage("demo-cab-1", { live_retention_hours: 1, clip_retention_days: 7, max_clips_per_user: 10 });
+    const song = footage.feeds["1"].songs[0];
+    const save = (replace?: string) =>
+      api.extractClip("demo-cab-1", { ...song, title: "Mine", ...(replace ? { replace_clip_id: replace } : {}) });
+    const saved = (await api.getMe()).clips!;
+    expect(saved.length).toBeGreaterThan(0);
+    for (let i = saved.length; i < 10; i++) {
+      const { clip } = await save();
+      expect(Date.parse(clip.expires_at) - Date.parse(clip.created_at)).toBe(7 * 86_400_000);
+    }
+    for (const old of saved.slice().reverse()) {
+      await expect(save()).rejects.toMatchObject({ code: "clip_limit_replace", replace: { id: old.id, title: old.title } });
+      await save(old.id);
+    }
+    const all = (await api.getMe()).clips!;
+    expect(all).toHaveLength(10);
+    expect(all.some((c) => c.auto_saved)).toBe(false);
+    await expect(save()).rejects.toMatchObject({ status: 409, code: "clip_limit" });
+  });
+
+  it("controls recording and OBS settings from the admin page", async () => {
+    const { api } = visit("admin", memoryStorage());
+    const cab = async () => (await api.getAdminOverview()).cabs[1];
+    expect((await cab()).obs_changes).toHaveLength(1);
+    const { command } = await api.configureOBS("demo-cab-2");
+    pass(3_000);
+    expect((await api.getCommand(command.id)).command.status).toBe("done");
+    expect((await cab()).obs_changes).toEqual([]);
+    await api.updateCabRecording("demo-cab-2", { keep_recording: false });
+    expect(await cab()).toMatchObject({ keep_recording: false, recording_active: false });
+    await expect(
+      api.updateCabStorage("demo-cab-2", { live_retention_hours: 24, clip_retention_days: 30, max_clips_per_user: 50 }),
+    ).rejects.toThrow("does not fit");
   });
 
   it("restarts a cab", async () => {

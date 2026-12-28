@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { APIError, type ArcadeAPI } from "../lib/api";
 import { arcadeLoginURL } from "../lib/hub";
+import { clipRetentionText, clipsFullMessage } from "../lib/storage";
 import type { CabView, ClipItem, JobItem, PlayerAccess } from "../types";
 import { AccessGate } from "./AccessGate";
 import { ClipCard } from "./ClipCard";
 import { LiveView } from "./LiveView";
+import { LowSpaceBanner } from "./LowSpaceBanner";
 
 export interface PlayerViewProps {
   api: ArcadeAPI;
@@ -143,8 +145,13 @@ export function PlayerView({
   );
 
   const handleClipExtracted = useCallback(
-    (clip: ClipItem) => {
-      onClipsUpdated((prev) => upsertByID(prev, clip));
+    (clip: ClipItem, replacedID?: string) => {
+      onClipsUpdated((prev) =>
+        upsertByID(
+          prev.filter((c) => c.id !== replacedID),
+          clip,
+        ),
+      );
       window.requestAnimationFrame(() => {
         clipsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
       });
@@ -226,13 +233,29 @@ export function PlayerView({
           ? "Ask an arcade admin to link your AMPass to get clips automatically."
           : "";
 
+  const retentionText = clipRetentionText(cabs);
+  const fullCabs = cabs
+    .map((cab) => ({ cab, message: clipsFullMessage(cab, clips) }))
+    .filter(({ message }) => message);
+
   const clipsSection =
     approved || sortedClips.length > 0 ? (
       <section ref={clipsSectionRef} className="space-y-3">
         <div className="space-y-0.5">
           <h2 className="text-base font-semibold text-ink">Clips</h2>
-          <p className="text-xs text-subtle">Clips delete after 24 hours</p>
+          {retentionText ? <p className="text-xs text-subtle">{retentionText}</p> : null}
         </div>
+
+        {fullCabs.map(({ cab, message }) => (
+          <p
+            key={cab.id}
+            role="status"
+            className="rounded-xl border border-warn/35 bg-warn/10 px-3.5 py-2.5 text-xs text-amber-200"
+          >
+            {showCabName ? `${cab.name}: ` : ""}
+            {message}
+          </p>
+        ))}
 
         {noticeMessage && sortedClips.length > 0 ? (
           <p className="rounded-xl border border-border bg-surface/70 px-3.5 py-2.5 text-xs text-muted">
@@ -287,6 +310,20 @@ export function PlayerView({
 
   return (
     <div className="space-y-6">
+      {approved
+        ? cabs
+            .filter((cab) => cab.low_space)
+            .map((cab) => (
+              <LowSpaceBanner
+                key={cab.id}
+                cabName={cab.name}
+                autoSavePaused={cab.auto_save_paused}
+              >
+                <p className="font-semibold">Please tell an arcade admin.</p>
+              </LowSpaceBanner>
+            ))
+        : null}
+
       {approved ? null : (
         <AccessGate
           status={access.status}

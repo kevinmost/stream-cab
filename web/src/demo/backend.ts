@@ -3,9 +3,11 @@
 // them with replies recorded from the real server.
 
 import { formatResultShort, songClipTitle } from "../lib/hub";
-import type { ArcadeMode, PlayerAccess, TestDetectionResult } from "../types";
+import { fitsOnDisk } from "../lib/storage";
+import type { ArcadeMode, CabStorage, PlayerAccess, ReplaceableClip, TestDetectionResult } from "../types";
 import type { BuiltClip, ClipBuilder, ClipPiece } from "./clips";
 import {
+  CAB_DEFAULTS,
   type DemoFeed,
   type DemoFootage,
   type DemoSong,
@@ -31,9 +33,9 @@ const COMMAND_RUNNING_MS = 1_000;
 const COMMAND_DONE_MS = 2_500;
 const CLIP_QUEUED_MS = 1_500;
 const AUTO_SAVE_SETTLE_MS = 45_000;
-const CLIP_RETENTION_MS = 24 * 60 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
 const INVITE_LIFETIME_MS = 14 * 24 * 60 * 60_000;
-const MAX_AUTO_SAVED = 50;
+const GB = 1024 ** 3;
 const ZERO_TIME = "0001-01-01T00:00:00Z";
 const YOUTUBE_ERROR = "Available in non-demo mode";
 
@@ -54,6 +56,7 @@ class HTTPError extends Error {
     readonly status: number,
     message: string,
     readonly code?: string,
+    readonly replace?: ReplaceableClip,
   ) {
     super(message);
   }
@@ -198,7 +201,11 @@ export class DemoBackend {
       const known = err instanceof HTTPError ? err : new HTTPError(503, "The demo is not available right now.");
       reply = {
         status: known.status,
-        body: { error: known.message, ...(known.code ? { error_code: known.code } : {}) },
+        body: {
+          error: known.message,
+          ...(known.code ? { error_code: known.code } : {}),
+          ...(known.replace ? { replace: known.replace } : {}),
+        },
       };
     }
     return new Response(JSON.stringify(reply.body), {
@@ -290,10 +297,9 @@ export class DemoBackend {
       case "GET 2:commands":
         return this.command(ctx, p1);
       case "DELETE 2:clips": {
-        const at = store.clips.findIndex((c) => c.id === p1 && c.sub === sub);
-        if (at < 0) throw new HTTPError(404, "Clip not found.");
-        store.clips.splice(at, 1);
-        this.opts.clips.forget(p1);
+        const clip = store.clips.find((c) => c.id === p1 && c.sub === sub);
+        if (!clip) throw new HTTPError(404, "Clip not found.");
+        this.removeClip(store, clip);
         return { body: { ok: true } };
       }
       case "POST 3:clips":
@@ -363,6 +369,14 @@ export class DemoBackend {
           case "DELETE 0:":
             store.cabs = store.cabs.filter((c) => c !== cab);
             return { body: { ok: true } };
+          case "PUT 1:storage":
+            return this.updateCabStorage(ctx, cab, body);
+          case "PUT 1:recording":
+            return this.updateCabRecording(ctx, cab, body);
+          case "POST 1:configure-obs":
+            this.requireOnline(cab, ctx.now);
+            cab.obsFixedAt ??= ctx.now + COMMAND_DONE_MS;
+            return this.queue(ctx, cab, "configure_obs");
           case "POST 1:test-detection":
             return this.testDetection(ctx, cab);
           case "POST 1:restart":
@@ -395,7 +409,7 @@ export class DemoBackend {
   /** Like processAutoSaveSongs in internal/cloudserver/autosave.go. */
   private autoSave({ footage, store, now }: Context, cab: StoredCab): void {
     const feed = this.feed(footage, cab);
-    if (!feed || !cab.gameType || cab.autoSaveDisabled) return;
+    if (!feed || !cab.gameType || cab.autoSaveDisabled || !cab.keepRecording) return;
     for (const sub of [PLAYER_SUB, OWNER_SUB]) {
       const profile = store.profiles.find((p) => p.sub === sub);
       const linkedAt = profile?.linkedAt[cab.gameType];
@@ -409,7 +423,11 @@ export class DemoBackend {
         if (now - end < AUTO_SAVE_SETTLE_MS || end <= linkedAt) continue;
         const key = `${cab.id}:${sub}:${start}`;
         if (store.autoSaved.includes(key)) continue;
-        if (store.clips.filter((c) => c.sub === sub && c.autoSaved).length >= MAX_AUTO_SAVED) break;
+        if (this.isFull(store, cab, sub)) {
+          const oldest = this.oldestAutoSaved(store, cab, sub);
+          if (!oldest) break;
+          this.removeClip(store, oldest);
+        }
         store.autoSaved.push(key);
         const clipStart = start + source.start_offset_ms;
         const createdAt = end + AUTO_SAVE_SETTLE_MS;
@@ -424,7 +442,7 @@ export class DemoBackend {
           start: clipStart,
           end: start + source.end_offset_ms,
           createdAt,
-          expiresAt: createdAt + CLIP_RETENTION_MS,
+          expiresAt: createdAt + cab.clipDays * DAY_MS,
           song: song.index,
           autoSaved: true,
         });
@@ -435,6 +453,26 @@ export class DemoBackend {
   }
 
   // --- Lookups ---
+
+  private clipsOn(store: DemoStore, cab: StoredCab, sub: string): StoredClip[] {
+    return store.clips.filter((c) => c.cabID === cab.id && c.sub === sub);
+  }
+
+  private isFull(store: DemoStore, cab: StoredCab, sub: string): boolean {
+    return this.clipsOn(store, cab, sub).length >= cab.maxClips;
+  }
+
+  /** The clip that gives way to a new one. */
+  private oldestAutoSaved(store: DemoStore, cab: StoredCab, sub: string): StoredClip | undefined {
+    return this.clipsOn(store, cab, sub)
+      .filter((c) => c.autoSaved)
+      .sort((a, b) => a.createdAt - b.createdAt || a.start - b.start)[0];
+  }
+
+  private removeClip(store: DemoStore, clip: StoredClip): void {
+    store.clips = store.clips.filter((c) => c !== clip);
+    this.opts.clips.forget(clip.id);
+  }
 
   private feed(footage: DemoFootage, cab: StoredCab): DemoFeed | undefined {
     return cab.feed ? footage.feeds[cab.feed] : undefined;
@@ -506,7 +544,7 @@ export class DemoBackend {
       ...(cab.autoSaveDisabled ? { auto_save_disabled: true } : {}),
       ...(cab.lowBitratePreview ? { low_bitrate_preview: true } : {}),
       obs_connected: Boolean(feed),
-      recording_active: Boolean(feed),
+      recording_active: Boolean(feed) && cab.keepRecording,
       split_supported: Boolean(feed),
       dvr_chunk_count: feed?.chunks.length ?? 0,
       dvr_retention_hours: feed ? 1 : 0,
@@ -520,7 +558,54 @@ export class DemoBackend {
   }
 
   private cabView(ctx: Context, cab: StoredCab) {
-    return { ...this.cabBase(ctx, cab), online: this.isOnline(cab, ctx.now) };
+    return {
+      ...this.cabBase(ctx, cab),
+      ...this.cabLimits(cab),
+      online: this.isOnline(cab, ctx.now),
+    };
+  }
+
+  private cabLimits(cab: StoredCab) {
+    return {
+      clip_retention_days: cab.clipDays,
+      max_clips_per_user: cab.maxClips,
+      low_space: false,
+      auto_save_paused: false,
+    };
+  }
+
+  private cabControls({ now }: Context, cab: StoredCab) {
+    const fixed = !cab.feed || (cab.obsFixedAt !== undefined && now >= cab.obsFixedAt);
+    return {
+      controllable: Boolean(cab.feed),
+      live_retention_hours: cab.liveHours,
+      split_minutes: cab.splitMinutes,
+      keep_recording: cab.keepRecording,
+      obs_changes: fixed
+        ? []
+        : [{ label: "Recording Format", current: "hybrid_mp4", desired: "mkv" }],
+      ...(cab.feed ? { storage: this.storage() } : {}),
+    };
+  }
+
+  /** The disk of an imaginary PC. */
+  private storage(): CabStorage {
+    return {
+      recordings_free_bytes: 120 * GB,
+      recordings_total_bytes: 476 * GB,
+      data_free_bytes: 120 * GB,
+      data_total_bytes: 476 * GB,
+      same_drive: true,
+      recordings_bytes: 3.6 * GB,
+      preview_bytes: 1.8 * GB,
+      clips_bytes: 2.6 * GB,
+      recordings_bytes_per_hour: 3.6 * GB,
+      preview_bytes_per_hour: 1.8 * GB,
+      clip_bytes_per_day: 2.6 * GB,
+      live_hours: 1,
+      low_space: false,
+      auto_save_paused: false,
+    };
   }
 
   /** What the server stores for a cab, which some admin calls return as it is. */
@@ -722,6 +807,27 @@ export class DemoBackend {
     if (/[<>]/.test(title)) throw new HTTPError(400, "Title cannot contain '<' or '>' characters.");
     if (runes(title) > 100) throw new HTTPError(400, "Title must be 100 characters or fewer.");
 
+    if (this.isFull(store, cab, sub)) {
+      const oldest = this.oldestAutoSaved(store, cab, sub);
+      const count = this.clipsOn(store, cab, sub).length;
+      if (!oldest) {
+        throw new HTTPError(
+          409,
+          `All ${count} of your clips on this cab were saved by hand. Delete one to save another.`,
+          "clip_limit",
+        );
+      }
+      if (str(body.replace_clip_id) !== oldest.id) {
+        throw new HTTPError(
+          409,
+          `You have ${count} of ${cab.maxClips} clips on this cab.`,
+          "clip_limit_replace",
+          { id: oldest.id, title: oldest.title, created_at: iso(oldest.createdAt) },
+        );
+      }
+      this.removeClip(store, oldest);
+    }
+
     const feed = this.feed(footage, cab);
     const range = feed && cab.feed ? piecesForRange(cab.feed, feed, start, end) : null;
     const clip: StoredClip = {
@@ -733,7 +839,7 @@ export class DemoBackend {
       start: range?.start ?? start,
       end: range?.end ?? end,
       createdAt: now,
-      expiresAt: now + CLIP_RETENTION_MS,
+      expiresAt: now + cab.clipDays * DAY_MS,
       ...(range ? { pieces: range.pieces } : {}),
     };
     store.clips.push(clip);
@@ -766,6 +872,11 @@ export class DemoBackend {
         "Preparing to restart the cab daemon…",
         "Restart started; the cab daemon should reconnect shortly.",
       ],
+      configure_obs: [
+        "Waiting for cab daemon to change OBS settings…",
+        "Changing OBS settings…",
+        "OBS now uses the recommended settings.",
+      ],
     }[cmd.type];
     const stage = age < COMMAND_RUNNING_MS ? 0 : age < COMMAND_DONE_MS ? 1 : 2;
     return {
@@ -778,7 +889,7 @@ export class DemoBackend {
       status_detail: details[stage],
       created_at: iso(cmd.createdAt),
       updated_at: iso(cmd.createdAt + [0, COMMAND_RUNNING_MS, COMMAND_DONE_MS][stage]),
-      expires_at: iso(cmd.createdAt + (cmd.type === "split_now" ? 60_000 : 45_000)),
+      expires_at: iso(cmd.createdAt + (cmd.type === "split_now" || cmd.type === "configure_obs" ? 60_000 : 45_000)),
     };
   }
 
@@ -872,6 +983,8 @@ export class DemoBackend {
       cabs: store.cabs.map((cab) => ({
         ...this.cabBase(ctx, cab),
         ...this.versions(ctx, cab),
+        ...this.cabLimits(cab),
+        ...this.cabControls(ctx, cab),
         online: this.isOnline(cab, ctx.now),
       })),
       players: store.profiles
@@ -983,11 +1096,40 @@ export class DemoBackend {
       source: "",
       autoSaveDisabled: false,
       lowBitratePreview: false,
+      ...CAB_DEFAULTS,
       createdAt: now,
       updatedAt: now,
     };
     store.cabs.push(cab);
     return { status: 201, body: { cab: this.cabRecord(ctx, cab), cab_token: fakeToken() } };
+  }
+
+  private updateCabStorage(ctx: Context, cab: StoredCab, body: Body): Reply {
+    this.requireOnline(cab, ctx.now);
+    const check = (name: string, value: unknown, min: number, max: number): number => {
+      if (typeof value === "number" && Number.isInteger(value) && value >= min && value <= max) return value;
+      throw new HTTPError(400, `${name} must be from ${min} to ${max}.`);
+    };
+    const liveHours = check("Live view retention (hours)", body.live_retention_hours, 1, 24);
+    const clipDays = check("Saved clip retention (days)", body.clip_retention_days, 1, 30);
+    const maxClips = check("Max clips per player", body.max_clips_per_user, 10, 500);
+    const grows = liveHours > cab.liveHours || clipDays > cab.clipDays;
+    if (grows && !fitsOnDisk(this.storage(), liveHours, clipDays)) {
+      throw new HTTPError(400, "That does not fit on this cab's disk. Choose shorter times or free up space.");
+    }
+    Object.assign(cab, { liveHours, clipDays, maxClips });
+    return { body: { ok: true } };
+  }
+
+  private updateCabRecording(ctx: Context, cab: StoredCab, body: Body): Reply {
+    this.requireOnline(cab, ctx.now);
+    const { split_minutes: split, keep_recording: keep } = body;
+    if (typeof split === "number") {
+      if (split < 3 || split > 15) throw new HTTPError(400, "Split length must be from 3 to 15 minutes.");
+      cab.splitMinutes = split;
+    }
+    if (typeof keep === "boolean") cab.keepRecording = keep;
+    return { body: { ok: true } };
   }
 
   private updateCab(ctx: Context, cab: StoredCab, body: Body): Reply {

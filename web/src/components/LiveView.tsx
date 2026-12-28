@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useId, useRef, useState } from "react";
-import type { ArcadeAPI } from "../lib/api";
+import { APIError, type ArcadeAPI } from "../lib/api";
+import { formatRecordedAt } from "../lib/hub";
 import type {
   CabView,
   ClipItem,
@@ -20,7 +21,8 @@ export interface LiveViewProps {
   api: ArcadeAPI;
   timezone: string;
   cabs: CabView[];
-  onClipExtracted: (clip: ClipItem) => void;
+  /** replacedID is the clip that was deleted to make room, if any. */
+  onClipExtracted: (clip: ClipItem, replacedID?: string) => void;
   onCabsUpdated: (updater: (prev: CabView[]) => CabView[]) => void;
   onAlert: (msg: string) => void;
 }
@@ -167,16 +169,34 @@ function CabLivePanel({
     onAlert("");
     setExtracting(true);
     try {
-      const { clip } = await api.extractClip(cabID, {
-        start_time: payload.startTime,
-        end_time: payload.endTime,
-        title: payload.title,
-      });
-      if (!mountedRef.current) return false;
-      if (clip) {
-        onClipExtracted(clip);
+      let replaceID: string | undefined;
+      for (;;) {
+        try {
+          const { clip } = await api.extractClip(cabID, {
+            start_time: payload.startTime,
+            end_time: payload.endTime,
+            title: payload.title,
+            ...(replaceID ? { replace_clip_id: replaceID } : {}),
+          });
+          if (!mountedRef.current) return false;
+          if (clip) {
+            onClipExtracted(clip, replaceID);
+          }
+          return true;
+        } catch (err) {
+          // The cab is full. Ask about the clip that would go, and again if that is another one by now.
+          const old = err instanceof APIError ? err.replace : undefined;
+          if (!old || !mountedRef.current) throw err;
+          if (
+            !window.confirm(
+              `You have as many clips as ${cab.name} keeps for you. Saving this one deletes your oldest automatic clip:\n\n${old.title}\nSaved ${formatRecordedAt(old.created_at, timezone)}`,
+            )
+          ) {
+            return false;
+          }
+          replaceID = old.id;
+        }
       }
-      return true;
     } catch (err) {
       if (mountedRef.current) {
         onAlert(err instanceof Error ? err.message : "Failed to queue clip extraction.");

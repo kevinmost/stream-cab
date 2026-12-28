@@ -80,7 +80,7 @@ function UsersApp() {
         <h2 className="text-lg font-semibold tracking-tight text-ink">Open an arcade</h2>
         <p className="mt-1.5 text-sm leading-relaxed text-muted">
           Enter the unlisted link code shared by your arcade organizer to scrub recent cabinet
-          recordings, extract private 24-hour MP4 clips, and optionally upload them to YouTube.
+          recordings, extract private MP4 clips, and optionally upload them to YouTube.
         </p>
 
         <form onSubmit={handleSubmit} className="mt-5 space-y-4">

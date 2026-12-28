@@ -35,7 +35,8 @@ const (
 	defaultUpdateRetryCooldown = 5 * time.Minute
 	defaultDVRChunkInterval    = 5 * time.Minute
 	defaultCachePruneInterval  = 6 * time.Hour
-	defaultClipCacheMaxAge     = 26 * time.Hour
+	// defaultClipCacheMaxAge is a backstop. reconcileClips deletes clips when they expire.
+	defaultClipCacheMaxAge     = (cloudstore.MaxClipRetentionDays + 2) * 24 * time.Hour
 	spriteFailureCooldown      = 10 * time.Minute
 	livePreviewRefreshInterval = 25 * time.Second
 	hlsSyncDebounceInterval    = 4 * time.Second
@@ -61,7 +62,7 @@ const (
 	gameDetectSyncCooldown       = 15 * time.Second
 	restartCommandType           = "restart"
 	restartDoneReportTimeout     = time.Second
-	splitUnsupportedErrMsg       = "OBS Automatic File Splitting is not enabled (run stream-cab-daemon.exe configure-obs on the cab PC, or enable Advanced → Recording → MKV + Automatic File Splitting in OBS)"
+	splitUnsupportedErrMsg       = "OBS Automatic File Splitting is not enabled (apply the recommended settings on the arcade's admin page, or enable Advanced → Recording → MKV + Automatic File Splitting in OBS)"
 )
 
 // OBSController abstracts the local OBS WebSocket client for testing.
@@ -87,13 +88,17 @@ type obsSourceCapturer interface {
 
 // Config configures the outbound Windows Cab Daemon.
 type Config struct {
-	ServerURL           string
-	CabToken            string
-	DataDir             string
-	DaemonVersion       string
-	ReleaseRepo         string
-	UploadWorkers       int
-	DVRChunkInterval    time.Duration
+	ServerURL        string
+	CabToken         string
+	DataDir          string
+	DaemonVersion    string
+	ReleaseRepo      string
+	UploadWorkers    int
+	DVRChunkInterval time.Duration
+	// ManualRecording leaves recording to whoever uses OBS, until an admin turns "Keep recording" on.
+	ManualRecording bool
+	// DiskUsage reads a drive's free space. Nil uses the operating system.
+	DiskUsage           func(dir string) (media.DiskUsage, error)
 	HTTPClient          *http.Client
 	UploadHTTPClient    *http.Client
 	Logger              *slog.Logger
@@ -141,6 +146,7 @@ type Daemon struct {
 
 	syncMu     sync.Mutex
 	inflightMu sync.Mutex
+	controlMu  sync.Mutex // one change of OBS settings at a time
 
 	progressRetryBase time.Duration
 
@@ -157,6 +163,7 @@ type Daemon struct {
 	lastHLSSyncTrigger time.Time
 	activeClips        map[string]struct{}
 	activeJobs         map[string]struct{}
+	uploadingClips     map[string]int // running upload jobs per clip
 	activeCmds         map[string]struct{}
 	splitSupported     bool
 	recordingError     string
@@ -167,7 +174,11 @@ type Daemon struct {
 	annotationsDirty   bool
 	lastSplitAt        time.Time
 	wasRecording       bool
-	updating           bool // set while a version update or restart is in progress; no new work starts
+	remote             remoteSettings
+	splitMinutes       int
+	keepRecording      bool
+	storage            *cloudstore.CabStorage // nil until first measured
+	updating           bool                   // set while a version update or restart is in progress; no new work starts
 	nextUpdateAttempt  time.Time
 	uploadSem          chan struct{}
 	syncTrigger        chan struct{}
@@ -187,6 +198,9 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 	}
 	if cfg.DVRChunkInterval <= 0 {
 		cfg.DVRChunkInterval = defaultDVRChunkInterval
+	}
+	if cfg.DiskUsage == nil {
+		cfg.DiskUsage = media.DiskUsageOf
 	}
 	client := cfg.HTTPClient
 	if client == nil {
@@ -229,7 +243,7 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		hlsMgr = media.NewHLSManager(dvr)
 	}
 
-	return &Daemon{
+	d := &Daemon{
 		cfg:               cfg,
 		obs:               obsCtrl,
 		dvr:               dvr,
@@ -246,6 +260,9 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		waveformFailUntil: make(map[string]time.Time),
 		activeClips:       make(map[string]struct{}),
 		activeJobs:        make(map[string]struct{}),
+		uploadingClips:    make(map[string]int),
+		splitMinutes:      max(1, int(cfg.DVRChunkInterval/time.Minute)),
+		keepRecording:     !cfg.ManualRecording,
 		activeCmds:        make(map[string]struct{}),
 		splitSupported:    true,
 		progressRetryBase: defaultProgressRetryBase,
@@ -253,6 +270,8 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		syncTrigger:       make(chan struct{}, 1),
 		bgWorkTrigger:     make(chan struct{}, 1),
 	}
+	d.loadRemoteSettings()
+	return d
 }
 
 // NotifyDVRChanged wakes up the DVR sync loop immediately (e.g., when a recording chunk closes).
@@ -284,6 +303,7 @@ func (d *Daemon) Run(ctx context.Context) {
 	go d.dvrBackfillAndThumbLoop(ctx)
 	go d.autoSplitLoop(ctx)
 	go d.gameDetectionLoop(ctx)
+	go d.reconcileClipsLoop(ctx)
 
 	go func() {
 		ticker := time.NewTicker(defaultCachePruneInterval)
@@ -486,6 +506,7 @@ func (d *Daemon) pruneDVRChunks() {
 	if d.dvr == nil {
 		return
 	}
+	d.updateStorage(context.Background())
 	activePath := ""
 	if d.obs != nil {
 		activePath = d.resolveActiveRecordPath(context.Background(), d.obs.Status())
@@ -705,6 +726,14 @@ func (d *Daemon) autoSplitLoop(ctx context.Context) {
 	}
 }
 
+// splitInterval is how long a recording chunk gets. The caller holds d.mu.
+func (d *Daemon) splitInterval() time.Duration {
+	if d.remote.SplitMinutes > 0 {
+		return time.Duration(d.remote.SplitMinutes) * time.Minute
+	}
+	return d.cfg.DVRChunkInterval
+}
+
 func (d *Daemon) checkAutoSplit(ctx context.Context) {
 	if d.obs == nil {
 		return
@@ -726,7 +755,7 @@ func (d *Daemon) checkAutoSplit(ctx context.Context) {
 		d.mu.Unlock()
 		return
 	}
-	shouldSplit := now.Sub(d.lastSplitAt) >= d.cfg.DVRChunkInterval
+	shouldSplit := now.Sub(d.lastSplitAt) >= d.splitInterval()
 	d.mu.Unlock()
 	if !shouldSplit {
 		return
@@ -1327,18 +1356,23 @@ func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayl
 }
 
 type heartbeatResponse struct {
-	CabID             string               `json:"cab_id"`
-	CabName           string               `json:"cab_name"`
-	GameType          string               `json:"game_type"`
-	OBSCaptureSource  string               `json:"obs_capture_source"`
-	LowBitratePreview bool                 `json:"low_bitrate_preview"`
-	NextPollSec       int                  `json:"next_poll_sec"`
-	ServerVersion     string               `json:"server_version"`
-	DesiredVersion    string               `json:"desired_version"`
-	ReleaseRepo       string               `json:"release_repo"`
-	PendingCommands   []cloudstore.Command `json:"pending_commands"`
-	PendingClips      []cloudstore.Clip    `json:"pending_clips"`
-	PendingJobs       []cloudstore.Job     `json:"pending_jobs"`
+	CabID             string `json:"cab_id"`
+	CabName           string `json:"cab_name"`
+	GameType          string `json:"game_type"`
+	OBSCaptureSource  string `json:"obs_capture_source"`
+	LowBitratePreview bool   `json:"low_bitrate_preview"`
+	// Zero or nil if no admin has set a value.
+	LiveRetentionHours int                  `json:"live_retention_hours"`
+	SplitMinutes       int                  `json:"split_minutes"`
+	KeepRecording      *bool                `json:"keep_recording"`
+	DeleteClipIDs      []string             `json:"delete_clip_ids"`
+	NextPollSec        int                  `json:"next_poll_sec"`
+	ServerVersion      string               `json:"server_version"`
+	DesiredVersion     string               `json:"desired_version"`
+	ReleaseRepo        string               `json:"release_repo"`
+	PendingCommands    []cloudstore.Command `json:"pending_commands"`
+	PendingClips       []cloudstore.Clip    `json:"pending_clips"`
+	PendingJobs        []cloudstore.Job     `json:"pending_jobs"`
 }
 
 // PollOnce sends one heartbeat to Cloud Run and dispatches any pending commands, clip extractions, or YouTube upload jobs.
@@ -1351,8 +1385,8 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	var retentionHours int
 	if d.dvr != nil {
 		dvrStats = d.dvr.Stats(ctx, d.resolveActiveRecordPath(ctx, obsSt))
-		retentionHours = int(d.dvr.Retention() / time.Hour)
-		if retentionHours < 1 && d.dvr.Retention() > 0 {
+		retentionHours = int(d.dvr.ConfiguredRetention() / time.Hour)
+		if retentionHours < 1 && d.dvr.ConfiguredRetention() > 0 {
 			retentionHours = 1
 		}
 	}
@@ -1405,6 +1439,7 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 		OBSVersion:        obsSt.OBSVersion,
 		DaemonVersion:     d.cfg.DaemonVersion,
 		OBSSources:        obsSt.InputSources,
+		Report:            d.cabReport(obsSt),
 		SeenAt:            time.Now().UTC(),
 	}
 	payload, err := json.Marshal(hbPayload)
@@ -1439,6 +1474,9 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	d.obsCaptureSource = strings.TrimSpace(hb.OBSCaptureSource)
 	d.lowBitratePreview = hb.LowBitratePreview
 	d.mu.Unlock()
+
+	d.applyRemoteSettings(ctx, hb)
+	d.deleteClips(hb.DeleteClipIDs)
 
 	versionMismatch := d.cfg.ApplyUpdate != nil && updater.IsValidTag(hb.DesiredVersion) && hb.DesiredVersion != d.cfg.DaemonVersion
 	if versionMismatch {
@@ -1679,6 +1717,11 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 			}
 		}
 		_ = d.reportCommandWithResult(ctx, cmd.ID, cloudstore.CommandDone, detail, "", string(resBytes))
+		return
+	}
+
+	if cmd.Type == configureOBSCommandType {
+		d.executeConfigureOBS(ctx, cmd)
 		return
 	}
 
@@ -2298,12 +2341,16 @@ func (d *Daemon) dispatchJob(ctx context.Context, job cloudstore.Job) {
 		return
 	}
 	d.activeJobs[job.ID] = struct{}{}
+	d.uploadingClips[job.ClipID]++
 	d.mu.Unlock()
 
 	go func() {
 		defer func() {
 			d.mu.Lock()
 			delete(d.activeJobs, job.ID)
+			if d.uploadingClips[job.ClipID]--; d.uploadingClips[job.ClipID] <= 0 {
+				delete(d.uploadingClips, job.ClipID)
+			}
 			d.mu.Unlock()
 		}()
 

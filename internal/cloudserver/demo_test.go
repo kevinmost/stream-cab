@@ -309,6 +309,10 @@ func TestDemoContractGolden(t *testing.T) {
 	must(h.store.UpdateCabHeartbeat(ctx, "full-cab", cloudstore.CabHeartbeat{
 		OBSConnected: true, RecordingActive: true, SplitSupported: true, RecordingError: "disk full", DVRRetentionHours: 6, DVRChunkCount: 2, DVRSpanSec: 60,
 		OBSVersion: "31", DaemonVersion: "v1", OBSSources: []string{"Game"}, SeenAt: now,
+		Report: &cloudstore.CabReport{
+			SplitMinutes: 5, KeepRecording: true, Storage: &cloudstore.CabStorage{},
+			OBSChanges: []cloudstore.OBSChange{{Label: "Recording Format", Current: "mp4", Desired: "mkv"}},
+		},
 	}))
 	for _, m := range []string{sub, "sub-coadmin"} {
 		must(h.store.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{ArcadeSlug: slug, UserSub: m, DisplayName: m}))
@@ -410,6 +414,9 @@ func TestDemoContractGolden(t *testing.T) {
 	must(h.store.UpdateCommand(ctx, stored))
 	call(owner, "getCommand", "GET", arcade+"/commands/"+id, "")
 	call(owner, "restartCab", "POST", adminCab+"/restart", "")
+	call(owner, "updateCabStorage", "PUT", adminCab+"/storage", `{"live_retention_hours":6,"clip_retention_days":1,"max_clips_per_user":50}`)
+	call(owner, "updateCabRecording", "PUT", adminCab+"/recording", `{"keep_recording":true}`)
+	call(owner, "configureOBS", "POST", adminCab+"/configure-obs", "")
 	call(owner, "setMemberGameTag", "PUT", admin+"/game-tags", `{"user_sub":"sub-player-a","game_type":"piu_phoenix_2","tag":"NAXY#7510"}`)
 	call(owner, "updatePlayer", "PUT", admin+"/players/sub-player-a", `{"live_view":true}`)
 	call(owner, "updatePlayer", "PUT", admin+"/players/sub-player-b", `{"status":"approved"}`)

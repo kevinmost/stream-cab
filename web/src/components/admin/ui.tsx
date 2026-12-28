@@ -104,10 +104,12 @@ export function CopyRow({ text }: { text: string }) {
 export function Switch({
   label,
   checked,
+  disabled = false,
   onChange,
 }: {
   label: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (next: boolean) => Promise<unknown>;
 }) {
   // Shows the new position right away, until the page's data catches up.
@@ -118,7 +120,7 @@ export function Switch({
       type="button"
       role="switch"
       aria-checked={on}
-      disabled={pending !== null}
+      disabled={disabled || pending !== null}
       onClick={async () => {
         setPending(!checked);
         try {
@@ -127,7 +129,7 @@ export function Switch({
           setPending(null);
         }
       }}
-      className="inline-flex min-h-11 items-center gap-2 text-xs font-medium text-ink disabled:cursor-progress"
+      className="inline-flex min-h-11 items-center gap-2 text-xs font-medium text-ink disabled:opacity-50"
     >
       <span
         aria-hidden="true"

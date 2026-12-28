@@ -74,6 +74,13 @@ export interface StoredCab {
   source: string;
   autoSaveDisabled: boolean;
   lowBitratePreview: boolean;
+  liveHours: number;
+  clipDays: number;
+  maxClips: number;
+  splitMinutes: number;
+  keepRecording: boolean;
+  /** When OBS has its recommended settings. Absent if it still needs them. */
+  obsFixedAt?: number;
   createdAt: number;
   updatedAt: number;
   lastSplitAt?: number;
@@ -101,7 +108,7 @@ export interface StoredClip {
 export interface StoredCommand {
   id: string;
   cabID: string;
-  type: "split_now" | "test_detection" | "restart";
+  type: "split_now" | "test_detection" | "restart" | "configure_obs";
   sub: string;
   createdAt: number;
 }
@@ -131,6 +138,15 @@ export interface DemoStore {
 
 export const OWNER_SUB = "demo-owner";
 export const PLAYER_SUB = "demo-player";
+
+/** The settings of a new cab. The demo's footage is an hour long. */
+export const CAB_DEFAULTS = {
+  liveHours: 1,
+  clipDays: 1,
+  maxClips: 50,
+  splitMinutes: 5,
+  keepRecording: true,
+};
 
 export const NO_ACCESS: PlayerAccess = { status: "none", auto_save: false, live_view: false };
 
@@ -165,6 +181,9 @@ export function newStore(footage: DemoFootage, now: number, timezone: string): D
     source: "Game Capture",
     autoSaveDisabled,
     lowBitratePreview: false,
+    ...CAB_DEFAULTS,
+    // The second cab has something to fix, to show how that works.
+    ...(n === "2" ? {} : { obsFixedAt: joined }),
     createdAt: joined,
     updatedAt: joined,
   });
@@ -200,7 +219,7 @@ export interface StoreStorage {
   clear(): void;
 }
 
-const STORAGE_KEY = "stream_cab_demo_2";
+const STORAGE_KEY = "stream_cab_demo_3";
 
 /** Keeps the visitor's changes for this browser tab, across the demo's pages. */
 export function tabStorage(): StoreStorage {
