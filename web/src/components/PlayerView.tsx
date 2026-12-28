@@ -17,6 +17,7 @@ export interface PlayerViewProps {
   youtubeConnected: boolean;
   needsReconnect?: boolean;
   gameTags?: Record<string, string>;
+  youtubeDisabledHint?: string;
   retryingJobIDs: Set<string>;
   onRetryJob: (jobID: string) => void;
   onClipsUpdated: (updater: ClipItem[] | ((prev: ClipItem[]) => ClipItem[])) => void;
@@ -48,6 +49,7 @@ export function PlayerView({
   youtubeConnected,
   needsReconnect = false,
   gameTags,
+  youtubeDisabledHint,
   retryingJobIDs,
   onRetryJob,
   onClipsUpdated,
@@ -287,6 +289,7 @@ export function PlayerView({
                   youtubeConnected={youtubeConnected}
                   needsReconnect={needsReconnect}
                   connectHref={connectHref}
+                  youtubeDisabledHint={youtubeDisabledHint}
                   isPlaying={activeClipID === clip.id}
                   isUploadingToYT={uploadingClipIDs.has(clip.id)}
                   isDeleting={deletingClipIDs.has(clip.id)}

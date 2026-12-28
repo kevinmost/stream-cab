@@ -181,6 +181,8 @@ mise run deploy                            # builds web UI + static linux/amd64 
 # inside their arcade's Admin Console (redeemed at <BASE_URL>/admin).
 ```
 
+To offer a public demo that needs no cab, see **[docs/demo.md](docs/demo.md)**.
+
 See **[docs/self-hosting.md](docs/self-hosting.md)** for the full VPS setup (Firestore + `stream-cab-vps` service account, Secret Manager encryption key, TLS modes, DNS cutover, rollback, and key rotation), Google OAuth verification checklist, and environment variable reference.
 
 ---

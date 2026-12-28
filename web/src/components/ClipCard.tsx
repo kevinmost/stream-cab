@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { formatDuration, formatRecordedAt } from "../lib/hub";
 import type { ClipItem, JobItem } from "../types";
 import { ClipPlayer } from "./ClipPlayer";
+import { HintButton } from "./HintButton";
 
 export const YOUTUBE_UNVERIFIED_LIMIT_SEC = 895;
 
@@ -13,6 +14,8 @@ export interface ClipCardProps {
   youtubeConnected: boolean;
   needsReconnect: boolean;
   connectHref: string;
+  /** Set where YouTube cannot be used, to say why. */
+  youtubeDisabledHint?: string;
   isPlaying: boolean;
   isUploadingToYT: boolean;
   isDeleting: boolean;
@@ -49,6 +52,7 @@ export function ClipCard({
   youtubeConnected,
   needsReconnect,
   connectHref,
+  youtubeDisabledHint,
   isPlaying,
   isUploadingToYT,
   isDeleting,
@@ -121,7 +125,10 @@ export function ClipCard({
       ? Math.min(100, Math.round((clip.bytes_uploaded / clip.size_bytes) * 100))
       : 0;
   const showOverLimitWarning =
-    isReady && clip.duration_sec > YOUTUBE_UNVERIFIED_LIMIT_SEC && !jobIsDone;
+    isReady &&
+    clip.duration_sec > YOUTUBE_UNVERIFIED_LIMIT_SEC &&
+    !jobIsDone &&
+    !youtubeDisabledHint;
 
   const hasThumb = Boolean(clip.thumbnail_url && !thumbFailed);
 
@@ -310,7 +317,8 @@ export function ClipCard({
               {clip.download_url ? (
                 <a
                   href={clip.download_url}
-                  download
+                  // The server's own file name wins over this one.
+                  download={`${title}.mp4`}
                   className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl border border-border-strong bg-elevated px-3 text-xs font-semibold text-ink transition hover:bg-border"
                 >
                   Download
@@ -326,7 +334,9 @@ export function ClipCard({
                 >
                   Watch on YouTube
                 </a>
-              ) : jobIsActive ? null : connectYouTubeRequired ? (
+              ) : jobIsActive ? null : youtubeDisabledHint ? (
+                <HintButton label="YouTube" hint={youtubeDisabledHint} className="flex-1" />
+              ) : connectYouTubeRequired ? (
                 <a
                   href={connectHref}
                   className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl bg-accent px-3 text-xs font-semibold text-white transition hover:bg-accent-hover"

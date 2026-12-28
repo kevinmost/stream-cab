@@ -167,6 +167,8 @@ To remove the 100-user cap, hide the warning screen, and support YouTube Brand A
 | `GOOGLE_CLIENT_SECRET` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client Secret (Secret Manager in prod). |
 | `ENCRYPTION_KEY_HEX` | Production | auto-generated file in `DATA_DIR` | 32-byte (64 hex chars) AES-256-GCM key for encrypting YouTube refresh tokens (`stream-cab-encryption-key` in Secret Manager). |
 | `CACHE_DIR` | No | `<DATA_DIR>/cache` | Directory for the bounded VPS LRU media relay cache (HLS segments, filmstrips, clips). |
+| `DEMO_ASSETS_URL`, `DEMO_ASSETS_SHA256` | No | — | Footage for the [public demo](demo.md) at `/a/demo`, and its checksum (forwarded from `HUB_DEMO_ASSETS_URL` and `HUB_DEMO_ASSETS_SHA256` during deploy). The demo is off without them. |
+| `DEMO_ASSETS_DIR` | No | — | Unpacked demo footage to use instead of a download, for local development. |
 | `CACHE_MAX_BYTES` | No | `4294967296` (4 GiB) | Max disk size in bytes for the VPS LRU media relay cache. |
 | `GITHUB_REPO` | No | `kevinmost/stream-cab` | GitHub repository (`owner/repo`) used for daemon installer links and release tag lookup. |
 | `DATA_DIR` | Local / VPS | `./data-server` | Directory for SQLite DB (local) and the bounded LRU media cache (`<DATA_DIR>/cache`). |

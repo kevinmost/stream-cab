@@ -14,6 +14,8 @@ import {
 } from "../lib/hub";
 import type { RecentArcade } from "../types";
 
+const DEMO_SLUG = "demo";
+
 function UsersApp() {
   const cfg = useMemo(() => parseHubPageConfig(), []);
   const [slugInput, setSlugInput] = useState("");
@@ -35,11 +37,13 @@ function UsersApp() {
     setSubmitting(true);
     try {
       const entry = await platformAPI.getDirectoryEntry(slug);
-      const next = upsertRecentArcade(RECENT_PLAYER_KEY, {
-        slug: entry.slug,
-        name: entry.name || entry.slug,
-      });
-      setRecents(next);
+      if (!(cfg.demo_available && entry.slug === DEMO_SLUG)) {
+        const next = upsertRecentArcade(RECENT_PLAYER_KEY, {
+          slug: entry.slug,
+          name: entry.name || entry.slug,
+        });
+        setRecents(next);
+      }
       window.location.href = `/a/${encodeURIComponent(entry.slug)}`;
     } catch (err) {
       if (err instanceof APIError) {
@@ -148,6 +152,29 @@ function UsersApp() {
               </li>
             ))}
           </ul>
+        </section>
+      ) : null}
+
+      {cfg.demo_available ? (
+        <section className="mt-10 rounded-2xl border border-dashed border-accent/45 bg-accent/5 p-5 sm:p-6">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <span className="inline-flex rounded-full border border-accent/45 bg-accent/15 px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-indigo-200 uppercase">
+                Demo
+              </span>
+              <h3 className="mt-2 text-base font-semibold text-ink">See how Stream Cab works</h3>
+              <p className="mt-1 text-sm leading-relaxed text-muted">
+                A pretend arcade with sample footage on a loop. No sign-in, and only you see your
+                changes.
+              </p>
+            </div>
+            <a
+              href={`/a/${DEMO_SLUG}`}
+              className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-xl border border-accent/45 bg-accent/15 px-4 text-sm font-semibold text-indigo-100 transition hover:bg-accent/25"
+            >
+              Open the demo
+            </a>
+          </div>
         </section>
       ) : null}
 

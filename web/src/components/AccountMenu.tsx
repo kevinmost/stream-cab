@@ -1,5 +1,6 @@
 import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { GameProfile } from "../types";
+import { HintButton } from "./HintButton";
 
 export interface AccountMenuProps {
   displayName: string;
@@ -11,6 +12,8 @@ export interface AccountMenuProps {
   youtubeConnected?: boolean;
   needsReconnect?: boolean;
   connectHref?: string;
+  /** Set where YouTube cannot be used, to say why. */
+  youtubeDisabledHint?: string;
   disconnectingYT?: boolean;
   onDisconnectYouTube?: () => void;
   signingOut: boolean;
@@ -26,6 +29,7 @@ export function AccountMenu({
   youtubeConnected = false,
   needsReconnect = false,
   connectHref = "",
+  youtubeDisabledHint,
   disconnectingYT = false,
   onDisconnectYouTube,
   signingOut,
@@ -272,7 +276,20 @@ export function AccountMenu({
                   <div className="text-[11px] font-medium uppercase tracking-wide text-subtle">
                     YouTube
                   </div>
-                  {ytConnectedClean ? (
+                  {youtubeDisabledHint ? (
+                    <div className="flex gap-2">
+                      <HintButton
+                        label="Switch channel"
+                        hint={youtubeDisabledHint}
+                        className="flex-1"
+                      />
+                      <HintButton
+                        label="Disconnect"
+                        hint={youtubeDisabledHint}
+                        className="flex-1"
+                      />
+                    </div>
+                  ) : ytConnectedClean ? (
                     <div className="space-y-2">
                       <div className="flex items-center gap-2 text-xs text-muted">
                         <span className="h-2 w-2 rounded-full bg-ok" aria-hidden="true" />

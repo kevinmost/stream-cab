@@ -1,0 +1,597 @@
+{
+  "addArcadeAdmin": {
+    "body": {
+      "admin_users": [
+        {
+          "display_name": "string",
+          "is_owner": "boolean",
+          "user_sub": "string"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "archiveAllJobs": {
+    "body": {
+      "archived_count": "number"
+    },
+    "status": 200
+  },
+  "createCab": {
+    "body": {
+      "cab": {
+        "arcade_slug": "string",
+        "created_at": "string",
+        "dvr_chunk_count": "number",
+        "dvr_retention_hours": "number",
+        "dvr_span_sec": "number",
+        "id": "string",
+        "last_seen_at": "string",
+        "last_split_at": "string",
+        "name": "string",
+        "obs_connected": "boolean",
+        "recording_active": "boolean",
+        "split_supported": "boolean",
+        "updated_at": "string"
+      },
+      "cab_token": "string"
+    },
+    "status": 201
+  },
+  "createCoAdminInvite": {
+    "body": {
+      "invite": {
+        "arcade_slug": "string",
+        "code": "string",
+        "created_at": "string",
+        "created_by_sub": "string",
+        "expires_at": "string",
+        "kind": "string",
+        "label?": "string",
+        "redeemed_at": "string"
+      }
+    },
+    "status": 201
+  },
+  "deleteCab": {
+    "body": {
+      "ok": "boolean"
+    },
+    "status": 200
+  },
+  "deleteClip": {
+    "body": {
+      "ok": "boolean"
+    },
+    "status": 200
+  },
+  "deleteCoAdminInvite": {
+    "body": {
+      "ok": "boolean"
+    },
+    "status": 200
+  },
+  "deleteMember": {
+    "body": {
+      "ok": "boolean"
+    },
+    "status": 200
+  },
+  "disconnectYouTube": {
+    "body": {
+      "ok": "boolean"
+    },
+    "status": 200
+  },
+  "extractClip": {
+    "body": {
+      "clip": {
+        "arcade_slug": "string",
+        "bytes_uploaded": "number",
+        "cab_id": "string",
+        "cab_name": "string",
+        "created_at": "string",
+        "duration_sec": "number",
+        "end_time": "string",
+        "expires_at": "string",
+        "id": "string",
+        "size_bytes": "number",
+        "start_time": "string",
+        "status": "string",
+        "status_detail": "string",
+        "title": "string",
+        "updated_at": "string",
+        "user_sub": "string"
+      }
+    },
+    "status": 202
+  },
+  "getAdminOverview": {
+    "body": {
+      "admin_users": [
+        {
+          "display_name": "string",
+          "is_owner": "boolean",
+          "user_sub": "string"
+        }
+      ],
+      "arcade": {
+        "coadmin_count": "number",
+        "name": "string",
+        "slug": "string",
+        "timezone": "string",
+        "title_prefix": "string"
+      },
+      "cabs": [
+        {
+          "auto_save_disabled?": "boolean",
+          "can_delete": "boolean",
+          "daemon_version?": "string",
+          "dvr_chunk_count": "number",
+          "dvr_retention_hours": "number",
+          "dvr_span_sec": "number",
+          "game_type?": "string",
+          "id": "string",
+          "last_seen_at": "string",
+          "low_bitrate_preview?": "boolean",
+          "members": [
+            {
+              "arcade_slug": "string",
+              "cab_id": "string",
+              "created_at": "string",
+              "display_name": "string",
+              "role": "string",
+              "status": "string",
+              "updated_at": "string",
+              "user_sub": "string"
+            }
+          ],
+          "name": "string",
+          "obs_capture_source?": "string",
+          "obs_connected": "boolean",
+          "obs_sources?": [
+            "string"
+          ],
+          "obs_version?": "string",
+          "online": "boolean",
+          "recording_active": "boolean",
+          "recording_error?": "string",
+          "split_supported": "boolean"
+        }
+      ],
+      "coadmin_invites": [
+        {
+          "arcade_slug": "string",
+          "code": "string",
+          "created_at": "string",
+          "created_by_sub": "string",
+          "expires_at": "string",
+          "kind": "string",
+          "label": "string",
+          "redeemed_at": "string"
+        }
+      ],
+      "desired_daemon_version": "string",
+      "game_tag_members": [
+        {
+          "display_name": "string",
+          "game_tags?": {
+            "piu_phoenix_2": "string"
+          },
+          "user_sub": "string"
+        }
+      ],
+      "is_arcade_admin": "boolean",
+      "is_arcade_owner": "boolean",
+      "is_super_admin": "boolean",
+      "public_url": "string",
+      "recent_unmapped_tags": [
+        {
+          "cab_name": "string",
+          "game_type": "string",
+          "last_seen_at": "string",
+          "tag": "string"
+        }
+      ],
+      "server_version": "string",
+      "supported_games": [
+        {
+          "id": "string",
+          "name": "string"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "getCommand": {
+    "body": {
+      "command": {
+        "arcade_slug": "string",
+        "cab_id": "string",
+        "created_at": "string",
+        "expires_at": "string",
+        "id": "string",
+        "requested_by_sub": "string",
+        "result_json?": "string",
+        "status": "string",
+        "status_detail": "string",
+        "type": "string",
+        "updated_at": "string"
+      }
+    },
+    "status": 200
+  },
+  "getMe": {
+    "body": {
+      "arcade": {
+        "name": "string",
+        "slug": "string",
+        "timezone": "string",
+        "title_prefix": "string"
+      },
+      "authenticated": "boolean",
+      "cabs": [
+        {
+          "auto_save_disabled?": "boolean",
+          "can_admin": "boolean",
+          "display_name": "string",
+          "dvr_chunk_count": "number",
+          "dvr_retention_hours": "number",
+          "dvr_span_sec": "number",
+          "game_type?": "string",
+          "id": "string",
+          "last_seen_at": "string",
+          "low_bitrate_preview?": "boolean",
+          "membership_role": "string",
+          "membership_status": "string",
+          "name": "string",
+          "obs_capture_source?": "string",
+          "obs_connected": "boolean",
+          "obs_sources?": [
+            "string"
+          ],
+          "online": "boolean",
+          "recording_active": "boolean",
+          "recording_error?": "string",
+          "split_supported": "boolean"
+        }
+      ],
+      "clips": [
+        {
+          "arcade_slug": "string",
+          "auto_saved?": "boolean",
+          "bytes_uploaded": "number",
+          "cab_id": "string",
+          "cab_name": "string",
+          "created_at": "string",
+          "download_url?": "string",
+          "duration_sec": "number",
+          "end_time": "string",
+          "error_message?": "string",
+          "expires_at": "string",
+          "id": "string",
+          "size_bytes": "number",
+          "start_time": "string",
+          "status": "string",
+          "status_detail": "string",
+          "thumbnail_url?": "string",
+          "title": "string",
+          "updated_at": "string",
+          "user_sub": "string",
+          "video_url?": "string"
+        }
+      ],
+      "jobs": [],
+      "oauth_configured": "boolean",
+      "supported_games": [
+        {
+          "id": "string",
+          "name": "string"
+        }
+      ],
+      "user": {
+        "display_name": "string",
+        "game_tags": {
+          "piu_phoenix_2": "string"
+        },
+        "is_any_cab_admin": "boolean",
+        "is_arcade_admin": "boolean",
+        "needs_reconnect": "boolean",
+        "sub": "string",
+        "youtube_connected": "boolean"
+      }
+    },
+    "status": 200
+  },
+  "getMe signed out": {
+    "body": {
+      "arcade": {
+        "name": "string",
+        "slug": "string",
+        "timezone": "string",
+        "title_prefix": "string"
+      },
+      "authenticated": "boolean",
+      "oauth_configured": "boolean"
+    },
+    "status": 200
+  },
+  "getTimeline": {
+    "body": {
+      "annotations": [
+        {
+          "end_time": "string",
+          "players": [
+            {
+              "is_me": "boolean",
+              "label": "string",
+              "mapped": "boolean",
+              "raw_tag": "string",
+              "user_sub?": "string"
+            }
+          ],
+          "side?": "number",
+          "start_time": "string"
+        }
+      ],
+      "cab": {
+        "auto_save_disabled?": "boolean",
+        "can_admin": "boolean",
+        "display_name": "string",
+        "dvr_chunk_count": "number",
+        "dvr_retention_hours": "number",
+        "dvr_span_sec": "number",
+        "game_type?": "string",
+        "id": "string",
+        "last_seen_at": "string",
+        "low_bitrate_preview?": "boolean",
+        "membership_role": "string",
+        "membership_status": "string",
+        "name": "string",
+        "obs_capture_source?": "string",
+        "obs_connected": "boolean",
+        "obs_sources?": [
+          "string"
+        ],
+        "online": "boolean",
+        "recording_active": "boolean",
+        "recording_error?": "string",
+        "split_supported": "boolean"
+      },
+      "chunks": [
+        {
+          "duration_sec": "number",
+          "end_time": "string",
+          "filename": "string",
+          "id": "string",
+          "live?": "boolean",
+          "size_bytes": "number",
+          "sprite_cols": "number",
+          "sprite_frames": "number",
+          "sprite_interval_sec": "number",
+          "sprite_rev?": "string",
+          "sprite_rows": "number",
+          "sprite_tile_h": "number",
+          "sprite_tile_w": "number",
+          "sprite_url?": "string",
+          "start_time": "string",
+          "waveform_interval_ms?": "number",
+          "waveform_peaks?": "string"
+        }
+      ],
+      "hls_generations": [
+        {
+          "durations_ms": [
+            "number"
+          ],
+          "first_seq": "number",
+          "id": "string",
+          "start_time": "string"
+        }
+      ],
+      "hls_playlist_url": "string",
+      "songs": [
+        {
+          "end_time": "string",
+          "outcome?": "string",
+          "players": [
+            {
+              "chart": "string",
+              "is_me": "boolean",
+              "label": "string",
+              "mapped": "boolean",
+              "plate?": "string",
+              "raw_tag?": "string",
+              "result?": "string",
+              "score?": "number",
+              "side?": "number",
+              "user_sub?": "string"
+            }
+          ],
+          "start_time": "string",
+          "title": "string"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "joinCab": {
+    "body": {
+      "membership": {
+        "arcade_slug": "string",
+        "cab_id": "string",
+        "created_at": "string",
+        "display_name": "string",
+        "role": "string",
+        "status": "string",
+        "updated_at": "string",
+        "user_sub": "string"
+      }
+    },
+    "status": 200
+  },
+  "logout": {
+    "body": {
+      "ok": "boolean"
+    },
+    "status": 200
+  },
+  "removeArcadeAdmin": {
+    "body": {
+      "admin_users": [
+        {
+          "display_name": "string",
+          "is_owner": "boolean",
+          "user_sub": "string"
+        }
+      ]
+    },
+    "status": 200
+  },
+  "restartCab": {
+    "body": {
+      "command": {
+        "arcade_slug": "string",
+        "cab_id": "string",
+        "created_at": "string",
+        "expires_at": "string",
+        "id": "string",
+        "requested_by_sub": "string",
+        "status": "string",
+        "status_detail": "string",
+        "type": "string",
+        "updated_at": "string"
+      }
+    },
+    "status": 202
+  },
+  "retryJob": {
+    "body": {
+      "error": "string"
+    },
+    "status": 404
+  },
+  "rotateCabToken": {
+    "body": {
+      "cab_token": "string"
+    },
+    "status": 200
+  },
+  "setJobArchived": {
+    "body": {
+      "error": "string"
+    },
+    "status": 404
+  },
+  "setMemberGameTag": {
+    "body": {
+      "ok": "boolean",
+      "tag": "string"
+    },
+    "status": 200
+  },
+  "splitDVR": {
+    "body": {
+      "command": {
+        "arcade_slug": "string",
+        "cab_id": "string",
+        "created_at": "string",
+        "expires_at": "string",
+        "id": "string",
+        "requested_by_sub": "string",
+        "status": "string",
+        "status_detail": "string",
+        "type": "string",
+        "updated_at": "string"
+      }
+    },
+    "status": 202
+  },
+  "testCabDetection": {
+    "body": {
+      "command": {
+        "arcade_slug": "string",
+        "cab_id": "string",
+        "created_at": "string",
+        "expires_at": "string",
+        "id": "string",
+        "requested_by_sub": "string",
+        "status": "string",
+        "status_detail": "string",
+        "type": "string",
+        "updated_at": "string"
+      }
+    },
+    "status": 202
+  },
+  "updateCab": {
+    "body": {
+      "cab": {
+        "arcade_slug": "string",
+        "auto_save_disabled?": "boolean",
+        "created_at": "string",
+        "daemon_version?": "string",
+        "dvr_chunk_count": "number",
+        "dvr_retention_hours": "number",
+        "dvr_span_sec": "number",
+        "game_type?": "string",
+        "id": "string",
+        "last_seen_at": "string",
+        "last_split_at": "string",
+        "low_bitrate_preview?": "boolean",
+        "name": "string",
+        "obs_capture_source?": "string",
+        "obs_connected": "boolean",
+        "obs_sources?": [
+          "string"
+        ],
+        "obs_version?": "string",
+        "recording_active": "boolean",
+        "recording_error?": "string",
+        "split_supported": "boolean",
+        "updated_at": "string"
+      }
+    },
+    "status": 200
+  },
+  "updateMember": {
+    "body": {
+      "membership": {
+        "arcade_slug": "string",
+        "cab_id": "string",
+        "created_at": "string",
+        "display_name": "string",
+        "role": "string",
+        "status": "string",
+        "updated_at": "string",
+        "user_sub": "string"
+      }
+    },
+    "status": 200
+  },
+  "updateProfile": {
+    "body": {
+      "display_name": "string"
+    },
+    "status": 200
+  },
+  "updateSettings": {
+    "body": {
+      "arcade": {
+        "coadmin_count": "number",
+        "name": "string",
+        "slug": "string",
+        "timezone": "string",
+        "title_prefix": "string"
+      }
+    },
+    "status": 200
+  },
+  "uploadClip": {
+    "body": {
+      "error": "string",
+      "error_code": "string"
+    },
+    "status": 401
+  }
+}

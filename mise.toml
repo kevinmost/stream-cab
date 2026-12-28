@@ -32,6 +32,11 @@ description = "Run TypeScript type-check for the web UI"
 depends = ["web:install"]
 run = "pnpm --dir web run typecheck"
 
+[tasks."web:test"]
+description = "Run the web UI tests"
+depends = ["web:install"]
+run = "pnpm --dir web run test"
+
 [tasks."web:build"]
 description = "Build web UI assets into internal/webui/dist"
 depends = ["web:install"]
@@ -52,8 +57,8 @@ GOOS=windows GOARCH=amd64 go vet ./...
 """
 
 [tasks.test]
-description = "Run Go test suite with race detector"
-depends = ["web:build"]
+description = "Run the Go test suite with the race detector, and the web UI tests"
+depends = ["web:build", "web:test"]
 run = "go test -race ./..."
 
 [tasks.lint]
