@@ -33,14 +33,14 @@ func (m *DVRManager) SaveSongPreview(songStart time.Time, img image.Image) (stri
 	}
 	name := SongPreviewFilename(songStart)
 	outPath := filepath.Join(m.spritesDir, name)
-	tmpPath := outPath + ".tmp"
 
 	toEncode := downscaleBox(img, songPreviewMaxWidth, songPreviewMaxHeight)
 
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.CreateTemp(m.spritesDir, name+".*.tmp")
 	if err != nil {
 		return "", fmt.Errorf("create temp song preview: %w", err)
 	}
+	tmpPath := f.Name()
 	if err := jpeg.Encode(f, toEncode, &jpeg.Options{Quality: songPreviewQuality}); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
@@ -50,6 +50,7 @@ func (m *DVRManager) SaveSongPreview(songStart time.Time, img image.Image) (stri
 		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("close temp song preview: %w", err)
 	}
+	_ = os.Chmod(tmpPath, 0o644)
 	if err := os.Rename(tmpPath, outPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return "", fmt.Errorf("finalize song preview: %w", err)

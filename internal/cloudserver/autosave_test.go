@@ -1226,3 +1226,186 @@ func TestActiveAutoSaveClipServesPreviewThumbnail(t *testing.T) {
 		t.Fatalf("other user preview = %d, want 404/403", bobResp.StatusCode)
 	}
 }
+
+func TestAutoSaveClockSkew(t *testing.T) {
+	for _, skew := range []time.Duration{0, 43500 * time.Millisecond, -43500 * time.Millisecond} {
+		t.Run(skew.String(), func(t *testing.T) {
+			env := newAutoSaveTestEnv(t)
+			ctx := context.Background()
+			serverNow := time.Now().UTC().Truncate(time.Second)
+			linkedAt := serverNow.Add(-10 * time.Minute)
+			env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", true, linkedAt)
+
+			cabNow := serverNow.Add(skew)
+			postTL := func(songStart, songEnd time.Time, title string) int {
+				body, _ := json.Marshal(map[string]any{
+					"chunks": []map[string]any{{
+						"id":           "c1",
+						"filename":     "2026-12-29_16-00-00.mkv",
+						"start_time":   cabNow.Add(-20 * time.Minute).Format(time.RFC3339Nano),
+						"end_time":     cabNow.Format(time.RFC3339Nano),
+						"duration_sec": 1200,
+					}},
+					"songs": []map[string]any{{
+						"start_time": songStart.Format(time.RFC3339Nano),
+						"end_time":   songEnd.Format(time.RFC3339Nano),
+						"result_at":  songEnd.Format(time.RFC3339Nano),
+						"outcome":    "finished",
+						"title":      title,
+						"players":    []map[string]any{{"raw_tag": "ALICE#1234", "side": 1, "chart": "S18", "score": 950000}},
+					}},
+				})
+				req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "Bearer "+env.cabToken)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Cab-Time", cabNow.Format(time.RFC3339Nano))
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("timeline HTTP %d", resp.StatusCode)
+				}
+				clips, err := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 20)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return len(clips)
+			}
+
+			// Song ended 5s before linkedAt (in cab time): must NOT auto-save.
+			preEnd := linkedAt.Add(skew).Add(-5 * time.Second)
+			if got := postTL(preEnd.Add(-2*time.Minute), preEnd, "BeforeLink"); got != 0 {
+				t.Fatalf("skew=%v: song before link created %d clips, want 0", skew, got)
+			}
+			// Song ended 1s before cabNow (less than 3s fast settle): must NOT auto-save yet.
+			freshEnd := cabNow.Add(-1 * time.Second)
+			if got := postTL(freshEnd.Add(-2*time.Minute), freshEnd, "TooFresh"); got != 0 {
+				t.Fatalf("skew=%v: song within settle window created %d clips, want 0", skew, got)
+			}
+			// Song ended 10s before cabNow and well after linkedAt: MUST auto-save.
+			readyEnd := cabNow.Add(-10 * time.Second)
+			if got := postTL(readyEnd.Add(-2*time.Minute), readyEnd, "AfterLink"); got != 1 {
+				t.Fatalf("skew=%v: eligible song created %d clips, want 1", skew, got)
+			}
+		})
+	}
+}
+
+func TestAutoSaveRequiresFullRangeCoverage(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", true, now.Add(-30*time.Minute))
+
+	songStart := now.Add(-5 * time.Minute)
+	songEnd := now.Add(-3 * time.Minute)
+
+	// Chunks have a 30s interior hole inside the song, even though the second chunk ends after songEnd.
+	tl := cloudstore.CabTimeline{
+		CabID:      env.cab.ID,
+		ArcadeSlug: env.arcade.Slug,
+		Chunks: []cloudstore.DVRChunkMeta{
+			{ID: "c1", Filename: "2026-12-29_16-00-00.mkv", StartTime: now.Add(-10 * time.Minute), EndTime: songStart.Add(30 * time.Second)},
+			{ID: "c2", Filename: "2026-12-29_16-04-00.mkv", StartTime: songStart.Add(60 * time.Second), EndTime: now},
+		},
+		Songs: []cloudstore.DVRSongAnnotation{{
+			StartTime: songStart,
+			EndTime:   songEnd,
+			ResultAt:  songEnd,
+			Outcome:   cloudstore.SongOutcomeFinished,
+			Title:     "Hole Song",
+			Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S18", Score: 900000}},
+		}},
+	}
+	if created := env.srv.processAutoSaveSongs(ctx, env.cab, tl, now); created != 0 {
+		t.Fatalf("created = %d, want 0 when chunks have a 30s interior hole", created)
+	}
+
+	// Filling the hole enables auto-save immediately.
+	tl.Chunks = append(tl.Chunks, cloudstore.DVRChunkMeta{
+		ID: "c-mid", Filename: "2026-12-29_16-03-00.mkv", StartTime: songStart.Add(30 * time.Second), EndTime: songStart.Add(60 * time.Second),
+	})
+	if created := env.srv.processAutoSaveSongs(ctx, env.cab, tl, now); created != 1 {
+		t.Fatalf("created = %d, want 1 once hole is covered", created)
+	}
+}
+
+func TestActiveAutoSaveClampedClipPreviewLookup(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", true, now.Add(-30*time.Minute))
+
+	songStart := now.Add(-4 * time.Minute)
+	songEnd := now.Add(-2 * time.Minute)
+	clampedStart := songStart.Add(12 * time.Second)
+	if err := env.store.UpsertCabTimeline(ctx, cloudstore.CabTimeline{
+		CabID:      env.cab.ID,
+		ArcadeSlug: env.arcade.Slug,
+		Songs: []cloudstore.DVRSongAnnotation{{
+			StartTime: songStart,
+			EndTime:   songEnd,
+			Title:     "Clamped Song",
+		}},
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.CreateClip(ctx, cloudstore.Clip{
+		ID:         "auto-clamped-1",
+		ArcadeSlug: env.arcade.Slug,
+		CabID:      env.cab.ID,
+		CabName:    env.cab.Name,
+		UserSub:    "sub-alice",
+		Title:      "Clamped",
+		StartTime:  clampedStart,
+		EndTime:    songEnd.Add(3 * time.Second),
+		Status:     cloudstore.ClipStatusQueued,
+		AutoSaved:  true,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		ExpiresAt:  now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	spritesDir := t.TempDir()
+	wantBytes := []byte("preview-at-song-start")
+	if err := os.WriteFile(filepath.Join(spritesDir, fmt.Sprintf("song-preview-%d.jpg", songStart.UTC().Unix())), wantBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tCtx, cancelT := context.WithCancel(context.Background())
+	tc := tunnel.NewClient(tunnel.ClientConfig{
+		ServerURL: env.ts.URL,
+		Token:     env.cabToken,
+		Logger:    slog.New(slog.DiscardHandler),
+		Roots: map[string]tunnel.Root{
+			tunnel.RootSprites: {Dir: func() string { return spritesDir }},
+		},
+	})
+	go tc.Run(tCtx)
+	t.Cleanup(func() {
+		cancelT()
+		env.srv.CloseTunnels()
+	})
+	for deadline := time.Now().Add(5 * time.Second); !env.srv.tunnels.Connected(env.cab.ID); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for tunnel")
+		}
+	}
+
+	resp, err := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/clips/auto-clamped-1/thumbnail?preview=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(got, wantBytes) {
+		t.Fatalf("clamped preview = (%d %q), want (200 %q)", resp.StatusCode, string(got), string(wantBytes))
+	}
+}

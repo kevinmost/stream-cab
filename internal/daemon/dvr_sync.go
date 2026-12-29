@@ -203,6 +203,7 @@ func (d *Daemon) flushAnnotationsIfDue(now time.Time) {
 		}
 		if dueSettle {
 			d.forceTimelineSync = true
+			d.forceTimelineGen++
 		}
 	}
 	cooldown := gameDetectSyncCooldown
@@ -1093,6 +1094,7 @@ func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayl
 	}
 	d.mu.Lock()
 	force := d.forceTimelineSync
+	forceGen := d.forceTimelineGen
 	unchanged := !d.lastTimelineSentAt.IsZero() && sum == d.lastTimelineHash && time.Since(d.lastTimelineSentAt) < backstop
 	d.mu.Unlock()
 	if unchanged && !force {
@@ -1117,6 +1119,7 @@ func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayl
 	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set("X-Cab-Time", time.Now().UTC().Format(time.RFC3339Nano))
 
 	resp, err := d.http.Do(req)
 	if err != nil {
@@ -1135,7 +1138,9 @@ func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayl
 	d.mu.Lock()
 	d.lastTimelineHash = sum
 	d.lastTimelineSentAt = time.Now()
-	d.forceTimelineSync = false
+	if d.forceTimelineGen == forceGen {
+		d.forceTimelineSync = false
+	}
 	d.mu.Unlock()
 	if reply.HasPendingWork {
 		d.NotifyHeartbeat()

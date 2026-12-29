@@ -74,6 +74,24 @@ func latestFinalizedChunkEnd(chunks []media.DVRChunk) time.Time {
 	return latest
 }
 
+func mkvChunksCoverRange(chunks []media.DVRChunk, startTime, endTime time.Time) bool {
+	_, err := media.PlanChunksForRange(chunks, startTime, endTime, clipEndTolerance, clipEndTolerance)
+	return err == nil
+}
+
+func validateClipDuration(actualSec, requestedSec float64) error {
+	if requestedSec < 5 {
+		return nil
+	}
+	if actualSec < requestedSec-3.0 {
+		return fmt.Errorf("extracted clip is too short (got %.2fs, requested %.2fs)", actualSec, requestedSec)
+	}
+	if actualSec > requestedSec+10.0 {
+		return fmt.Errorf("extracted clip is too long (got %.2fs, requested %.2fs)", actualSec, requestedSec)
+	}
+	return nil
+}
+
 type httpStatusError struct {
 	op         string
 	statusCode int
@@ -436,24 +454,34 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 		activePath = d.resolveActiveRecordPath(ctx, st)
 	}
 
+	requestedSec := claim.EndTime.Sub(claim.StartTime).Seconds()
 	// If the requested clip end extends past the latest finalized MKV chunk into the active
 	// recording, coalesce live-edge splits across concurrent clip workers so OBS only splits once.
-	activePath, finalizedChunks := d.ensureFinalizedForClip(ctx, clipID, claim.EndTime, activePath, recordingActive)
+	activePath, finalizedChunks := d.ensureFinalizedForClip(ctx, clipID, claim.StartTime, claim.EndTime, activePath, recordingActive)
 	if ctx.Err() != nil {
 		return
 	}
 
 	latestEnd := latestFinalizedChunkEnd(finalizedChunks)
-	mkvCoversEnd := len(finalizedChunks) > 0 && !claim.EndTime.After(latestEnd.Add(clipEndTolerance))
+	mkvCovered := mkvChunksCoverRange(finalizedChunks, claim.StartTime, claim.EndTime)
 
 	var res media.DVRExtractResult
 	err = nil
-	if mkvCoversEnd {
+	if mkvCovered {
 		res, err = d.dvr.ExtractRange(ctx, activePath, claim.StartTime, claim.EndTime, claim.ClipID)
+		if err == nil {
+			if durErr := validateClipDuration(res.DurationSec, requestedSec); durErr != nil {
+				_ = os.Remove(res.Path)
+				res = media.DVRExtractResult{}
+				err = durErr
+			}
+		}
 	} else if len(finalizedChunks) == 0 {
 		err = errors.New("no finalized DVR chunks cover requested clip range")
-	} else {
+	} else if claim.EndTime.After(latestEnd.Add(clipEndTolerance)) {
 		err = fmt.Errorf("finalized DVR chunks only cover through %s (clip ends at %s)", latestEnd.UTC().Format(time.RFC3339), claim.EndTime.UTC().Format(time.RFC3339))
+	} else {
+		err = fmt.Errorf("finalized DVR chunks do not continuously cover %s–%s", claim.StartTime.UTC().Format(time.RFC3339), claim.EndTime.UTC().Format(time.RFC3339))
 	}
 
 	if err != nil && d.hls != nil {
@@ -464,8 +492,13 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 		} else {
 			d.logger.Info("Falling back to HLS segments for clip extraction", "clip_id", clipID, "mkv_err", err)
 			if hlsRes, hlsErr := d.dvr.ExtractFromHLS(ctx, segs, claim.StartTime, claim.EndTime, claim.ClipID); hlsErr == nil {
-				res = hlsRes
-				err = nil
+				if durErr := validateClipDuration(hlsRes.DurationSec, requestedSec); durErr != nil {
+					_ = os.Remove(hlsRes.Path)
+					err = fmt.Errorf("MKV extract: %v; HLS fallback: %w", err, durErr)
+				} else {
+					res = hlsRes
+					err = nil
+				}
 			} else {
 				err = fmt.Errorf("MKV extract: %v; HLS fallback: %w", err, hlsErr)
 			}
@@ -493,12 +526,15 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 	d.logger.Info("Clip ready (served via cab tunnel)", "clip_id", clipID, "size_bytes", res.SizeBytes, "duration_sec", res.DurationSec, "chunks", res.ChunkCount)
 }
 
-func (d *Daemon) ensureFinalizedForClip(ctx context.Context, clipID string, endTime time.Time, activePath string, recordingActive bool) (string, []media.DVRChunk) {
+func (d *Daemon) ensureFinalizedForClip(ctx context.Context, clipID string, startTime, endTime time.Time, activePath string, recordingActive bool) (string, []media.DVRChunk) {
 	finalizedChunks, _ := d.dvr.ListChunks(ctx, activePath)
-	covered := func(chunks []media.DVRChunk) bool {
-		return len(chunks) > 0 && !endTime.After(latestFinalizedChunkEnd(chunks).Add(clipEndTolerance))
+	needsSplit := func(chunks []media.DVRChunk) bool {
+		if mkvChunksCoverRange(chunks, startTime, endTime) {
+			return false
+		}
+		return len(chunks) == 0 || endTime.After(latestFinalizedChunkEnd(chunks).Add(clipEndTolerance))
 	}
-	if !recordingActive || d.obs == nil || covered(finalizedChunks) {
+	if !recordingActive || d.obs == nil || !needsSplit(finalizedChunks) {
 		return activePath, finalizedChunks
 	}
 
@@ -509,7 +545,7 @@ func (d *Daemon) ensureFinalizedForClip(ctx context.Context, clipID string, endT
 	recordingActive = st.Connected && st.RecordingActive
 	activePath = d.resolveActiveRecordPath(ctx, st)
 	finalizedChunks, _ = d.dvr.ListChunks(ctx, activePath)
-	if !recordingActive || covered(finalizedChunks) {
+	if !recordingActive || !needsSplit(finalizedChunks) {
 		return activePath, finalizedChunks
 	}
 
@@ -530,7 +566,7 @@ func (d *Daemon) ensureFinalizedForClip(ctx context.Context, clipID string, endT
 		}
 		activePath = d.resolveActiveRecordPath(ctx, d.obs.Status())
 		finalizedChunks, _ = d.dvr.ListChunks(ctx, activePath)
-		if covered(finalizedChunks) {
+		if !needsSplit(finalizedChunks) {
 			return activePath, finalizedChunks
 		}
 	}

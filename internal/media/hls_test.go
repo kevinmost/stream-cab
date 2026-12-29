@@ -745,13 +745,31 @@ func TestRangeCoveredLockedIntervalCoverage(t *testing.T) {
 		t.Fatal("84% coverage should be false")
 	}
 
-	// 85% coverage with a gap should be true.
+	// 85% coverage with a 15s gap should be false under tightened 1.5s/95% rule.
 	hls.segments = []HLSSegment{
 		{ID: "a", StartTime: base, DurationSec: 50},
 		{ID: "b", StartTime: base.Add(65 * time.Second), DurationSec: 35},
 	}
+	if hls.rangeCoveredLocked(base, end) {
+		t.Fatal("85% coverage with 15s gap should be false")
+	}
+
+	// 96% coverage with a 4s gap should be false (missing > 1.5s).
+	hls.segments = []HLSSegment{
+		{ID: "a", StartTime: base, DurationSec: 50},
+		{ID: "b", StartTime: base.Add(54 * time.Second), DurationSec: 46},
+	}
+	if hls.rangeCoveredLocked(base, end) {
+		t.Fatal("96% coverage with 4s gap should be false")
+	}
+
+	// 99% coverage with a 1s gap should be true (missing <= 1.5s and >= 95%).
+	hls.segments = []HLSSegment{
+		{ID: "a", StartTime: base, DurationSec: 50},
+		{ID: "b", StartTime: base.Add(51 * time.Second), DurationSec: 49},
+	}
 	if !hls.rangeCoveredLocked(base, end) {
-		t.Fatal("85% merged coverage should be true")
+		t.Fatal("99% coverage with 1s gap should be true")
 	}
 
 	// Chunk wholly past retention cutoff counts as covered (already expired).
@@ -761,13 +779,43 @@ func TestRangeCoveredLockedIntervalCoverage(t *testing.T) {
 		t.Fatal("fully expired chunk should be treated as covered")
 	}
 
-	// Chunk straddling retention cutoff measures 85% only over the unexpired tail.
+	// Chunk straddling retention cutoff measures coverage only over the unexpired tail.
 	cutoffApprox := time.Now().UTC().Add(-time.Hour)
 	hls.segments = []HLSSegment{
-		{ID: "tail", StartTime: cutoffApprox.Add(1 * time.Second), DurationSec: 18},
+		{ID: "tail", StartTime: cutoffApprox.Add(500 * time.Millisecond), DurationSec: 20},
 	}
 	if !hls.rangeCoveredLocked(cutoffApprox.Add(-80*time.Second), cutoffApprox.Add(20*time.Second)) {
 		t.Fatal("straddling chunk with unexpired tail covered should be true")
+	}
+}
+
+func TestReplaceLiveSegmentsForChunkPreservesNextChunk(t *testing.T) {
+	dir := t.TempDir()
+	dvr := NewDVRManager(dir, time.Hour, "", "", "", "", "", "", nil)
+	hls := NewHLSManager(dvr)
+	base := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+	c1 := filepath.Join(dir, "2026-12-29_16-26-25.mkv")
+	c2 := filepath.Join(dir, "2026-12-29_16-31-25.mkv")
+
+	hls.segments = []HLSSegment{
+		{ID: "l1-0", Generation: "l1", SourcePath: c1, StartTime: base, DurationSec: 4},
+		// Next chunk starts 0.5s before c1's nominal end; must be preserved.
+		{ID: "l2-0", Generation: "l2", SourcePath: c2, StartTime: base.Add(3500 * time.Millisecond), DurationSec: 4},
+		// Legacy segment with empty SourcePath and <50% overlap (0.5s of 4s); must be preserved.
+		{ID: "leg-next", Generation: "l3", StartTime: base.Add(3500 * time.Millisecond), DurationSec: 4},
+		// Legacy segment with empty SourcePath and >=50% overlap (3s of 4s); must be removed.
+		{ID: "leg-cur", Generation: "l4", StartTime: base.Add(1 * time.Second), DurationSec: 4},
+	}
+	removed := hls.replaceLiveSegmentsForChunkLocked(c1, base, base.Add(4*time.Second))
+	if removed != 2 {
+		t.Fatalf("removed = %d, want 2", removed)
+	}
+	got := map[string]bool{}
+	for _, s := range hls.segments {
+		got[s.ID] = true
+	}
+	if !got["l2-0"] || !got["leg-next"] || got["l1-0"] || got["leg-cur"] {
+		t.Fatalf("unexpected remaining segments: %+v", hls.segments)
 	}
 }
 
@@ -915,7 +963,8 @@ func TestBackfillChunksSkipsExpiredAndReplacesPartialLive(t *testing.T) {
 		t.Fatalf("expired/straddling chunks should be skipped: added=%d rem=%v", addedExp, remExp)
 	}
 
-	// 2. Partly recorded chunk: existing l* segments matching SourcePath or overlapping [start, end] must be replaced.
+	// 2. Partly recorded chunk: existing l* segments matching SourcePath (or legacy empty-SourcePath
+	// segments with >=50% overlap) are replaced; segments from another SourcePath are preserved.
 	liveChunkPath := filepath.Join(dir, "partial.mkv")
 	makeTestMKV(t, liveChunkPath)
 	otherPath := filepath.Join(dir, "other.mkv")
@@ -926,7 +975,9 @@ func TestBackfillChunksSkipsExpiredAndReplacesPartialLive(t *testing.T) {
 	hls.mergeSegmentsLocked([]HLSSegment{
 		// Matches by SourcePath (even outside [cStart, cEnd]).
 		{ID: "lpart-src", Generation: "lpart", SourcePath: liveChunkPath, InitFile: "init-lpart.mp4", MediaFile: "seg-lpart-0.m4s", StartTime: cStart.Add(-30 * time.Second), DurationSec: 2},
-		// Matches by time overlap (different SourcePath).
+		// Legacy segment with empty SourcePath and >=50% overlap; must be replaced.
+		{ID: "lpart-legacy", Generation: "lpartleg", InitFile: "init-lpartleg.mp4", MediaFile: "seg-lpartleg-0.m4s", StartTime: cStart.Add(1 * time.Second), DurationSec: 2},
+		// Different SourcePath (e.g. neighboring chunk); must survive even if overlapping [cStart, cEnd].
 		{ID: "lpart-ov", Generation: "lpart2", SourcePath: otherPath, InitFile: "init-lpart2.mp4", MediaFile: "seg-lpart2-0.m4s", StartTime: cStart.Add(2 * time.Second), DurationSec: 2},
 		// Unrelated live segment outside overlap and different source; must survive.
 		{ID: "lkeep-0", Generation: "lkeep", SourcePath: otherPath, InitFile: "init-lkeep.mp4", MediaFile: "seg-lkeep-0.m4s", StartTime: now.Add(-2 * time.Minute), DurationSec: 4},
@@ -951,11 +1002,15 @@ func TestBackfillChunksSkipsExpiredAndReplacesPartialLive(t *testing.T) {
 	if epoch1 != epoch0+1 || mseq1 <= mseq0 || dseq1 <= dseq0 {
 		t.Fatalf("expected epoch bump with strictly increasing seq: before=(%d,%d,%d) after=(%d,%d,%d)", mseq0, dseq0, epoch0, mseq1, dseq1, epoch1)
 	}
+	foundOther := false
 	foundKeep := false
 	foundBF := false
 	for _, s := range vis1 {
-		if s.ID == "lpart-src" || s.ID == "lpart-ov" {
+		if s.ID == "lpart-src" || s.ID == "lpart-legacy" {
 			t.Fatalf("partial live segment %s should have been replaced by backfill", s.ID)
+		}
+		if s.ID == "lpart-ov" {
+			foundOther = true
 		}
 		if s.ID == "lkeep-0" {
 			foundKeep = true
@@ -964,8 +1019,8 @@ func TestBackfillChunksSkipsExpiredAndReplacesPartialLive(t *testing.T) {
 			foundBF = true
 		}
 	}
-	if !foundKeep || !foundBF {
-		t.Fatalf("expected lkeep-0 and bfpartchunk1 segments, got %+v", vis1)
+	if !foundOther || !foundKeep || !foundBF {
+		t.Fatalf("expected lpart-ov, lkeep-0, and bfpartchunk1 segments, got %+v", vis1)
 	}
 }
 

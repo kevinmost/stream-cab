@@ -944,9 +944,22 @@ func (h *HLSManager) replaceLiveSegmentsForChunkLocked(inputPath string, start, 
 	for _, seg := range h.segments {
 		if strings.HasPrefix(seg.Generation, "l") {
 			sameSrc := SamePath(seg.SourcePath, inputPath)
-			segEnd := seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second)))
-			overlaps := !start.IsZero() && end.After(start) && segEnd.After(start) && seg.StartTime.Before(end)
-			if sameSrc || overlaps {
+			replaceLegacyOverlap := false
+			if seg.SourcePath == "" && !start.IsZero() && end.After(start) && seg.DurationSec > 0 {
+				segEnd := seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second)))
+				ovStart := seg.StartTime
+				if start.After(ovStart) {
+					ovStart = start
+				}
+				ovEnd := segEnd
+				if end.Before(ovEnd) {
+					ovEnd = end
+				}
+				if ovEnd.After(ovStart) && ovEnd.Sub(ovStart).Seconds() >= seg.DurationSec*0.5 {
+					replaceLegacyOverlap = true
+				}
+			}
+			if sameSrc || replaceLegacyOverlap {
 				removed++
 				continue
 			}
@@ -1019,7 +1032,8 @@ func (h *HLSManager) rangeCoveredLocked(start, end time.Time) bool {
 		}
 	}
 	covered += curE.Sub(curS).Seconds()
-	return covered >= totalDur*0.85
+	missing := totalDur - covered
+	return missing <= 1.5 && covered >= totalDur*0.95
 }
 
 // parseOBSFilenameTime parses an OBS local recording timestamp (YYYY-MM-DD_HH-MM-SS or
@@ -1571,7 +1585,7 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 	if !endTime.After(startTime) {
 		return DVRExtractResult{}, errors.New("end time must be after start time")
 	}
-	ffmpegPath, _ := m.ffmpegPaths()
+	ffmpegPath, ffprobePath := m.ffmpegPaths()
 	ffmpegBin, err := exec.LookPath(ffmpegPath)
 	if err != nil {
 		return DVRExtractResult{}, fmt.Errorf("ffmpeg not available for clip extraction: %w", err)
@@ -1581,20 +1595,41 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 		return DVRExtractResult{}, errors.New("HLS directory is not configured")
 	}
 
-	var selected []HLSSegment
+	var overlapping []HLSSegment
 	for _, seg := range segments {
+		if seg.DurationSec <= 0 {
+			continue
+		}
 		segEnd := seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second)))
 		if !segEnd.After(startTime) || !seg.StartTime.Before(endTime) {
 			continue
 		}
-		if fileNonEmpty(filepath.Join(hlsDir, seg.InitFile)) && fileNonEmpty(filepath.Join(hlsDir, seg.MediaFile)) {
-			selected = append(selected, seg)
-		}
+		overlapping = append(overlapping, seg)
 	}
-	if len(selected) == 0 {
+	if len(overlapping) == 0 {
 		return DVRExtractResult{}, errors.New("no HLS segments overlap requested time range")
 	}
+	selected, _ := dedupeOverlappingSegments(overlapping)
 	sortHLSSegments(selected)
+	deduped := make([]HLSSegment, 0, len(selected))
+	var maxEnd time.Time
+	for _, seg := range selected {
+		segEnd := seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second)))
+		if !maxEnd.IsZero() && !segEnd.After(maxEnd) {
+			continue
+		}
+		deduped = append(deduped, seg)
+		maxEnd = segEnd
+	}
+	selected = deduped
+	for _, seg := range selected {
+		if !fileNonEmpty(filepath.Join(hlsDir, seg.InitFile)) {
+			return DVRExtractResult{}, fmt.Errorf("missing HLS init file %s for segment %s", seg.InitFile, seg.ID)
+		}
+		if !fileNonEmpty(filepath.Join(hlsDir, seg.MediaFile)) {
+			return DVRExtractResult{}, fmt.Errorf("missing HLS media file %s for segment %s", seg.MediaFile, seg.ID)
+		}
+	}
 
 	trimStartSec, durationSec, err := hlsConcatTrimWindow(selected, startTime, endTime)
 	if err != nil {
@@ -1610,6 +1645,7 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 
 	// Build one temporary fMP4 per contiguous generation (init + m4s bytes), then concat with ffmpeg.
 	var genFiles []string
+	var genDurs []float64
 	defer func() {
 		for _, p := range genFiles {
 			_ = os.Remove(p)
@@ -1629,14 +1665,17 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 			_ = outF.Close()
 			return DVRExtractResult{}, fmt.Errorf("copy HLS init: %w", err)
 		}
+		var genDur float64
 		for i < len(selected) && selected[i].Generation == gen {
 			seg := selected[i]
 			if _, err := copyFileToWriter(outF, filepath.Join(hlsDir, seg.MediaFile)); err != nil {
 				_ = outF.Close()
 				return DVRExtractResult{}, fmt.Errorf("copy HLS segment %s: %w", seg.MediaFile, err)
 			}
+			genDur += seg.DurationSec
 			i++
 		}
+		genDurs = append(genDurs, genDur)
 		if err := outF.Close(); err != nil {
 			return DVRExtractResult{}, fmt.Errorf("close temp HLS part: %w", err)
 		}
@@ -1656,23 +1695,27 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 	} else {
 		listPath := filepath.Join(m.tempDir, "concat-hls-"+safeID+".txt")
 		var b strings.Builder
-		for _, p := range genFiles {
+		for idx, p := range genFiles {
 			abs, err := filepath.Abs(p)
 			if err != nil {
 				abs = p
 			}
 			escaped := strings.ReplaceAll(filepath.ToSlash(abs), "'", "'\\''")
-			b.WriteString("file '" + escaped + "'\n")
+			fmt.Fprintf(&b, "file '%s'\n", escaped)
+			if genDurs[idx] > 0 {
+				fmt.Fprintf(&b, "duration %.6f\n", genDurs[idx])
+			}
 		}
 		if err := os.WriteFile(listPath, []byte(b.String()), 0o644); err != nil {
 			return DVRExtractResult{}, fmt.Errorf("write HLS concat list: %w", err)
 		}
 		defer os.Remove(listPath)
-		baseArgs = []string{"-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath}
+		// Place -ss before -f concat so ffmpeg seeks on declared durations without a blank video lead-in.
+		baseArgs = []string{"-y", "-hide_banner", "-loglevel", "error"}
 		if trimStartSec > 0.001 {
 			baseArgs = append(baseArgs, "-ss", fmt.Sprintf("%.3f", trimStartSec))
 		}
-		baseArgs = append(baseArgs, "-t", fmt.Sprintf("%.3f", durationSec), "-map", "0:v:0", "-map", "0:a:0?")
+		baseArgs = append(baseArgs, "-f", "concat", "-safe", "0", "-i", listPath, "-t", fmt.Sprintf("%.3f", durationSec), "-map", "0:v:0", "-map", "0:a:0?")
 	}
 
 	args := append(baseArgs, "-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", tmpPath)
@@ -1693,11 +1736,22 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 		return DVRExtractResult{}, fmt.Errorf("finalize HLS clip: %w", err)
 	}
 
+	outDur := durationSec
+	if ffprobePath != "" {
+		if ffprobeBin, err := exec.LookPath(ffprobePath); err == nil {
+			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if probed, probeErr := probeDuration(probeCtx, ffprobeBin, outPath); probeErr == nil {
+				outDur = probed
+			}
+			cancel()
+		}
+	}
+
 	return DVRExtractResult{
 		Path:        outPath,
 		Filename:    filepath.Base(outPath),
 		ChunkCount:  len(selected),
-		DurationSec: durationSec,
+		DurationSec: outDur,
 		SizeBytes:   info.Size(),
 	}, nil
 }

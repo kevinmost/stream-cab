@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -139,15 +140,17 @@ func TestWriteConcatListQuoteEscaping(t *testing.T) {
 
 func TestListChunksSkipsActiveAndSortsOldestFirst(t *testing.T) {
 	dir := t.TempDir()
-	chunk1 := filepath.Join(dir, "chunk1.mkv")
-	chunk2 := filepath.Join(dir, "chunk2.mp4")
-	stale := filepath.Join(dir, "stale.mp4")
-	active := filepath.Join(dir, "active.mkv")
+	chunk1 := filepath.Join(dir, "2026-12-22_10-00-00.mkv")
+	chunk2 := filepath.Join(dir, "2026-12-22_10-05-00 (2).mp4")
+	untracked := filepath.Join(dir, "random.mkv")
+	replay := filepath.Join(dir, "Replay 2026-12-22 10-06-00.mkv")
+	stale := filepath.Join(dir, "2026-12-22_01-00-00.mp4")
+	active := filepath.Join(dir, "2026-12-22_10-10-00.mkv")
 	hidden := filepath.Join(dir, ".hidden.mkv")
 	note := filepath.Join(dir, "notes.txt")
-	empty := filepath.Join(dir, "empty.mkv")
+	empty := filepath.Join(dir, "2026-12-22_10-11-00.mkv")
 
-	for _, f := range []string{chunk1, chunk2, stale, active, hidden, note} {
+	for _, f := range []string{chunk1, chunk2, untracked, replay, stale, active, hidden, note} {
 		_ = os.WriteFile(f, []byte("data"), 0o644)
 	}
 	_ = os.WriteFile(empty, nil, 0o644)
@@ -156,6 +159,8 @@ func TestListChunksSkipsActiveAndSortsOldestFirst(t *testing.T) {
 	_ = os.Chtimes(stale, now.Add(-8*time.Hour), now.Add(-8*time.Hour))
 	_ = os.Chtimes(chunk1, now.Add(-10*time.Minute), now.Add(-10*time.Minute))
 	_ = os.Chtimes(chunk2, now.Add(-5*time.Minute), now.Add(-5*time.Minute))
+	_ = os.Chtimes(untracked, now.Add(-4*time.Minute), now.Add(-4*time.Minute))
+	_ = os.Chtimes(replay, now.Add(-3*time.Minute), now.Add(-3*time.Minute))
 	_ = os.Chtimes(active, now.Add(-1*time.Minute), now.Add(-1*time.Minute))
 
 	mgr := NewDVRManager("", 6*time.Hour, "", "", "", "", "nonexistent-ffmpeg", "nonexistent-ffprobe", nil)
@@ -165,7 +170,7 @@ func TestListChunksSkipsActiveAndSortsOldestFirst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListChunks: %v", err)
 	}
-	if len(items) != 2 || items[0].Filename != "chunk1.mkv" || items[1].Filename != "chunk2.mp4" {
+	if len(items) != 2 || items[0].Filename != "2026-12-22_10-00-00.mkv" || items[1].Filename != "2026-12-22_10-05-00 (2).mp4" {
 		t.Fatalf("unexpected chunks: %+v", items)
 	}
 	if len(items[0].ID) != 16 {
@@ -174,6 +179,21 @@ func TestListChunksSkipsActiveAndSortsOldestFirst(t *testing.T) {
 	stats := mgr.Stats(context.Background(), active)
 	if stats.ChunkCount != 2 || stats.TotalBytes != 8 {
 		t.Fatalf("unexpected stats: %+v", stats)
+	}
+
+	// Dedicated directory includes non-OBS names but still skips Replay files.
+	dedMgr := NewDVRManager(dir, 6*time.Hour, "", "", "", "", "nonexistent-ffmpeg", "nonexistent-ffprobe", nil)
+	dedItems, err := dedMgr.ListChunks(context.Background(), active)
+	if err != nil {
+		t.Fatalf("ListChunks dedicated: %v", err)
+	}
+	for _, it := range dedItems {
+		if it.Filename == "Replay 2026-12-22 10-06-00.mkv" {
+			t.Fatalf("dedicated ListChunks must exclude replay file, got %+v", dedItems)
+		}
+	}
+	if len(dedItems) != 3 {
+		t.Fatalf("dedicated ListChunks got %d items, want 3: %+v", len(dedItems), dedItems)
 	}
 }
 
@@ -228,20 +248,22 @@ func TestPruneOldChunks(t *testing.T) {
 		}
 	})
 
-	t.Run("dedicated directory prunes untracked old chunks too", func(t *testing.T) {
+	t.Run("dedicated directory prunes untracked old chunks but keeps replays", func(t *testing.T) {
 		dir := t.TempDir()
 		oldChunk := filepath.Join(dir, "old.mkv")
+		replayOld := filepath.Join(dir, "Replay 2026-12-01 13-41-55.mkv")
 		activeOld := filepath.Join(dir, "active.mkv")
 		recent := filepath.Join(dir, "recent.mkv")
 
-		for _, f := range []string{oldChunk, activeOld, recent} {
+		for _, f := range []string{oldChunk, replayOld, activeOld, recent} {
 			_ = os.WriteFile(f, []byte("video"), 0o644)
 		}
 		oldTime := time.Now().Add(-8 * time.Hour)
 		_ = os.Chtimes(oldChunk, oldTime, oldTime)
+		_ = os.Chtimes(replayOld, oldTime, oldTime)
 		_ = os.Chtimes(activeOld, oldTime, oldTime)
 
-		// Even with tiny retention, files newer than 2 minutes must never be pruned.
+		// Even with tiny retention, files newer than 2 minutes and Replay saves must never be pruned.
 		mgr := NewDVRManager(dir, 1*time.Second, "", "", "", "", "", "", nil)
 		deleted := mgr.PruneOldChunks(activeOld)
 		if deleted != 1 {
@@ -249,6 +271,9 @@ func TestPruneOldChunks(t *testing.T) {
 		}
 		if _, err := os.Stat(oldChunk); !os.IsNotExist(err) {
 			t.Fatalf("expected oldChunk deleted, stat err=%v", err)
+		}
+		if _, err := os.Stat(replayOld); err != nil {
+			t.Fatalf("expected replayOld preserved, err=%v", err)
 		}
 		if _, err := os.Stat(activeOld); err != nil {
 			t.Fatalf("expected activeOld preserved, err=%v", err)
@@ -365,6 +390,7 @@ func TestGuessActiveRecordingUsesLiveFileStat(t *testing.T) {
 	dir := t.TempDir()
 	oldFile := filepath.Join(dir, "2026-12-27_00-00-00.mkv")
 	activeFile := filepath.Join(dir, "2026-12-27_00-05-00.mkv")
+	replayFile := filepath.Join(dir, "Replay 2026-12-27 00-05-30.mkv")
 	emptyFile := filepath.Join(dir, "2026-12-27_00-06-00.mkv")
 
 	// Write non-MKV header bytes and use a failing fake ffprobe (simulating an active recording
@@ -375,12 +401,16 @@ func TestGuessActiveRecordingUsesLiveFileStat(t *testing.T) {
 	if err := os.WriteFile(activeFile, []byte("partial-active"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(replayFile, []byte("replay"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(emptyFile, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
 	_ = os.Chtimes(oldFile, now.Add(-60*time.Second), now.Add(-60*time.Second))
 	_ = os.Chtimes(activeFile, now.Add(-5*time.Second), now.Add(-5*time.Second))
+	_ = os.Chtimes(replayFile, now.Add(-1*time.Second), now.Add(-1*time.Second))
 	_ = os.Chtimes(emptyFile, now, now)
 
 	fakeFFprobe := writeFailingTool(t, "fake-ffprobe")
@@ -451,7 +481,14 @@ for arg in "$@"; do
   out="$arg"
 done
 [ -f "$list" ]
+dur_count=0
 while IFS= read -r line; do
+  case "$line" in
+    duration\ *)
+      dur_count=$((dur_count + 1))
+      continue
+      ;;
+  esac
   p=$(printf '%s\n' "$line" | sed "s/^file '//; s/'$//")
   case "$p" in
     /*) ;;
@@ -459,6 +496,7 @@ while IFS= read -r line; do
   esac
   [ -f "$p" ] || { echo "missing concat target: $p" >&2; exit 1; }
 done < "$list"
+[ "$dur_count" -eq 2 ] || { echo "expected 2 duration lines, got $dur_count" >&2; exit 1; }
 printf 'ok' > "$out"
 `
 	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
@@ -521,5 +559,36 @@ func TestSaveSongPreviewDownscalesAndOverwritesAtomically(t *testing.T) {
 	}
 	if _, err := os.Stat(outPath + ".tmp"); !os.IsNotExist(err) {
 		t.Fatalf("expected no lingering .tmp file, err=%v", err)
+	}
+}
+
+func TestSaveSongPreviewConcurrent(t *testing.T) {
+	spritesDir := filepath.Join(t.TempDir(), "sprites")
+	mgr := NewDVRManager("", 6*time.Hour, "", spritesDir, "", "", "", "", nil)
+	start := time.Date(2026, 12, 29, 21, 5, 0, 0, time.UTC)
+	img := image.NewRGBA(image.Rect(0, 0, 64, 36))
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := mgr.SaveSongPreview(start, img); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent SaveSongPreview failed: %v", err)
+	}
+	entries, err := os.ReadDir(spritesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != SongPreviewFilename(start) {
+		t.Fatalf("unexpected sprites entries: %+v", entries)
 	}
 }

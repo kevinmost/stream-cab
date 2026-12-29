@@ -240,6 +240,15 @@ func (m *DVRManager) ActiveChunk(activePath string, startTime time.Time) (DVRChu
 	}, true
 }
 
+// ChunkSlice describes the sub-range [InSec, OutSec] (in seconds from Chunk's start) to take from Chunk.
+type ChunkSlice struct {
+	Chunk  DVRChunk
+	InSec  float64
+	OutSec float64
+}
+
+const defaultChunkPlanTolerance = 2 * time.Second
+
 // GuessActiveRecording infers the actively written recording file in Dir() when OBS reports
 // RecordingActive=true but has not yet emitted a RecordFileChanged event with CurrentRecordPath
 // (e.g., immediately after daemon restart mid-recording).
@@ -252,6 +261,7 @@ func (m *DVRManager) GuessActiveRecording(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
+	tracked := m.trackedSnapshot()
 	var newestPath string
 	var newestMod time.Time
 	for _, entry := range entries {
@@ -263,6 +273,9 @@ func (m *DVRManager) GuessActiveRecording(ctx context.Context) string {
 			continue
 		}
 		fullPath := filepath.Join(dir, name)
+		if !m.isManagedChunk(name, fullPath, tracked) {
+			continue
+		}
 		f, err := os.Open(fullPath)
 		if err != nil {
 			continue
@@ -331,6 +344,7 @@ func (m *DVRManager) ListChunks(ctx context.Context, activePath string) ([]DVRCh
 	}
 
 	activeKey := normalizeTrackKey(activePath)
+	tracked := m.trackedSnapshot()
 	var cutoff time.Time
 	if retention := m.Retention(); retention > 0 {
 		cutoff = time.Now().Add(-retention)
@@ -344,15 +358,19 @@ func (m *DVRManager) ListChunks(ctx context.Context, activePath string) ([]DVRCh
 		if strings.HasPrefix(name, ".") || !isVideoExt(filepath.Ext(name)) {
 			continue
 		}
-		info, err := entry.Info()
+		fullPath := filepath.Join(dir, name)
+		if !m.isManagedChunk(name, fullPath, tracked) {
+			continue
+		}
+		if activeKey != "" && normalizeTrackKey(fullPath) == activeKey {
+			continue
+		}
+		// Use os.Stat instead of entry.Info() because Windows directory entries can report stale size/mtime right after close.
+		info, err := os.Stat(fullPath)
 		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
 			continue
 		}
 		if !cutoff.IsZero() && info.ModTime().Before(cutoff) {
-			continue
-		}
-		fullPath := filepath.Join(dir, name)
-		if activeKey != "" && normalizeTrackKey(fullPath) == activeKey {
 			continue
 		}
 		endTime := info.ModTime().UTC()
@@ -418,9 +436,147 @@ func (m *DVRManager) Stats(ctx context.Context, activePath string) DVRStats {
 	return stats
 }
 
-// SelectChunksForRange finds all chunks overlapping [startTime, endTime], clamps the requested
-// window to the covered span, and returns the trim offset from the start of selected[0] and
-// the target output duration.
+// PlanChunksForRange builds a monotonic, gap-checked sequence of chunk slices covering [startTime, endTime].
+// Leading and trailing gaps up to edgeTolerance and internal gaps up to maxGap are permitted.
+func PlanChunksForRange(chunks []DVRChunk, startTime, endTime time.Time, edgeTolerance, maxGap time.Duration) ([]ChunkSlice, error) {
+	if !endTime.After(startTime) {
+		return nil, errors.New("end time must be after start time")
+	}
+	if len(chunks) == 0 {
+		return nil, errors.New("no DVR chunks available")
+	}
+
+	sorted := make([]DVRChunk, len(chunks))
+	copy(sorted, chunks)
+	sort.Slice(sorted, func(i, j int) bool {
+		if !sorted[i].EndTime.Equal(sorted[j].EndTime) {
+			return sorted[i].EndTime.Before(sorted[j].EndTime)
+		}
+		return sorted[i].Filename < sorted[j].Filename
+	})
+
+	type chunkSpan struct {
+		chunk DVRChunk
+		start time.Time
+		end   time.Time
+		dur   float64
+	}
+	spans := make([]chunkSpan, 0, len(sorted))
+	for i, c := range sorted {
+		cs := effectiveChunkStart(sorted, i)
+		ce := c.EndTime
+		if !ce.After(cs) {
+			continue
+		}
+		spans = append(spans, chunkSpan{
+			chunk: c,
+			start: cs,
+			end:   ce,
+			dur:   ce.Sub(cs).Seconds(),
+		})
+	}
+	if len(spans) == 0 {
+		return nil, errors.New("no valid DVR chunks available")
+	}
+
+	var slices []ChunkSlice
+	cursor := startTime
+	for cursor.Before(endTime) {
+		if len(slices) > 0 && endTime.Sub(cursor) <= edgeTolerance {
+			break
+		}
+		gapLimit := maxGap
+		if len(slices) == 0 {
+			gapLimit = edgeTolerance
+		}
+
+		bestIdx := -1
+		bestNoGap := false
+		for i, sp := range spans {
+			if !sp.end.After(cursor) || sp.start.After(cursor.Add(gapLimit)) {
+				continue
+			}
+			noGap := !sp.start.After(cursor)
+			if bestIdx == -1 {
+				bestIdx = i
+				bestNoGap = noGap
+				continue
+			}
+			best := spans[bestIdx]
+			if noGap != bestNoGap {
+				if noGap {
+					bestIdx = i
+					bestNoGap = noGap
+				}
+				continue
+			}
+			if !noGap && !sp.start.Equal(best.start) {
+				if sp.start.Before(best.start) {
+					bestIdx = i
+				}
+				continue
+			}
+			if !sp.end.Equal(best.end) {
+				if sp.end.After(best.end) {
+					bestIdx = i
+				}
+				continue
+			}
+			if sp.dur != best.dur {
+				if sp.dur < best.dur {
+					bestIdx = i
+				}
+				continue
+			}
+			if sp.chunk.Filename < best.chunk.Filename {
+				bestIdx = i
+			}
+		}
+
+		if bestIdx == -1 {
+			if len(slices) == 0 {
+				return nil, fmt.Errorf("no DVR chunks cover requested start %s", startTime.UTC().Format(time.RFC3339))
+			}
+			return nil, fmt.Errorf("DVR chunks have a gap starting at %s (clip ends at %s)", cursor.UTC().Format(time.RFC3339), endTime.UTC().Format(time.RFC3339))
+		}
+
+		sp := spans[bestIdx]
+		inTime := cursor
+		if sp.start.After(inTime) {
+			inTime = sp.start
+		}
+		outTime := endTime
+		if sp.end.Before(outTime) {
+			outTime = sp.end
+		}
+		if !outTime.After(inTime) {
+			break
+		}
+		inSec := max(0, inTime.Sub(sp.start).Seconds())
+		outSec := outTime.Sub(sp.start).Seconds()
+		if sp.chunk.DurationSec > 0 && outSec > sp.chunk.DurationSec {
+			outSec = sp.chunk.DurationSec
+		}
+		if outSec <= inSec {
+			return nil, fmt.Errorf("invalid DVR chunk slice for %s", sp.chunk.Filename)
+		}
+		slices = append(slices, ChunkSlice{
+			Chunk:  sp.chunk,
+			InSec:  inSec,
+			OutSec: outSec,
+		})
+		cursor = outTime
+	}
+
+	if len(slices) == 0 {
+		return nil, errors.New("no overlapping DVR footage in requested range")
+	}
+	return slices, nil
+}
+
+// SelectChunksForRange finds chunks overlapping [startTime, endTime], clamps the requested
+// window to the covered span, and returns the planned chunks, trim offset from the start of
+// selected[0], and total planned duration.
 func (m *DVRManager) SelectChunksForRange(chunks []DVRChunk, startTime, endTime time.Time) (selected []DVRChunk, trimStartSec float64, durationSec float64, err error) {
 	if !endTime.After(startTime) {
 		return nil, 0, 0, errors.New("end time must be after start time")
@@ -441,6 +597,7 @@ func (m *DVRManager) SelectChunksForRange(chunks []DVRChunk, startTime, endTime 
 	var (
 		coveredStart time.Time
 		coveredEnd   time.Time
+		hasOverlap   bool
 	)
 	for i, c := range sorted {
 		cs := effectiveChunkStart(sorted, i)
@@ -448,9 +605,10 @@ func (m *DVRManager) SelectChunksForRange(chunks []DVRChunk, startTime, endTime 
 		if !ce.After(startTime) || !cs.Before(endTime) {
 			continue
 		}
-		if len(selected) == 0 {
+		if !hasOverlap {
 			coveredStart = cs
 			coveredEnd = ce
+			hasOverlap = true
 		} else {
 			if cs.Before(coveredStart) {
 				coveredStart = cs
@@ -459,9 +617,8 @@ func (m *DVRManager) SelectChunksForRange(chunks []DVRChunk, startTime, endTime 
 				coveredEnd = ce
 			}
 		}
-		selected = append(selected, c)
 	}
-	if len(selected) == 0 {
+	if !hasOverlap {
 		return nil, 0, 0, errors.New("no DVR chunks overlap requested time range")
 	}
 
@@ -473,15 +630,16 @@ func (m *DVRManager) SelectChunksForRange(chunks []DVRChunk, startTime, endTime 
 	if clampedEnd.After(coveredEnd) {
 		clampedEnd = coveredEnd
 	}
-	if !clampedEnd.After(clampedStart) {
-		return nil, 0, 0, errors.New("no overlapping DVR footage in requested range")
+	slices, err := PlanChunksForRange(sorted, clampedStart, clampedEnd, defaultChunkPlanTolerance, defaultChunkPlanTolerance)
+	if err != nil {
+		return nil, 0, 0, err
 	}
-
-	trimStartSec = clampedStart.Sub(coveredStart).Seconds()
-	if trimStartSec < 0 {
-		trimStartSec = 0
+	selected = make([]DVRChunk, len(slices))
+	for i, s := range slices {
+		selected[i] = s.Chunk
+		durationSec += s.OutSec - s.InSec
 	}
-	durationSec = clampedEnd.Sub(clampedStart).Seconds()
+	trimStartSec = slices[0].InSec
 	if durationSec <= 0 {
 		return nil, 0, 0, errors.New("requested clip duration must be positive")
 	}
@@ -506,10 +664,17 @@ func (m *DVRManager) ExtractRange(ctx context.Context, activePath string, startT
 	if err != nil {
 		return DVRExtractResult{}, err
 	}
-	selected, trimStartSec, durationSec, err := m.SelectChunksForRange(chunks, startTime, endTime)
+	slices, err := PlanChunksForRange(chunks, startTime, endTime, defaultChunkPlanTolerance, defaultChunkPlanTolerance)
 	if err != nil {
 		return DVRExtractResult{}, err
 	}
+	var durationSec float64
+	sliceDesc := make([]string, len(slices))
+	for i, s := range slices {
+		durationSec += s.OutSec - s.InSec
+		sliceDesc[i] = fmt.Sprintf("%s[%.3f..%.3f]", s.Chunk.Filename, s.InSec, s.OutSec)
+	}
+	m.logger.Info("Extracting clip from DVR chunks", "clip_id", safeID, "slices", sliceDesc)
 
 	if err := os.MkdirAll(m.clipsDir, 0o755); err != nil {
 		return DVRExtractResult{}, fmt.Errorf("create clips dir: %w", err)
@@ -523,31 +688,25 @@ func (m *DVRManager) ExtractRange(ctx context.Context, activePath string, startT
 	_ = os.Remove(tmpPath)
 
 	var baseArgs []string
-	if len(selected) == 1 {
+	if len(slices) == 1 {
+		s := slices[0]
 		baseArgs = []string{"-y", "-hide_banner", "-loglevel", "error"}
-		if trimStartSec > 0.001 {
-			baseArgs = append(baseArgs, "-ss", fmt.Sprintf("%.3f", trimStartSec))
+		if s.InSec > 0.001 {
+			baseArgs = append(baseArgs, "-ss", fmt.Sprintf("%.3f", s.InSec))
 		}
-		baseArgs = append(baseArgs, "-i", selected[0].Path)
-		if durationSec > 0 {
-			baseArgs = append(baseArgs, "-t", fmt.Sprintf("%.3f", durationSec))
+		baseArgs = append(baseArgs, "-i", s.Chunk.Path)
+		if dur := s.OutSec - s.InSec; dur > 0 {
+			baseArgs = append(baseArgs, "-t", fmt.Sprintf("%.3f", dur))
 		}
 		baseArgs = append(baseArgs, "-map", "0:v:0", "-map", "0:a:0?")
 	} else {
 		listPath := filepath.Join(m.tempDir, "concat-"+safeID+".txt")
-		if err := writeConcatList(listPath, selected); err != nil {
+		if err := writeConcatSliceList(listPath, slices); err != nil {
 			return DVRExtractResult{}, fmt.Errorf("write concat list: %w", err)
 		}
 		defer os.Remove(listPath)
 
-		baseArgs = []string{"-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath}
-		if trimStartSec > 0.001 {
-			baseArgs = append(baseArgs, "-ss", fmt.Sprintf("%.3f", trimStartSec))
-		}
-		if durationSec > 0 {
-			baseArgs = append(baseArgs, "-t", fmt.Sprintf("%.3f", durationSec))
-		}
-		baseArgs = append(baseArgs, "-map", "0:v:0", "-map", "0:a:0?")
+		baseArgs = []string{"-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath, "-map", "0:v:0", "-map", "0:a:0?"}
 	}
 
 	codecAttempts := [][]string{
@@ -599,7 +758,7 @@ func (m *DVRManager) ExtractRange(ctx context.Context, activePath string, startT
 	return DVRExtractResult{
 		Path:        outPath,
 		Filename:    filepath.Base(outPath),
-		ChunkCount:  len(selected),
+		ChunkCount:  len(slices),
 		DurationSec: outDur,
 		SizeBytes:   outSize,
 	}, nil
@@ -633,15 +792,7 @@ func (m *DVRManager) PruneOldChunks(activePath string) int {
 	minSafeMod := now.Add(-2 * time.Minute)
 	activeKey := normalizeTrackKey(activePath)
 
-	var trackedSnapshot map[string]bool
-	if !m.dedicatedDir {
-		m.mu.RLock()
-		trackedSnapshot = make(map[string]bool, len(m.tracked))
-		for k, v := range m.tracked {
-			trackedSnapshot[k] = v
-		}
-		m.mu.RUnlock()
-	}
+	tracked := m.trackedSnapshot()
 
 	deleted := 0
 	var removedKeys []string
@@ -653,16 +804,16 @@ func (m *DVRManager) PruneOldChunks(activePath string) int {
 		if strings.HasPrefix(name, ".") || !isVideoExt(filepath.Ext(name)) {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
 		fullPath := filepath.Join(dir, name)
 		key := normalizeTrackKey(fullPath)
 		if activeKey != "" && key == activeKey {
 			continue
 		}
-		if !m.dedicatedDir && !trackedSnapshot[key] && !isOBSRecordingChunkName(name) {
+		if !m.isManagedChunk(name, fullPath, tracked) {
+			continue
+		}
+		info, err := os.Stat(fullPath)
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		modTime := info.ModTime()
@@ -856,18 +1007,32 @@ func effectiveChunkStart(chunks []DVRChunk, idx int) time.Time {
 	return c.EndTime.Add(-5 * time.Minute)
 }
 
-func writeConcatList(listPath string, chunks []DVRChunk) error {
+func writeConcatSliceList(listPath string, slices []ChunkSlice) error {
 	var b strings.Builder
-	for _, c := range chunks {
-		abs, err := filepath.Abs(c.Path)
+	for _, s := range slices {
+		abs, err := filepath.Abs(s.Chunk.Path)
 		if err != nil {
-			abs = c.Path
+			abs = s.Chunk.Path
 		}
 		slashed := filepath.ToSlash(abs)
 		escaped := strings.ReplaceAll(slashed, "'", `'\''`)
 		fmt.Fprintf(&b, "file '%s'\n", escaped)
+		if s.InSec > 0.001 {
+			fmt.Fprintf(&b, "inpoint %.3f\n", s.InSec)
+		}
+		if s.OutSec > 0 {
+			fmt.Fprintf(&b, "outpoint %.3f\n", s.OutSec)
+		}
 	}
 	return os.WriteFile(listPath, []byte(b.String()), 0o644)
+}
+
+func writeConcatList(listPath string, chunks []DVRChunk) error {
+	slices := make([]ChunkSlice, len(chunks))
+	for i, c := range chunks {
+		slices[i] = ChunkSlice{Chunk: c}
+	}
+	return writeConcatSliceList(listPath, slices)
 }
 
 func chunkID(name string, size int64, modTime time.Time) string {
@@ -876,10 +1041,40 @@ func chunkID(name string, size int64, modTime time.Time) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-var obsTimestampChunkRe = regexp.MustCompile(`(?i)^\d{4}-\d{2}-\d{2}[ _]\d{2}-\d{2}-\d{2}\.(mkv|mp4|flv|mov|ts)$`)
+var (
+	obsTimestampChunkRe = regexp.MustCompile(`(?i)^\d{4}-\d{2}-\d{2}[ _]\d{2}-\d{2}-\d{2}(?: \(\d+\))?\.(mkv|mp4|flv|mov|ts)$`)
+	obsReplayNameRe     = regexp.MustCompile(`(?i)^replay[\s_-]`)
+)
 
 func isOBSRecordingChunkName(name string) bool {
 	return obsTimestampChunkRe.MatchString(strings.TrimSpace(name))
+}
+
+func isOBSReplayName(name string) bool {
+	return obsReplayNameRe.MatchString(strings.TrimSpace(name))
+}
+
+func (m *DVRManager) trackedSnapshot() map[string]bool {
+	if m.dedicatedDir {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	snap := make(map[string]bool, len(m.tracked))
+	for k, v := range m.tracked {
+		snap[k] = v
+	}
+	return snap
+}
+
+func (m *DVRManager) isManagedChunk(name, fullPath string, tracked map[string]bool) bool {
+	if isOBSReplayName(name) {
+		return false
+	}
+	if m.dedicatedDir {
+		return true
+	}
+	return tracked[normalizeTrackKey(fullPath)] || isOBSRecordingChunkName(name)
 }
 
 // SamePath reports whether a and b refer to the same path after trimming whitespace,

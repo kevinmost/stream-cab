@@ -3,6 +3,7 @@ package cloudserver
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -159,36 +160,24 @@ func (s *Server) rememberAutoSaveClaim(claimID string, expiresAt, now time.Time)
 	s.autoSaveClaimed[claimID] = expiresAt
 }
 
-func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, tl cloudstore.CabTimeline, now time.Time) int {
-	if cab.GameType == "" || cab.AutoSaveDisabled {
-		return 0
-	}
-	// Stamp legacy linked profiles once per process per cab even before any song is reported,
-	// so the first song that ends after launch is not lost to a later stamp.
-	needsStampPass := !s.isCabAutoSaveStamped(cab.ID)
-	if !needsStampPass && (len(tl.Songs) == 0 || (len(tl.Chunks) == 0 && len(tl.HLSGenerations) == 0)) {
-		return 0
-	}
-	now = now.UTC()
+type timeSpan struct {
+	start time.Time
+	end   time.Time
+}
 
-	var (
-		earliestChunkStart time.Time
-		latestRecordedEnd  time.Time
-	)
-	for _, ch := range tl.Chunks {
+func mergeRecordedSpans(chunks []cloudstore.DVRChunkMeta, hlsGens []cloudstore.HLSGeneration) []timeSpan {
+	raw := make([]timeSpan, 0, len(chunks)+len(hlsGens))
+	for _, ch := range chunks {
 		cs := ch.StartTime.UTC()
 		if cs.IsZero() {
 			cs = ch.EndTime.UTC()
 		}
 		ce := ch.EndTime.UTC()
-		if !cs.IsZero() && (earliestChunkStart.IsZero() || cs.Before(earliestChunkStart)) {
-			earliestChunkStart = cs
-		}
-		if !ce.IsZero() && ce.After(latestRecordedEnd) {
-			latestRecordedEnd = ce
+		if !cs.IsZero() && ce.After(cs) {
+			raw = append(raw, timeSpan{start: cs, end: ce})
 		}
 	}
-	for _, g := range tl.HLSGenerations {
+	for _, g := range hlsGens {
 		if g.StartTime.IsZero() || len(g.DurationsMs) == 0 {
 			continue
 		}
@@ -199,15 +188,73 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 			}
 		}
 		if totalMs > 0 {
-			end := g.StartTime.UTC().Add(time.Duration(totalMs) * time.Millisecond)
-			if end.After(latestRecordedEnd) {
-				latestRecordedEnd = end
-			}
+			gs := g.StartTime.UTC()
+			raw = append(raw, timeSpan{start: gs, end: gs.Add(time.Duration(totalMs) * time.Millisecond)})
 		}
 	}
+	if len(raw) == 0 {
+		return nil
+	}
+	sort.Slice(raw, func(i, j int) bool {
+		if !raw[i].start.Equal(raw[j].start) {
+			return raw[i].start.Before(raw[j].start)
+		}
+		return raw[i].end.Before(raw[j].end)
+	})
+	const mergeGap = 2 * time.Second
+	merged := []timeSpan{raw[0]}
+	for _, sp := range raw[1:] {
+		last := &merged[len(merged)-1]
+		if !sp.start.After(last.end.Add(mergeGap)) {
+			if sp.end.After(last.end) {
+				last.end = sp.end
+			}
+		} else {
+			merged = append(merged, sp)
+		}
+	}
+	return merged
+}
+
+func findCoveringSpan(spans []timeSpan, start, end time.Time, edgeTol time.Duration) (timeSpan, bool) {
+	if !end.After(start) {
+		return timeSpan{}, false
+	}
+	for _, sp := range spans {
+		if !sp.start.After(start.Add(edgeTol)) && !sp.end.Before(end.Add(-edgeTol)) {
+			return sp, true
+		}
+	}
+	return timeSpan{}, false
+}
+
+func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, tl cloudstore.CabTimeline, now time.Time) int {
+	return s.processAutoSaveSongsAt(ctx, cab, tl, now, now)
+}
+
+func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab, tl cloudstore.CabTimeline, serverNow, cabNow time.Time) int {
+	if cab.GameType == "" || cab.AutoSaveDisabled {
+		return 0
+	}
+	// Stamp legacy linked profiles once per process per cab even before any song is reported,
+	// so the first song that ends after launch is not lost to a later stamp.
+	needsStampPass := !s.isCabAutoSaveStamped(cab.ID)
+	if !needsStampPass && (len(tl.Songs) == 0 || (len(tl.Chunks) == 0 && len(tl.HLSGenerations) == 0)) {
+		return 0
+	}
+	now := serverNow.UTC()
+	if cabNow.IsZero() {
+		cabNow = now
+	} else {
+		cabNow = cabNow.UTC()
+	}
+	clockSkew := cabNow.Sub(now)
+
+	spans := mergeRecordedSpans(tl.Chunks, tl.HLSGenerations)
+	const spanEdgeTol = 2 * time.Second
 
 	candidates := make([]autoSaveSongCandidate, 0, len(tl.Songs))
-	if !latestRecordedEnd.IsZero() {
+	if len(spans) > 0 {
 		for _, song := range tl.Songs {
 			if song.Outcome == cloudstore.SongOutcomeEndedEarly {
 				continue
@@ -219,24 +266,35 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 			}
 			songStart := song.StartTime
 			songEnd := song.EndTime
-			if now.Sub(songEnd) < settle {
+			if cabNow.Sub(songEnd) < settle {
 				continue
 			}
 			targetEnd := songEnd
 			if song.TailSec == 0 {
 				targetEnd = songEnd.Add(autoSaveTailBuffer)
 			}
-			var clipEnd time.Time
-			if !latestRecordedEnd.Before(targetEnd) {
+			var (
+				clipEnd time.Time
+				span    timeSpan
+				ok      bool
+			)
+			if span, ok = findCoveringSpan(spans, songStart, targetEnd, spanEdgeTol); ok && !span.end.Before(targetEnd) {
 				clipEnd = targetEnd
-			} else if (!cab.RecordingActive || now.Sub(songEnd) >= autoSaveFallbackChunkWait) && !latestRecordedEnd.Before(song.SightedEnd()) {
-				clipEnd = latestRecordedEnd
+			} else if !cab.RecordingActive || cabNow.Sub(songEnd) >= autoSaveFallbackChunkWait {
+				if span, ok = findCoveringSpan(spans, songStart, song.SightedEnd(), spanEdgeTol); ok {
+					clipEnd = targetEnd
+					if span.end.Before(clipEnd) {
+						clipEnd = span.end
+					}
+				} else {
+					continue
+				}
 			} else {
 				continue
 			}
 			clipStart := songStart
-			if !earliestChunkStart.IsZero() && clipStart.Before(earliestChunkStart) {
-				clipStart = earliestChunkStart
+			if clipStart.Before(span.start) {
+				clipStart = span.start
 			}
 			if clipEnd.Sub(clipStart) < time.Second {
 				continue
@@ -341,7 +399,7 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 
 		for _, prof := range eligible {
 			linkedAt := prof.GameTagLinkedAt[cab.GameType]
-			if linkedAt.IsZero() || !songEnd.After(linkedAt) {
+			if linkedAt.IsZero() || !songEnd.After(linkedAt.Add(clockSkew)) {
 				continue
 			}
 			var matched *cloudstore.DVRSongPlayer

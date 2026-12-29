@@ -446,7 +446,16 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		return
 	}
 	s.invalidateCabTimelineCache(cab.ID)
-	created := s.processAutoSaveSongs(r.Context(), cab, tl, tl.UpdatedAt)
+	cabNow := tl.UpdatedAt
+	if hdr := strings.TrimSpace(r.Header.Get("X-Cab-Time")); hdr != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, hdr); err == nil {
+			parsed = parsed.UTC()
+			if diff := parsed.Sub(tl.UpdatedAt); diff >= -24*time.Hour && diff <= 24*time.Hour {
+				cabNow = parsed
+			}
+		}
+	}
+	created := s.processAutoSaveSongsAt(r.Context(), cab, tl, tl.UpdatedAt, cabNow)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(chunks), "has_pending_work": created > 0})
 }
 

@@ -2388,18 +2388,18 @@ func TestHLSSegmentsCoverRange(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "internal_gap_exactly_6s_allowed",
-			segs: []media.HLSSegment{seg(0, 4), seg(10, 4)},
+			name: "internal_gap_1_5s_allowed",
+			segs: []media.HLSSegment{seg(0, 4), {ID: "s5_5", Generation: "g1", StartTime: t0.Add(5500 * time.Millisecond), DurationSec: 4}},
 			from: t0,
-			to:   t0.Add(14 * time.Second),
+			to:   t0.Add(9500 * time.Millisecond),
 			tol:  2 * time.Second,
 			want: true,
 		},
 		{
-			name: "internal_gap_over_6s_rejected",
-			segs: []media.HLSSegment{seg(0, 4), seg(11, 4)},
+			name: "internal_gap_over_1_5s_rejected",
+			segs: []media.HLSSegment{seg(0, 4), {ID: "s5_6", Generation: "g1", StartTime: t0.Add(5600 * time.Millisecond), DurationSec: 4}},
 			from: t0,
-			to:   t0.Add(15 * time.Second),
+			to:   t0.Add(9600 * time.Millisecond),
 			tol:  2 * time.Second,
 			want: false,
 		},
@@ -2435,6 +2435,98 @@ func TestHLSSegmentsCoverRange(t *testing.T) {
 				t.Fatalf("hlsSegmentsCoverRange() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestValidateClipDuration(t *testing.T) {
+	if err := validateClipDuration(1.0, 4.0); err != nil {
+		t.Fatalf("short clip (<5s) should be skipped, got %v", err)
+	}
+	if err := validateClipDuration(97.5, 100.0); err != nil {
+		t.Fatalf("within -3s should pass, got %v", err)
+	}
+	if err := validateClipDuration(96.9, 100.0); err == nil {
+		t.Fatal("more than 3s short must fail")
+	}
+	if err := validateClipDuration(109.5, 100.0); err != nil {
+		t.Fatalf("within +10s should pass, got %v", err)
+	}
+	if err := validateClipDuration(110.5, 100.0); err == nil {
+		t.Fatal("more than 10s long must fail")
+	}
+}
+
+func TestEnsureFinalizedForClipIgnoresReplayAndSplitsOnce(t *testing.T) {
+	dvr, dvrDir, _, _ := newTestDVR(t, "")
+	now := time.Now().UTC().Truncate(time.Second)
+	// Finalized c1 covers [now-10m, now-5m]; Replay covers [now-15m, now-1m] (must be ignored).
+	writeFakeChunk(t, dvrDir, "2026-12-29_16-20-00.mkv", []byte("c1"), now.Add(-5*time.Minute))
+	writeFakeChunk(t, dvrDir, "Replay 2026-12-29 16-24-00.mkv", []byte("replay"), now.Add(-1*time.Minute))
+	active := writeFakeChunk(t, dvrDir, "2026-12-29_16-25-00.mkv", []byte("active"), now)
+
+	fakeOBS := newFakeOBS(obs.Status{
+		Connected:         true,
+		RecordingActive:   true,
+		CurrentRecordPath: active,
+	})
+	d := New(Config{
+		ServerURL: "http://example.invalid",
+		CabToken:  "tok",
+	}, fakeOBS, dvr, nil)
+	d.splitSupported = true
+
+	// Clip ends at now-2m (after c1, before Replay's mtime): must trigger exactly 1 split.
+	_, _ = d.ensureFinalizedForClip(context.Background(), "clip-1", now.Add(-4*time.Minute), now.Add(-2*time.Minute), active, true)
+	fakeOBS.mu.Lock()
+	splits := fakeOBS.splitCalls
+	fakeOBS.mu.Unlock()
+	if splits != 1 {
+		t.Fatalf("splitCalls = %d, want 1", splits)
+	}
+}
+
+func TestForceTimelineSyncPreservedDuringInflightPOST(t *testing.T) {
+	var d *Daemon
+	entered := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/daemon/v1/dvr/timeline" {
+			if r.Header.Get("X-Cab-Time") == "" {
+				t.Errorf("missing X-Cab-Time header")
+			}
+			// Simulate a new settle sync being requested while this POST is in flight.
+			d.mu.Lock()
+			d.forceTimelineSync = true
+			d.forceTimelineGen++
+			d.mu.Unlock()
+			close(entered)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	d = New(Config{
+		ServerURL:  srv.URL,
+		CabToken:   "tok",
+		HTTPClient: srv.Client(),
+	}, nil, nil, nil)
+	d.forceTimelineSync = true
+	d.forceTimelineGen = 1
+
+	t0 := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	chunks := []timelineChunkPayload{{
+		ID: "c1", Filename: "2026-12-29_12-00-00.mkv", StartTime: t0, EndTime: t0.Add(time.Minute), DurationSec: 60,
+	}}
+	if err := d.postDVRTimeline(context.Background(), chunks, nil, 0, 0, 1); err != nil {
+		t.Fatalf("postDVRTimeline: %v", err)
+	}
+	<-entered
+	d.mu.Lock()
+	stillForced := d.forceTimelineSync
+	d.mu.Unlock()
+	if !stillForced {
+		t.Fatal("forceTimelineSync was cleared despite being re-raised during in-flight POST")
 	}
 }
 

@@ -2856,7 +2856,23 @@ func (s *Server) handleClipThumbnail(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	previewName := fmt.Sprintf("song-preview-%d.jpg", clip.StartTime.UTC().Unix())
+	previewStart := clip.StartTime
+	if tl, err := s.getCabTimelineCached(r.Context(), clip.CabID); err == nil {
+		for _, song := range tl.Songs {
+			if song.StartTime.IsZero() || song.EndTime.IsZero() || song.StartTime.After(clip.EndTime) {
+				continue
+			}
+			diff := song.EndTime.Sub(clip.EndTime)
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= 10*time.Second {
+				previewStart = song.StartTime
+				break
+			}
+		}
+	}
+	previewName := fmt.Sprintf("song-preview-%d.jpg", previewStart.UTC().Unix())
 	s.serveCabFileDirect(w, r, clip.CabID, tunnel.RootSprites, previewName, "image/jpeg", "private, no-cache", "")
 }
 

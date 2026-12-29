@@ -41,7 +41,7 @@ const (
 	defaultTimelineResendBackstop = 5 * time.Minute
 	thumbBackfillBatch            = 4
 	clipEndTolerance              = 2 * time.Second
-	maxHLSInternalGap             = 6 * time.Second
+	maxHLSInternalGap             = 1500 * time.Millisecond
 	defaultProgressRetryBase      = 500 * time.Millisecond
 	maxProgressReportRetries      = 5
 	inflightWorkFilename          = "inflight-work.json"
@@ -192,6 +192,7 @@ type Daemon struct {
 	annotationsDirty     bool
 	songDirty            bool
 	forceTimelineSync    bool
+	forceTimelineGen     uint64
 	settleSyncSongStart  time.Time
 	settleSyncTimes      []time.Time
 	previewSongStart     time.Time
