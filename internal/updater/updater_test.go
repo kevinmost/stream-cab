@@ -2,7 +2,10 @@ package updater
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -456,5 +459,98 @@ func TestPendingUpdateConfirmAndRollbackLifecycle(t *testing.T) {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Fatalf("expected artifact %s removed after healthy v0.3.0", p)
 		}
+	}
+}
+
+func TestDefaultReleasePublicKeyIsValid(t *testing.T) {
+	pub := DefaultReleasePublicKey()
+	if len(pub) != ed25519.PublicKeySize {
+		t.Fatalf("DefaultReleasePublicKey len = %d, want %d", len(pub), ed25519.PublicKeySize)
+	}
+}
+
+func TestVerifyChecksumSignatureModes(t *testing.T) {
+	asset, err := releaseAssetName("stream-cab-daemon", runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		t.Skip(err.Error())
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("signed-binary-v0.2.0")
+	sum := sha256.Sum256(payload)
+	checksumBytes := []byte(hex.EncodeToString(sum[:]) + "  " + asset + "\n")
+	goodSig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, checksumBytes)) + "\n"
+	badSig := base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize)) + "\n"
+
+	cases := []struct {
+		name      string
+		sigAsset  bool
+		sigBody   string
+		require   bool
+		wantError bool
+	}{
+		{"valid_required", true, goodSig, true, false},
+		{"bad_required", true, badSig, true, true},
+		{"bad_warn_only", true, badSig, false, false},
+		{"missing_required", false, "", true, true},
+		{"missing_warn_only", false, "", false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			exePath := filepath.Join(dir, "stream-cab-daemon")
+			if err := os.WriteFile(exePath, []byte("orig"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/kevinmost/stream-cab/releases/tags/v0.2.0":
+					assets := []map[string]any{
+						{"name": asset, "browser_download_url": srv.URL + "/dl/" + asset},
+						{"name": "checksums.txt", "browser_download_url": srv.URL + "/dl/checksums.txt"},
+					}
+					if tc.sigAsset {
+						assets = append(assets, map[string]any{
+							"name":                 checksumSignatureAsset,
+							"browser_download_url": srv.URL + "/dl/" + checksumSignatureAsset,
+						})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v0.2.0", "assets": assets})
+				case "/dl/" + asset:
+					_, _ = w.Write(payload)
+				case "/dl/checksums.txt":
+					_, _ = w.Write(checksumBytes)
+				case "/dl/" + checksumSignatureAsset:
+					_, _ = w.Write([]byte(tc.sigBody))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			u := &Updater{
+				Repo:             "kevinmost/stream-cab",
+				CurrentVersion:   "v0.1.0",
+				ExecutablePath:   exePath,
+				APIBaseURL:       srv.URL,
+				HTTPClient:       srv.Client(),
+				PublicKey:        pub,
+				RequireSignature: tc.require,
+			}
+			res, err := u.UpdateToTag(context.Background(), "v0.2.0")
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("expected error, got nil (res=%+v)", res)
+				}
+				return
+			}
+			if err != nil || !res.Updated {
+				t.Fatalf("UpdateToTag = (%+v, %v), want updated without error", res, err)
+			}
+		})
 	}
 }

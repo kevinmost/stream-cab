@@ -78,13 +78,29 @@ jobs:
         env:
           CGO_ENABLED: "0"
           TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_PRIVATE_KEY}" ]; then
+            echo "RELEASE_SIGNING_PRIVATE_KEY secret is required to sign releases" >&2
+            exit 1
+          fi
           mkdir -p dist
           GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
             -o dist/stream-cab-daemon-windows-amd64.exe ./cmd/daemon
           GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
             -o dist/stream-cab-daemon-linux-amd64 ./cmd/daemon
           (cd dist && sha256sum stream-cab-* > checksums.txt)
+          KEY_FILE="$(mktemp)"
+          PUB_FILE="$(mktemp)"
+          SIG_BIN="$(mktemp)"
+          trap 'rm -f "${KEY_FILE}" "${PUB_FILE}" "${SIG_BIN}"' EXIT
+          chmod 0600 "${KEY_FILE}"
+          printf '%s\n' "${RELEASE_SIGNING_PRIVATE_KEY}" > "${KEY_FILE}"
+          openssl pkeyutl -sign -inkey "${KEY_FILE}" -rawin -in dist/checksums.txt -out "${SIG_BIN}"
+          openssl pkey -in "${KEY_FILE}" -pubout -out "${PUB_FILE}"
+          openssl pkeyutl -verify -pubin -inkey "${PUB_FILE}" -rawin -in dist/checksums.txt -sigfile "${SIG_BIN}"
+          printf '%s\n' "$(base64 -w0 "${SIG_BIN}")" > dist/checksums.txt.sig
           cat dist/checksums.txt
 
       - name: Log in to GitHub Container Registry

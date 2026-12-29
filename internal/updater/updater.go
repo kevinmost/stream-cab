@@ -2,12 +2,15 @@ package updater
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,11 +22,22 @@ import (
 )
 
 const (
-	defaultAPIBase          = "https://api.github.com"
-	defaultMaxDownloadBytes = int64(200 << 20)
-	maxReleaseJSONBytes     = int64(4 << 20)
-	rollbackBlockTTL        = 24 * time.Hour
+	defaultAPIBase                = "https://api.github.com"
+	defaultMaxDownloadBytes       = int64(200 << 20)
+	maxReleaseJSONBytes           = int64(4 << 20)
+	rollbackBlockTTL              = 24 * time.Hour
+	checksumSignatureAsset        = "checksums.txt.sig"
+	DefaultReleasePublicKeyBase64 = "fLol5z8V8AZS7OfYDPrWdNV37I0WcoUKW+vthdVb64Q="
 )
+
+// DefaultReleasePublicKey returns the compiled-in Ed25519 public key used to verify release checksums.
+func DefaultReleasePublicKey() ed25519.PublicKey {
+	raw, err := base64.StdEncoding.DecodeString(DefaultReleasePublicKeyBase64)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return nil
+	}
+	return ed25519.PublicKey(raw)
+}
 
 var (
 	validTagRe  = regexp.MustCompile(`^v[0-9A-Za-z._-]+$`)
@@ -55,7 +69,27 @@ type Updater struct {
 	GitHubToken      string // Optional, only needed for private repositories.
 	APIBaseURL       string // Overridable for tests.
 	HTTPClient       *http.Client
-	MaxDownloadBytes int64 // Defaults to 200 MiB.
+	MaxDownloadBytes int64             // Defaults to 200 MiB.
+	PublicKey        ed25519.PublicKey // Defaults to DefaultReleasePublicKey() when APIBaseURL is empty.
+	RequireSignature bool              // When false, missing/invalid signatures warn instead of blocking.
+	Logger           *slog.Logger      // Defaults to slog.Default().
+}
+
+func (u *Updater) effectivePublicKey() ed25519.PublicKey {
+	if len(u.PublicKey) > 0 {
+		return u.PublicKey
+	}
+	if u.APIBaseURL == "" {
+		return DefaultReleasePublicKey()
+	}
+	return nil
+}
+
+func (u *Updater) logger() *slog.Logger {
+	if u.Logger != nil {
+		return u.Logger
+	}
+	return slog.Default()
 }
 
 func (u *Updater) maxDownloadBytes() int64 {
@@ -171,7 +205,7 @@ func (u *Updater) applyRelease(ctx context.Context, rel githubRelease) (Result, 
 		return res, err
 	}
 
-	var binURL, checksumURL string
+	var binURL, checksumURL, sigURL string
 	for _, a := range rel.Assets {
 		dl := a.BrowserDownloadURL
 		if u.GitHubToken != "" && a.URL != "" {
@@ -183,6 +217,8 @@ func (u *Updater) applyRelease(ctx context.Context, rel githubRelease) (Result, 
 			binURL = dl
 		case "checksums.txt":
 			checksumURL = dl
+		case checksumSignatureAsset:
+			sigURL = dl
 		}
 	}
 	if binURL == "" {
@@ -192,7 +228,11 @@ func (u *Updater) applyRelease(ctx context.Context, rel githubRelease) (Result, 
 		return res, fmt.Errorf("release %s is missing checksums.txt", rel.TagName)
 	}
 	if u.APIBaseURL == "" {
-		for _, raw := range []string{binURL, checksumURL} {
+		urls := []string{binURL, checksumURL}
+		if sigURL != "" {
+			urls = append(urls, sigURL)
+		}
+		for _, raw := range urls {
 			parsed, parseErr := url.Parse(raw)
 			if parseErr != nil || !strings.EqualFold(parsed.Scheme, "https") {
 				return res, fmt.Errorf("refusing non-HTTPS release asset URL %q", raw)
@@ -203,6 +243,9 @@ func (u *Updater) applyRelease(ctx context.Context, rel githubRelease) (Result, 
 	checksumBytes, err := u.downloadBytes(ctx, checksumURL)
 	if err != nil {
 		return res, fmt.Errorf("download checksums.txt: %w", err)
+	}
+	if err := u.verifyChecksumSignature(ctx, rel.TagName, checksumBytes, sigURL); err != nil {
+		return res, err
 	}
 	expectedHash, err := parseChecksum(string(checksumBytes), assetName)
 	if err != nil {
@@ -227,6 +270,51 @@ func (u *Updater) applyRelease(ctx context.Context, rel githubRelease) (Result, 
 
 	res.Updated = true
 	return res, nil
+}
+
+func (u *Updater) verifyChecksumSignature(ctx context.Context, tag string, checksumBytes []byte, sigURL string) error {
+	pub := u.effectivePublicKey()
+	if len(pub) != ed25519.PublicKeySize {
+		return nil
+	}
+	handleFailure := func(err error, msg string) error {
+		if u.RequireSignature {
+			return err
+		}
+		u.logger().Warn(msg, "tag", tag, "err", err)
+		return nil
+	}
+	if sigURL == "" {
+		return handleFailure(
+			fmt.Errorf("release %s is missing %s", tag, checksumSignatureAsset),
+			"Release is missing checksums.txt.sig (warn-only rollout)",
+		)
+	}
+	sigRaw, err := u.downloadBytes(ctx, sigURL)
+	if err != nil {
+		return handleFailure(
+			fmt.Errorf("download %s: %w", checksumSignatureAsset, err),
+			"Release checksum signature download failed (warn-only rollout)",
+		)
+	}
+	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sigRaw)))
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		if err == nil {
+			err = fmt.Errorf("invalid signature length %d (want %d)", len(sig), ed25519.SignatureSize)
+		}
+		return handleFailure(
+			fmt.Errorf("decode %s: %w", checksumSignatureAsset, err),
+			"Release checksum signature verification failed (warn-only rollout)",
+		)
+	}
+	if !ed25519.Verify(pub, checksumBytes, sig) {
+		return handleFailure(
+			fmt.Errorf("Ed25519 signature verification failed for release %s", tag),
+			"Release checksum signature verification failed (warn-only rollout)",
+		)
+	}
+	u.logger().Info("Verified release checksum signature", "tag", tag)
+	return nil
 }
 
 func oldBinaryPath(exePath string) string     { return exePath + ".old" }

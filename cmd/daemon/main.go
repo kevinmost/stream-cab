@@ -410,6 +410,7 @@ func main() {
 				CurrentVersion: version,
 				AssetPrefix:    "stream-cab-daemon",
 				GitHubToken:    os.Getenv("GITHUB_TOKEN"),
+				Logger:         logger,
 			}
 			res, err := u.UpdateToTag(updateCtx, targetTag)
 			if err != nil {
