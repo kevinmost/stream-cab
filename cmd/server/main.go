@@ -161,10 +161,35 @@ func main() {
 		"log_level", logLevel.String(),
 	)
 
+	startExpiredPurgeLoop(ctx, st, logger)
+
 	if err := serveWithShutdown(ctx, httpSrv, httpSrv.ListenAndServe, logger, 10*time.Second, srv.CloseTunnels); err != nil {
 		logger.Error("HTTP server failed", "err", err)
 		os.Exit(1)
 	}
+}
+
+func startExpiredPurgeLoop(ctx context.Context, st cloudstore.Store, logger *slog.Logger) {
+	go func() {
+		timer := time.NewTimer(5 * time.Minute)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				purgeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				n, err := st.PurgeExpired(purgeCtx, time.Now().UTC())
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					logger.Warn("PurgeExpired failed", "err", err)
+				} else if n > 0 {
+					logger.Info("Purged expired records", "count", n)
+				}
+				timer.Reset(6 * time.Hour)
+			}
+		}
+	}()
 }
 
 func serveWithShutdown(

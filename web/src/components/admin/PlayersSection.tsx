@@ -32,10 +32,11 @@ export interface PlayersSectionProps {
   players: AdminPlayer[];
   games: GameProfile[];
   unlinkedTags: AdminUnmappedTag[];
+  isOwner: boolean;
   act: Act;
 }
 
-export function PlayersSection({ api, players, games, unlinkedTags, act }: PlayersSectionProps) {
+export function PlayersSection({ api, players, games, unlinkedTags, isOwner, act }: PlayersSectionProps) {
   const headingId = useId();
   const { confirm, dialog: confirmDialog } = useConfirmDialog();
   const contentId = useId();
@@ -96,6 +97,7 @@ export function PlayersSection({ api, players, games, unlinkedTags, act }: Playe
                 api={api}
                 player={player}
                 games={games}
+                isOwner={isOwner}
                 act={act}
                 confirm={confirm}
               />
@@ -160,10 +162,12 @@ function PlayerRow({
   api,
   player,
   games,
+  isOwner,
   act,
   confirm,
 }: RowProps & {
   games: GameProfile[];
+  isOwner: boolean;
   confirm: (options: ConfirmDialogOptions) => Promise<boolean>;
 }) {
   const [busy, run] = useBusy(act);
@@ -178,23 +182,25 @@ function PlayerRow({
   };
   const items: MenuItem[] =
     role === "admin"
-      ? [
-          {
-            label: "Remove admin role",
-            danger: true,
-            onSelect: ask(
-              {
-                title: "Remove admin role?",
-                message: `Remove ${name} as an admin of this arcade?`,
-                confirmLabel: "Remove admin",
-              },
-              () => api.removeArcadeAdmin(sub),
-            ),
-          },
-        ]
+      ? isOwner
+        ? [
+            {
+              label: "Remove admin role",
+              danger: true,
+              onSelect: ask(
+                {
+                  title: "Remove admin role?",
+                  message: `Remove ${name} as an admin of this arcade?`,
+                  confirmLabel: "Remove admin",
+                },
+                () => api.removeArcadeAdmin(sub),
+              ),
+            },
+          ]
+        : []
       : role === "player"
         ? [
-            ...(approved
+            ...(isOwner && approved
               ? [
                   {
                     label: "Make admin",
@@ -358,7 +364,7 @@ function UnlinkedTags({
   games,
   players,
   act,
-}: Omit<PlayersSectionProps, "unlinkedTags"> & { tags: AdminUnmappedTag[] }) {
+}: Omit<PlayersSectionProps, "unlinkedTags" | "isOwner"> & { tags: AdminUnmappedTag[] }) {
   const [showAll, setShowAll] = useState(false);
   const shown = showAll ? tags : tags.slice(0, UNLINKED_PREVIEW);
   return (

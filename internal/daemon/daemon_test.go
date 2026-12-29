@@ -2416,3 +2416,43 @@ func TestPostDVRTimelineSkipsUnchangedRetriesOnErrorAndResendsAfterBackstop(t *t
 		t.Fatalf("backstop expiry should resend POST, got %d", got)
 	}
 }
+
+func TestExecuteClipRejectsOverFourHours(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	clip := cloudstore.Clip{
+		ID:        "clip-too-long",
+		StartTime: t0,
+		EndTime:   t0.Add(cloudstore.MaxClipDuration + time.Second),
+		Title:     "Too Long",
+	}
+	var gotStatus, gotErr string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/daemon/v1/clips/clip-too-long/claim":
+			_ = json.NewEncoder(w).Encode(clip)
+		case "/daemon/v1/clips/clip-too-long/progress":
+			var body struct {
+				Status       string `json:"status"`
+				ErrorMessage string `json:"error_message"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotStatus = body.Status
+			gotErr = body.ErrorMessage
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	dvr, _, _, _ := newTestDVR(t, "")
+	d := New(Config{
+		ServerURL:  srv.URL,
+		CabToken:   "tok",
+		HTTPClient: srv.Client(),
+	}, nil, dvr, nil)
+	d.executeClip(context.Background(), clip)
+	if gotStatus != string(cloudstore.ClipStatusFailed) || !strings.Contains(gotErr, "4-hour") {
+		t.Fatalf("executeClip over 4h = (status=%q err=%q)", gotStatus, gotErr)
+	}
+}

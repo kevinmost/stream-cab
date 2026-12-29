@@ -583,6 +583,36 @@ func TestCachedStoreListsQueuesAndInvalidations(t *testing.T) {
 	if _, err := cs.GetArcadeProfile(ctx, "alpha", "u1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound profile after DeleteArcade, got %v", err)
 	}
+
+	// DeleteUser invalidates cached session, profile, and clips immediately.
+	if err := cs.UpsertUser(ctx, User{GoogleSub: "del-user"}); err != nil {
+		t.Fatalf("UpsertUser del-user: %v", err)
+	}
+	delTok, err := cs.CreateSession(ctx, "del-user", time.Hour)
+	if err != nil {
+		t.Fatalf("CreateSession del-user: %v", err)
+	}
+	if err := cs.CreateArcade(ctx, Arcade{Slug: "beta", Name: "Beta", OwnerSub: "owner-1"}); err != nil {
+		t.Fatalf("CreateArcade beta: %v", err)
+	}
+	if err := cs.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "beta", UserSub: "del-user", DisplayName: "Del"}); err != nil {
+		t.Fatalf("UpsertArcadeProfile del-user: %v", err)
+	}
+	if _, err := cs.GetUserBySession(ctx, delTok, time.Hour); err != nil {
+		t.Fatalf("warm session: %v", err)
+	}
+	if _, err := cs.GetArcadeProfile(ctx, "beta", "del-user"); err != nil {
+		t.Fatalf("warm profile: %v", err)
+	}
+	if _, err := cs.DeleteUser(ctx, "del-user"); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+	if _, err := cs.GetUserBySession(ctx, delTok, time.Hour); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound session after DeleteUser, got %v", err)
+	}
+	if _, err := cs.GetArcadeProfile(ctx, "beta", "del-user"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound profile after DeleteUser, got %v", err)
+	}
 }
 
 func TestCachedStoreConcurrentRace(t *testing.T) {

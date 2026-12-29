@@ -32,6 +32,9 @@ func TestAuthCodeURLWithScopes(t *testing.T) {
 	if got := u.Query().Get("prompt"); got != "consent select_account" {
 		t.Fatalf("default prompt = %q, want consent select_account", got)
 	}
+	if got := u.Query().Get("access_type"); got != "offline" {
+		t.Fatalf("default access_type = %q, want offline", got)
+	}
 
 	signInURL := cl.AuthCodeURLWithScopes("state-2", "verifier-2", ScopeSignIn, false)
 	u2, err := url.Parse(signInURL)
@@ -46,6 +49,52 @@ func TestAuthCodeURLWithScopes(t *testing.T) {
 	}
 	if got := u2.Query().Get("prompt"); got != "select_account" {
 		t.Fatalf("sign-in prompt = %q, want select_account", got)
+	}
+	if got := u2.Query().Get("access_type"); got != "" {
+		t.Fatalf("sign-in access_type = %q, want empty", got)
+	}
+
+	ytOnlyURL := cl.AuthCodeURLWithScopes("state-3", "verifier-3", ScopeYouTubeUploadOnly, true)
+	u3, err := url.Parse(ytOnlyURL)
+	if err != nil {
+		t.Fatalf("parse yt-only URL: %v", err)
+	}
+	if got := u3.Query().Get("access_type"); got != "offline" {
+		t.Fatalf("yt-only access_type = %q, want offline", got)
+	}
+}
+
+func TestRevokeToken(t *testing.T) {
+	var (
+		gotToken string
+		status   = http.StatusOK
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		gotToken = r.FormValue("token")
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+
+	cl := NewGoogleClient("cid", "csec", "https://example.test/cb")
+	cl.RevokeURL = srv.URL
+	cl.HTTPClient = srv.Client()
+
+	if err := cl.RevokeToken(context.Background(), ""); err != nil {
+		t.Fatalf("empty token revoke failed: %v", err)
+	}
+	if gotToken != "" {
+		t.Fatalf("empty token sent request with %q", gotToken)
+	}
+	if err := cl.RevokeToken(context.Background(), "ref-tok"); err != nil {
+		t.Fatalf("RevokeToken 200: %v", err)
+	}
+	if gotToken != "ref-tok" {
+		t.Fatalf("got token %q, want ref-tok", gotToken)
+	}
+	status = http.StatusBadRequest
+	if err := cl.RevokeToken(context.Background(), "bad-tok"); err == nil {
+		t.Fatal("expected error on HTTP 400 revoke")
 	}
 }
 

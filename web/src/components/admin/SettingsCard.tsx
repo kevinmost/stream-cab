@@ -19,6 +19,7 @@ export interface SettingsCardProps {
   api: ArcadeAPI;
   arcade: AdminArcadeSettings;
   invites: InviteCodeItem[];
+  isOwner: boolean;
   publicURL: string;
   act: Act;
 }
@@ -27,7 +28,7 @@ function isRedeemed(invite: InviteCodeItem): boolean {
   return Boolean(invite.redeemed_at && !invite.redeemed_at.startsWith("0001-"));
 }
 
-export function SettingsCard({ api, arcade, invites, publicURL, act }: SettingsCardProps) {
+export function SettingsCard({ api, arcade, invites, isOwner, publicURL, act }: SettingsCardProps) {
   const [open, setOpen] = useState(false);
   // Only what was typed, so that a reload does not undo it.
   const [edits, setEdits] = useState<Partial<AdminArcadeSettings>>({});
@@ -131,7 +132,8 @@ export function SettingsCard({ api, arcade, invites, publicURL, act }: SettingsC
           </button>
         </form>
 
-        <div className="space-y-3 border-t border-border/70 pt-5">
+        {isOwner ? (
+          <div className="space-y-3 border-t border-border/70 pt-5">
           <div>
             <h4 className="text-sm font-semibold text-ink">Invite an admin</h4>
             <p className="mt-0.5 text-xs text-subtle">
@@ -191,7 +193,8 @@ export function SettingsCard({ api, arcade, invites, publicURL, act }: SettingsC
                 .join(", ")}
             </p>
           ) : null}
-        </div>
+          </div>
+        ) : null}
       </div>
     </CollapsibleCard>
   );

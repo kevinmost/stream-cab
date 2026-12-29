@@ -53,6 +53,7 @@ CADDY_KEYRING="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
 CADDY_SOURCE="/etc/apt/sources.list.d/caddy-stable.list"
 CADDY_REPO="https://dl.cloudsmith.io/public/caddy/stable"
 UPGRADES_CONF="/etc/apt/apt.conf.d/52stream-cab-caddy"
+JOURNALD_CONF="/etc/systemd/journald.conf.d/stream-cab.conf"
 KEEP_RELEASES=3
 HEALTH_TIMEOUT=120
 
@@ -566,6 +567,19 @@ APT::Periodic::Unattended-Upgrade "1";
 EOF
 }
 
+configure_journald() {
+  local want="[Journal]
+MaxRetentionSec=14day
+SystemMaxUse=500M"
+  if [[ -f "${JOURNALD_CONF}" ]] && [[ "$(<"${JOURNALD_CONF}")" == "${want}" ]]; then
+    return 0
+  fi
+  install -d -m 0755 "$(dirname "${JOURNALD_CONF}")"
+  printf '%s\n' "${want}" >"${JOURNALD_CONF}"
+  chmod 0644 "${JOURNALD_CONF}"
+  systemctl restart systemd-journald || true
+}
+
 prepare_release() {
   local name
   install -d -m 0755 "${OPT_DIR}" "${RELEASES}"
@@ -678,6 +692,7 @@ run_install() {
   # 'pending' is gone here, so any backup left is an orphan.
   rm -rf "${STATE_DIR}"/backup-*
   install_caddy
+  configure_journald
   prepare_release
 
   backup_live

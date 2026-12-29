@@ -329,20 +329,24 @@ export class DemoBackend {
         case "PUT 1:settings":
           return this.updateSettings(ctx, body);
         case "POST 1:coadmin-invites":
+          if (!this.isOwner(sub)) throw new HTTPError(403, "Only the arcade owner can manage arcade admins.");
           return this.createInvite(ctx, body);
         case "DELETE 2:coadmin-invites": {
+          if (!this.isOwner(sub)) throw new HTTPError(403, "Only the arcade owner can manage arcade admins.");
           const at = store.invites.findIndex((i) => i.code === p2.toUpperCase());
           if (at < 0) throw new HTTPError(404, "Invite code not found.");
           store.invites.splice(at, 1);
           return { body: { ok: true } };
         }
         case "POST 1:admins": {
+          if (!this.isOwner(sub)) throw new HTTPError(403, "Only the arcade owner can manage arcade admins.");
           const target = str(body.user_sub);
           if (!target) throw new HTTPError(400, "user_sub is required.");
           if (target !== OWNER_SUB && !store.adminSubs.includes(target)) store.adminSubs.push(target);
           return { body: { ok: true } };
         }
         case "DELETE 2:admins":
+          if (!this.isOwner(sub)) throw new HTTPError(403, "Only the arcade owner can manage arcade admins.");
           if (p2 === OWNER_SUB) throw new HTTPError(400, "Cannot remove the arcade owner.");
           store.adminSubs = store.adminSubs.filter((s) => s !== p2);
           return { body: { ok: true } };
@@ -478,8 +482,12 @@ export class DemoBackend {
     return cab.feed ? footage.feeds[cab.feed] : undefined;
   }
 
+  private isOwner(sub: string): boolean {
+    return sub === OWNER_SUB;
+  }
+
   private isAdmin(store: DemoStore, sub: string): boolean {
-    return sub === OWNER_SUB || store.adminSubs.includes(sub);
+    return this.isOwner(sub) || store.adminSubs.includes(sub);
   }
 
   private access(store: DemoStore, sub: string): PlayerAccess {
@@ -650,6 +658,8 @@ export class DemoBackend {
     const common = { arcade: this.arcadeView(store), oauth_configured: true };
     if (store.signedOut[sub]) return { ...common, authenticated: false };
     const admin = this.isAdmin(store, sub);
+    const access = this.access(store, sub);
+    const approved = admin || access.status === "approved";
     const profile = store.profiles.find((p) => p.sub === sub);
     return {
       ...common,
@@ -659,16 +669,18 @@ export class DemoBackend {
         sub,
         display_name: this.name(store, sub),
         is_arcade_admin: admin,
-        access: this.access(store, sub),
+        access,
         youtube_connected: true,
         needs_reconnect: false,
         game_tags: { ...profile?.tags },
       },
-      cabs: store.cabs.map((c) => this.cabView(ctx, c)),
-      clips: store.clips
-        .filter((c) => c.sub === sub)
-        .sort((a, b) => b.createdAt - a.createdAt)
-        .map((c) => this.clipView(ctx, c)),
+      cabs: approved ? store.cabs.map((c) => this.cabView(ctx, c)) : [],
+      clips: approved
+        ? store.clips
+            .filter((c) => c.sub === sub)
+            .sort((a, b) => b.createdAt - a.createdAt)
+            .map((c) => this.clipView(ctx, c))
+        : [],
       jobs: [],
       ...(admin
         ? {
@@ -809,6 +821,7 @@ export class DemoBackend {
     if (Number.isNaN(start)) throw new HTTPError(400, "Invalid start_time (expected RFC3339).");
     if (Number.isNaN(end)) throw new HTTPError(400, "Invalid end_time (expected RFC3339).");
     if (end - start < 1000) throw new HTTPError(400, "Clip range must be at least 1 second long.");
+    if (end - start > 4 * 60 * 60_000) throw new HTTPError(400, "Clips can be at most 4 hours long.");
     this.requireOnline(cab, now);
     const title = str(body.title) || this.defaultTitle(store, start);
     if (/[<>]/.test(title)) throw new HTTPError(400, "Title cannot contain '<' or '>' characters.");
@@ -999,7 +1012,7 @@ export class DemoBackend {
       recent_unmapped_tags: [...unmapped.values()].sort(
         (a, b) => Date.parse(b.last_seen_at) - Date.parse(a.last_seen_at),
       ),
-      coadmin_invites: store.invites.map((i) => this.inviteView(i)),
+      coadmin_invites: this.isOwner(sub) ? store.invites.map((i) => this.inviteView(i)) : [],
     };
   }
 

@@ -127,6 +127,7 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
         players={data.players}
         games={data.supported_games}
         unlinkedTags={data.recent_unmapped_tags}
+        isOwner={data.is_arcade_owner}
         act={act}
       />
       <CabsSection
@@ -144,6 +145,7 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
         api={api}
         arcade={data.arcade}
         invites={data.coadmin_invites}
+        isOwner={data.is_arcade_owner}
         publicURL={publicURL}
         act={act}
       />

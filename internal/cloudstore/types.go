@@ -13,6 +13,7 @@ var (
 	ErrAlreadyExists  = errors.New("already exists")
 	ErrInviteInvalid  = errors.New("invite code invalid")
 	ErrLastSuperAdmin = errors.New("cannot remove the last super-admin")
+	ErrOwnsArcades    = errors.New("user still owns one or more arcades")
 )
 
 // NormalizeIDs trims, skips empties, and deduplicates opaque IDs while preserving order and case.
@@ -472,6 +473,7 @@ type Store interface {
 	// ErrNotFound if the player has no profile in the arcade.
 	UpdateArcadeProfileAccess(ctx context.Context, arcadeSlug, userSub string, update func(*PlayerAccess) error) (PlayerAccess, error)
 	ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]ArcadeProfile, error)
+	ListArcadeProfilesByUser(ctx context.Context, userSub string) ([]ArcadeProfile, error)
 	SetArcadeProfileGameTag(ctx context.Context, arcadeSlug, userSub, gameType, tag string) error
 	// EnsureArcadeProfileGameTagLinkedAt records at for gameType only if no linked-at timestamp
 	// exists yet, returning the effective stored timestamp.
@@ -487,6 +489,10 @@ type Store interface {
 	CreateSession(ctx context.Context, userSub string, ttl time.Duration) (string, error)
 	GetUserBySession(ctx context.Context, rawToken string, ttl time.Duration) (User, error)
 	DeleteSession(ctx context.Context, rawToken string) error
+	// DeleteUser removes a user's sessions, profiles, clips (returned so cabs can delete files),
+	// jobs, co-admin memberships, and non-last super-admin entry. Returns ErrOwnsArcades if the
+	// user owns any arcade or ErrLastSuperAdmin if they are the sole super-admin.
+	DeleteUser(ctx context.Context, userSub string) ([]Clip, error)
 
 	// Cabs
 	// UpsertCab creates a cab or replaces an existing one's values. It must not be used to save a
@@ -535,4 +541,7 @@ type Store interface {
 	GetCommand(ctx context.Context, cmdID string) (Command, error)
 	UpdateCommand(ctx context.Context, cmd Command) error
 	ListPendingCommandsByCab(ctx context.Context, cabID string, now time.Time) ([]Command, error)
+
+	// Maintenance
+	PurgeExpired(ctx context.Context, now time.Time) (int64, error)
 }

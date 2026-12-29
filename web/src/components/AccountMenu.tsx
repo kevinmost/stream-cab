@@ -18,6 +18,8 @@ export interface AccountMenuProps {
   onDisconnectYouTube?: () => void;
   signingOut: boolean;
   onSignOut: () => void;
+  deletingAccount?: boolean;
+  onDeleteAccount?: () => void;
 }
 
 export function AccountMenu({
@@ -34,6 +36,8 @@ export function AccountMenu({
   onDisconnectYouTube,
   signingOut,
   onSignOut,
+  deletingAccount = false,
+  onDeleteAccount,
 }: AccountMenuProps) {
   const [open, setOpen] = useState(false);
   const [editingName, setEditingName] = useState(false);
@@ -353,15 +357,25 @@ export function AccountMenu({
             ) : null}
 
             {/* Sign out */}
-            <div className="mt-2">
+            <div className="mt-2 space-y-1">
               <button
                 type="button"
-                disabled={signingOut}
+                disabled={signingOut || deletingAccount}
                 onClick={onSignOut}
                 className="flex min-h-11 w-full items-center rounded-xl px-3 text-left text-sm font-medium text-muted transition hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {signingOut ? "Signing out…" : "Sign out"}
               </button>
+              {onDeleteAccount ? (
+                <button
+                  type="button"
+                  disabled={signingOut || deletingAccount}
+                  onClick={onDeleteAccount}
+                  className="flex min-h-11 w-full items-center rounded-xl px-3 text-left text-sm font-medium text-red-300 transition hover:bg-danger/15 hover:text-red-200 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {deletingAccount ? "Deleting account…" : "Delete account"}
+                </button>
+              ) : null}
             </div>
           </div>
         </>

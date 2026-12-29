@@ -259,7 +259,7 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 		Cabs []cabView `json:"cabs"`
 	}
 	_ = json.Unmarshal(meRaw, &meData)
-	if meData.User.Sub != "sub-alice" || len(meData.Cabs) != 1 || meData.User.Access != (accessView{Status: "none"}) {
+	if meData.User.Sub != "sub-alice" || len(meData.Cabs) != 0 || meData.User.Access != (accessView{Status: "none"}) {
 		t.Fatalf("unexpected arcade/me: %s", string(meRaw))
 	}
 
@@ -1409,7 +1409,7 @@ func TestArchiveUploadJobs(t *testing.T) {
 		t.Fatalf("unarchive job-done-1 = (%d, archived=%v), want (200, false)", resp.StatusCode, unarchOut.Job.Archived)
 	}
 
-	// 3. Archive-all archives both done jobs and leaves the uploading job active.
+	// 3. Archive-all arblaze both done jobs and leaves the uploading job active.
 	resp, err = ownerCl.Post(ts.URL+"/api/arcades/arch-arc/jobs/archive-all", "application/json", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -2741,5 +2741,202 @@ func TestServerWithCachedStoreSecurityInvalidation(t *testing.T) {
 	}
 	if me.Authenticated {
 		t.Fatal("expected authenticated=false immediately after logout")
+	}
+}
+
+func TestPhase5PrivacyAccessAndLimits(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Wire /revoke tracking on a mock Google client.
+	var (
+		revokedMu sync.Mutex
+		revoked   []string
+	)
+	revokeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		revokedMu.Lock()
+		revoked = append(revoked, r.FormValue("token"))
+		revokedMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer revokeSrv.Close()
+	env.srv.google.RevokeURL = revokeSrv.URL
+	env.srv.google.HTTPClient = revokeSrv.Client()
+
+	// 1. 4-hour max clip length enforced on POST /clips.
+	env.approvePlayer(t, "sub-alice", "Alice", "", false, time.Time{})
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, LiveView: true})
+	tooLongBody, _ := json.Marshal(map[string]string{
+		"start_time": now.Add(-5 * time.Hour).Format(time.RFC3339),
+		"end_time":   now.Format(time.RFC3339),
+		"title":      "Too Long",
+	})
+	tooLongResp, err := env.aliceCl.Post(env.ts.URL+"/api/arcades/"+env.arcade.Slug+"/cabs/"+env.cab.ID+"/clips", "application/json", bytes.NewReader(tooLongBody))
+	if err != nil {
+		t.Fatalf("POST too-long clip: %v", err)
+	}
+	_ = tooLongResp.Body.Close()
+	if tooLongResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("too-long clip status = %d, want 400", tooLongResp.StatusCode)
+	}
+
+	// 2. Non-split commands are admin-only via GET /commands/{id}.
+	for _, cmd := range []cloudstore.Command{
+		{ID: "cmd-split", ArcadeSlug: env.arcade.Slug, CabID: env.cab.ID, Type: "split_now", RequestedBySub: "sub-alice", Status: cloudstore.CommandDone, CreatedAt: now, ExpiresAt: now.Add(time.Minute)},
+		{ID: "cmd-test", ArcadeSlug: env.arcade.Slug, CabID: env.cab.ID, Type: "test_detection", RequestedBySub: "sub-owner-a", Status: cloudstore.CommandDone, CreatedAt: now, ExpiresAt: now.Add(time.Minute)},
+	} {
+		if err := env.store.CreateCommand(ctx, cmd); err != nil {
+			t.Fatalf("CreateCommand %s: %v", cmd.ID, err)
+		}
+	}
+	splitResp, _ := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/commands/cmd-split")
+	_ = splitResp.Body.Close()
+	if splitResp.StatusCode != http.StatusOK {
+		t.Fatalf("alice GET split_now = %d, want 200", splitResp.StatusCode)
+	}
+	testResp, _ := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/commands/cmd-test")
+	_ = testResp.Body.Close()
+	if testResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("alice GET test_detection = %d, want 403", testResp.StatusCode)
+	}
+
+	// 3. Co-admin cannot manage admins or co-admin invites (owner only).
+	env.arcade.AdminSubs = []string{"sub-alice"}
+	if err := env.store.UpsertArcade(ctx, env.arcade); err != nil {
+		t.Fatalf("promote alice: %v", err)
+	}
+	ownerInv := cloudstore.InviteCode{Code: "CO-OWN1-1234", Kind: cloudstore.InviteArcadeCoAdmin, ArcadeSlug: env.arcade.Slug, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	if err := env.store.CreateInviteCode(ctx, ownerInv); err != nil {
+		t.Fatalf("CreateInviteCode: %v", err)
+	}
+	addResp, _ := env.aliceCl.Post(env.ts.URL+"/api/arcades/"+env.arcade.Slug+"/admin/admins", "application/json", strings.NewReader(`{"user_sub":"sub-bob"}`))
+	_ = addResp.Body.Close()
+	if addResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("co-admin add admin = %d, want 403", addResp.StatusCode)
+	}
+	rmReq, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/arcades/"+env.arcade.Slug+"/admin/admins/sub-bob", nil)
+	rmResp, _ := env.aliceCl.Do(rmReq)
+	_ = rmResp.Body.Close()
+	if rmResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("co-admin remove admin = %d, want 403", rmResp.StatusCode)
+	}
+	invResp, _ := env.aliceCl.Post(env.ts.URL+"/api/arcades/"+env.arcade.Slug+"/admin/coadmin-invites", "application/json", strings.NewReader(`{"label":"Nope"}`))
+	_ = invResp.Body.Close()
+	if invResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("co-admin create invite = %d, want 403", invResp.StatusCode)
+	}
+	delInvReq, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/arcades/"+env.arcade.Slug+"/admin/coadmin-invites/CO-OWN1-1234", nil)
+	delInvResp, _ := env.aliceCl.Do(delInvReq)
+	_ = delInvResp.Body.Close()
+	if delInvResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("co-admin delete invite = %d, want 403", delInvResp.StatusCode)
+	}
+	ovResp, _ := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/admin/overview")
+	var ov struct {
+		CoAdminInvites []json.RawMessage `json:"coadmin_invites"`
+	}
+	_ = json.NewDecoder(ovResp.Body).Decode(&ov)
+	_ = ovResp.Body.Close()
+	if len(ov.CoAdminInvites) != 0 {
+		t.Fatalf("co-admin overview leaked %d invites", len(ov.CoAdminInvites))
+	}
+
+	// Demote Alice so we can test blocked access and account deletion.
+	env.arcade.AdminSubs = nil
+	if err := env.store.UpsertArcade(ctx, env.arcade); err != nil {
+		t.Fatalf("demote alice: %v", err)
+	}
+
+	// 4. Blocked player cannot read /me cabs/clips or operate on old clips/jobs.
+	clip := cloudstore.Clip{ID: "clip-old", ArcadeSlug: env.arcade.Slug, CabID: env.cab.ID, UserSub: "sub-alice", Title: "Old", Status: cloudstore.ClipStatusReady, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	job := cloudstore.Job{ID: "job-old", ArcadeSlug: env.arcade.Slug, CabID: env.cab.ID, ClipID: "clip-old", UserSub: "sub-alice", Title: "Old", Status: cloudstore.JobStatusFailed, CreatedAt: now}
+	if err := env.store.CreateClip(ctx, clip); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.CreateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessBlocked})
+
+	meBlockedResp, _ := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/me")
+	var meBlocked struct {
+		Cabs  []json.RawMessage `json:"cabs"`
+		Clips []json.RawMessage `json:"clips"`
+		Jobs  []json.RawMessage `json:"jobs"`
+	}
+	_ = json.NewDecoder(meBlockedResp.Body).Decode(&meBlocked)
+	_ = meBlockedResp.Body.Close()
+	if len(meBlocked.Cabs) != 0 || len(meBlocked.Clips) != 0 || len(meBlocked.Jobs) != 0 {
+		t.Fatalf("blocked /me returned data: cabs=%d clips=%d jobs=%d", len(meBlocked.Cabs), len(meBlocked.Clips), len(meBlocked.Jobs))
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/clips/clip-old/video"},
+		{http.MethodGet, "/clips/clip-old/thumbnail"},
+		{http.MethodDelete, "/clips/clip-old"},
+		{http.MethodPost, "/clips/clip-old/upload"},
+		{http.MethodPost, "/jobs/job-old/retry"},
+		{http.MethodPost, "/jobs/job-old/archive"},
+		{http.MethodPost, "/jobs/archive-all"},
+	} {
+		req, _ := http.NewRequest(tc.method, env.ts.URL+"/api/arcades/"+env.arcade.Slug+tc.path, nil)
+		resp, err := env.aliceCl.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("blocked %s %s = %d, want 403", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	// 5. YouTube disconnect revokes token before clearing.
+	if err := env.store.UpdateArcadeProfileYouTubeTokens(ctx, env.arcade.Slug, "sub-alice", "yt-acc-1", "yt-ref-1", now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	discReq, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/arcades/"+env.arcade.Slug+"/youtube", nil)
+	discResp, _ := env.aliceCl.Do(discReq)
+	_ = discResp.Body.Close()
+	if discResp.StatusCode != http.StatusOK {
+		t.Fatalf("disconnect youtube = %d, want 200", discResp.StatusCode)
+	}
+	revokedMu.Lock()
+	gotRevoked := append([]string(nil), revoked...)
+	revokedMu.Unlock()
+	if len(gotRevoked) != 1 || gotRevoked[0] != "yt-ref-1" {
+		t.Fatalf("revoked tokens on disconnect = %v, want [yt-ref-1]", gotRevoked)
+	}
+
+	// 6. DELETE /api/account revokes token, deletes data, queues cab clip delete, clears session.
+	if err := env.store.UpdateArcadeProfileYouTubeTokens(ctx, env.arcade.Slug, "sub-alice", "yt-acc-2", "yt-ref-2", now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	delReq, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/account", nil)
+	delResp, _ := env.aliceCl.Do(delReq)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/account = %d, want 200", delResp.StatusCode)
+	}
+	revokedMu.Lock()
+	gotRevoked = append([]string(nil), revoked...)
+	revokedMu.Unlock()
+	if len(gotRevoked) != 2 || gotRevoked[1] != "yt-ref-2" {
+		t.Fatalf("revoked tokens after account delete = %v, want [yt-ref-1 yt-ref-2]", gotRevoked)
+	}
+	if _, err := env.store.GetUser(ctx, "sub-alice"); !errors.Is(err, cloudstore.ErrNotFound) {
+		t.Fatalf("expected user deleted, got %v", err)
+	}
+	if ids := env.srv.takeClipDeletes(env.cab.ID); len(ids) != 1 || ids[0] != "clip-old" {
+		t.Fatalf("queued clip deletes after account delete = %v, want [clip-old]", ids)
+	}
+	meAfterResp, _ := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/me")
+	var meAfter struct {
+		Authenticated bool `json:"authenticated"`
+	}
+	_ = json.NewDecoder(meAfterResp.Body).Decode(&meAfter)
+	_ = meAfterResp.Body.Close()
+	if meAfter.Authenticated {
+		t.Fatal("expected unauthenticated after DELETE /api/account")
 	}
 }

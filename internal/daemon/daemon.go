@@ -2316,6 +2316,10 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 		fail("DVR manager is not configured on this daemon.")
 		return
 	}
+	if claim.EndTime.Sub(claim.StartTime) > cloudstore.MaxClipDuration {
+		fail("Clip exceeds the 4-hour maximum length.")
+		return
+	}
 
 	_ = d.reportClipProgress(ctx, clipID, map[string]any{
 		"status":        cloudstore.ClipStatusExtracting,

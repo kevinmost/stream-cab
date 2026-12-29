@@ -292,11 +292,16 @@ func (s *Server) deleteClip(ctx context.Context, clip cloudstore.Clip) error {
 	}
 	s.forgetClipPreview(clip.CabID, clip.ID)
 	if !uploading[clip.ID] {
-		s.clipDeletesMu.Lock()
-		s.clipDeletes[clip.CabID] = append(s.clipDeletes[clip.CabID], clip.ID)
-		s.clipDeletesMu.Unlock()
+		s.queueClipDelete(clip.CabID, clip.ID)
 	}
 	return nil
+}
+
+func (s *Server) queueClipDelete(cabID, clipID string) {
+	s.forgetClipPreview(cabID, clipID)
+	s.clipDeletesMu.Lock()
+	s.clipDeletes[cabID] = append(s.clipDeletes[cabID], clipID)
+	s.clipDeletesMu.Unlock()
 }
 
 func clipPreviewCacheKey(cabID, clipID string) string {

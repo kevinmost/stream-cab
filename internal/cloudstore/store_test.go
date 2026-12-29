@@ -846,7 +846,7 @@ func TestSQLiteGameTagsAndTimelineAnnotations(t *testing.T) {
 	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{
 		ArcadeSlug:  "piu-arc",
 		UserSub:     "sub-1",
-		DisplayName: "Kevin",
+		DisplayName: "Alex",
 	}); err != nil {
 		t.Fatalf("UpsertArcadeProfile: %v", err)
 	}
@@ -861,7 +861,7 @@ func TestSQLiteGameTagsAndTimelineAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetArcadeProfile: %v", err)
 	}
-	if prof.DisplayName != "Kevin" || prof.YouTubeRefreshToken != "ref-1" || prof.GameTags["piu_phoenix_2"] != "SPARK#5258" {
+	if prof.DisplayName != "Alex" || prof.YouTubeRefreshToken != "ref-1" || prof.GameTags["piu_phoenix_2"] != "SPARK#5258" {
 		t.Fatalf("unexpected profile after SetArcadeProfileGameTag: %+v", prof)
 	}
 
@@ -870,7 +870,7 @@ func TestSQLiteGameTagsAndTimelineAnnotations(t *testing.T) {
 		t.Fatalf("SetArcadeProfileGameTag clear: %v", err)
 	}
 	prof2, err := st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
-	if err != nil || prof2.DisplayName != "Kevin" || prof2.GameTags["piu_phoenix_2"] != "" {
+	if err != nil || prof2.DisplayName != "Alex" || prof2.GameTags["piu_phoenix_2"] != "" {
 		t.Fatalf("unexpected profile after clear: %+v, err=%v", prof2, err)
 	}
 
@@ -938,7 +938,7 @@ func TestSQLiteAutoSaveStorage(t *testing.T) {
 	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{
 		ArcadeSlug:  "piu-arc",
 		UserSub:     "sub-1",
-		DisplayName: "Kevin",
+		DisplayName: "Alex",
 	}); err != nil {
 		t.Fatalf("UpsertArcadeProfile: %v", err)
 	}
@@ -957,7 +957,7 @@ func TestSQLiteAutoSaveStorage(t *testing.T) {
 	if linked1.IsZero() {
 		t.Fatalf("expected GameTagLinkedAt set on new tag, got %+v", prof)
 	}
-	if prof.DisplayName != "Kevin" || prof.GameTags["piu_phoenix_2"] != "SPARK#5258" || prof.YouTubeRefreshToken != "ref-1" {
+	if prof.DisplayName != "Alex" || prof.GameTags["piu_phoenix_2"] != "SPARK#5258" || prof.YouTubeRefreshToken != "ref-1" {
 		t.Fatalf("SetArcadeProfileGameTag clobbered existing profile fields: %+v", prof)
 	}
 
@@ -988,7 +988,7 @@ func TestSQLiteAutoSaveStorage(t *testing.T) {
 	}
 
 	// Updating display name preserves GameTagLinkedAt.
-	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "piu-arc", UserSub: "sub-1", DisplayName: "Kevin2"}); err != nil {
+	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "piu-arc", UserSub: "sub-1", DisplayName: "Alex2"}); err != nil {
 		t.Fatalf("UpsertArcadeProfile rename: %v", err)
 	}
 	prof, err = st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
@@ -1121,7 +1121,7 @@ func TestSQLiteArcadeProfileAccess(t *testing.T) {
 	if err := st.CreateArcade(ctx, Arcade{Slug: "arc", Name: "Arc", OwnerSub: "owner"}); err != nil {
 		t.Fatal(err)
 	}
-	profile := ArcadeProfile{ArcadeSlug: "arc", UserSub: "u1", DisplayName: "Kevin"}
+	profile := ArcadeProfile{ArcadeSlug: "arc", UserSub: "u1", DisplayName: "Alex"}
 	if err := st.UpsertArcadeProfile(ctx, profile); err != nil {
 		t.Fatal(err)
 	}
@@ -1165,5 +1165,177 @@ func TestSQLiteArcadeProfileAccess(t *testing.T) {
 	}
 	if _, err := st.GetArcadeProfile(ctx, "arc", "u1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("profile after deleting the arcade = %v, want ErrNotFound", err)
+	}
+}
+
+func TestSQLiteCascadeDeletesDeleteUserAndPurgeExpired(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	if err := st.UpsertUser(ctx, User{GoogleSub: "owner-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertUser(ctx, User{GoogleSub: "user-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddSuperAdmin(ctx, "owner-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateArcade(ctx, Arcade{Slug: "arc-a", Name: "Arc A", OwnerSub: "owner-1", AdminSubs: []string{"user-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCab(ctx, Cab{ID: "cab-a", ArcadeSlug: "arc-a", Name: "Cab A", DaemonTokenHash: crypto.HashToken("tok-a")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCabTimeline(ctx, CabTimeline{CabID: "cab-a", ArcadeSlug: "arc-a", UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateInviteCode(ctx, InviteCode{Code: "CO-OLD1-1111", Kind: InviteArcadeCoAdmin, ArcadeSlug: "arc-a", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateClip(ctx, Clip{ID: "clip-1", ArcadeSlug: "arc-a", CabID: "cab-a", UserSub: "user-1", Title: "C1", Status: ClipStatusReady, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateJob(ctx, Job{ID: "job-1", ArcadeSlug: "arc-a", CabID: "cab-a", ClipID: "clip-1", UserSub: "user-1", Title: "J1", Status: JobStatusDone, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateCommand(ctx, Command{ID: "cmd-1", ArcadeSlug: "arc-a", CabID: "cab-a", Type: "split_now", Status: CommandPending, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "arc-a", UserSub: "user-1", DisplayName: "U1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateArcadeProfileYouTubeTokens(ctx, "arc-a", "user-1", "yt-a", "yt-r", now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := st.CreateSession(ctx, "user-1", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ListArcadeProfilesByUser returns decrypted YouTube tokens.
+	profs, err := st.ListArcadeProfilesByUser(ctx, "user-1")
+	if err != nil || len(profs) != 1 || profs[0].YouTubeRefreshToken != "yt-r" {
+		t.Fatalf("ListArcadeProfilesByUser = (%+v, %v)", profs, err)
+	}
+
+	// DeleteUser refuses owners and sole super-admins.
+	if _, err := st.DeleteUser(ctx, "owner-1"); !errors.Is(err, ErrOwnsArcades) {
+		t.Fatalf("DeleteUser owner = %v, want ErrOwnsArcades", err)
+	}
+	if err := st.UpsertUser(ctx, User{GoogleSub: "super-only"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RemoveSuperAdmin(ctx, "owner-1"); err == nil {
+		// Added another? Not yet, so owner-1 is sole super-admin.
+		t.Fatal("expected ErrLastSuperAdmin")
+	}
+	if err := st.AddSuperAdmin(ctx, "super-only"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RemoveSuperAdmin(ctx, "owner-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteUser(ctx, "super-only"); !errors.Is(err, ErrLastSuperAdmin) {
+		t.Fatalf("DeleteUser last super-admin = %v, want ErrLastSuperAdmin", err)
+	}
+
+	// DeleteUser removes user, session, clips (returned), jobs, profile, and co-admin membership.
+	deletedClips, err := st.DeleteUser(ctx, "user-1")
+	if err != nil || len(deletedClips) != 1 || deletedClips[0].ID != "clip-1" {
+		t.Fatalf("DeleteUser user-1 = (%+v, %v)", deletedClips, err)
+	}
+	if _, err := st.GetUser(ctx, "user-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetUser after delete = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetUserBySession(ctx, tok, time.Hour); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("session after DeleteUser = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetArcadeProfile(ctx, "arc-a", "user-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("profile after DeleteUser = %v, want ErrNotFound", err)
+	}
+	arc, err := st.GetArcade(ctx, "arc-a")
+	if err != nil || containsID(arc.AdminSubs, "user-1") {
+		t.Fatalf("arcade admin_subs after DeleteUser = %+v err=%v", arc.AdminSubs, err)
+	}
+
+	// DeleteArcade cascades invites, cabs, timelines, clips, jobs, and commands.
+	if err := st.DeleteArcade(ctx, "arc-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetInviteCode(ctx, "CO-OLD1-1111"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("invite after DeleteArcade = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetCab(ctx, "cab-a"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cab after DeleteArcade = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetCommand(ctx, "cmd-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("command after DeleteArcade = %v, want ErrNotFound", err)
+	}
+
+	// DeleteCab cascades timeline, clips, jobs, commands.
+	if err := st.CreateArcade(ctx, Arcade{Slug: "arc-b", Name: "Arc B", OwnerSub: "owner-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCab(ctx, Cab{ID: "cab-b", ArcadeSlug: "arc-b", Name: "Cab B", DaemonTokenHash: crypto.HashToken("tok-b")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertCabTimeline(ctx, CabTimeline{CabID: "cab-b", ArcadeSlug: "arc-b", UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateClip(ctx, Clip{ID: "clip-b", ArcadeSlug: "arc-b", CabID: "cab-b", UserSub: "owner-1", Title: "CB", Status: ClipStatusReady, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateJob(ctx, Job{ID: "job-b", ArcadeSlug: "arc-b", CabID: "cab-b", ClipID: "clip-b", UserSub: "owner-1", Title: "JB", Status: JobStatusDone, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateCommand(ctx, Command{ID: "cmd-b", ArcadeSlug: "arc-b", CabID: "cab-b", Type: "split_now", Status: CommandPending, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteCab(ctx, "cab-b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetClip(ctx, "clip-b"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("clip after DeleteCab = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetJob(ctx, "job-b"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("job after DeleteCab = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetCommand(ctx, "cmd-b"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cmd after DeleteCab = %v, want ErrNotFound", err)
+	}
+
+	// PurgeExpired removes expired rows while keeping live rows and redeemed invites.
+	if err := st.CreateClip(ctx, Clip{ID: "clip-exp", ArcadeSlug: "arc-b", CabID: "cab-b", UserSub: "owner-1", Title: "Old", Status: ClipStatusReady, CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateClip(ctx, Clip{ID: "clip-live", ArcadeSlug: "arc-b", CabID: "cab-b", UserSub: "owner-1", Title: "Live", Status: ClipStatusReady, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordAutoSaveClaim(ctx, "claim-exp", now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateInviteCode(ctx, InviteCode{Code: "CO-EXPD-0001", Kind: InviteArcadeCoAdmin, ArcadeSlug: "arc-b", CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateInviteCode(ctx, InviteCode{Code: "CO-USED-0002", Kind: InviteArcadeCoAdmin, ArcadeSlug: "arc-b", RedeemedBySub: "owner-1", CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PurgeExpired(ctx, now)
+	if err != nil || n < 3 {
+		t.Fatalf("PurgeExpired = (%d, %v), want >= 3", n, err)
+	}
+	if _, err := st.GetClip(ctx, "clip-exp"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired clip survived purge: %v", err)
+	}
+	if _, err := st.GetClip(ctx, "clip-live"); err != nil {
+		t.Fatalf("live clip purged: %v", err)
+	}
+	if _, err := st.GetInviteCode(ctx, "CO-EXPD-0001"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired unredeemed invite survived purge: %v", err)
+	}
+	if _, err := st.GetInviteCode(ctx, "CO-USED-0002"); err != nil {
+		t.Fatalf("redeemed invite was purged: %v", err)
 	}
 }

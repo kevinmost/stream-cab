@@ -413,6 +413,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /auth/google/login", s.handleGoogleLogin)
 	s.mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
 	s.mux.HandleFunc("POST /auth/logout", s.handleLogout)
+	s.mux.HandleFunc("DELETE /api/account", s.handleDeleteAccount)
 
 	// Public unlisted directory route (single slug lookup only; no list-all endpoint).
 	s.mux.HandleFunc("GET /api/directory/{slug}", s.handleDirectoryLookup)
@@ -1986,15 +1987,6 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cabs, err := s.store.ListCabsByArcade(r.Context(), arcade.Slug)
-	if err != nil {
-		if isRequestCanceled(r, err) {
-			return
-		}
-		s.cfg.Logger.Error("ListCabsByArcade failed", "arcade", arcade.Slug, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cabs."})
-		return
-	}
 	now := time.Now().UTC()
 	isArcadeAdmin := s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub)
 	var ytConnected, needsReconnect bool
@@ -2008,19 +2000,30 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 	if isArcadeAdmin && displayName == "" {
 		displayName = s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, true)
 	}
-	cabViews := make([]cabView, 0, len(cabs))
-	for _, c := range cabs {
-		cabViews = append(cabViews, toCabView(c, now))
-	}
 
 	access := profile.Access
 	if isArcadeAdmin {
 		access = fullAccess
 	}
 
+	cabViews := []cabView{}
 	clips := []clipView{}
 	userJobs := []cloudstore.Job{}
-	if isArcadeAdmin || access.Status == cloudstore.AccessApproved || access.Status == cloudstore.AccessBlocked {
+	if isArcadeAdmin || access.Status == cloudstore.AccessApproved {
+		cabs, err := s.store.ListCabsByArcade(r.Context(), arcade.Slug)
+		if err != nil {
+			if isRequestCanceled(r, err) {
+				return
+			}
+			s.cfg.Logger.Error("ListCabsByArcade failed", "arcade", arcade.Slug, "err", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cabs."})
+			return
+		}
+		cabViews = make([]cabView, 0, len(cabs))
+		for _, c := range cabs {
+			cabViews = append(cabViews, toCabView(c, now))
+		}
+
 		rawClips, err := s.store.ListClipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, allClipsLimit)
 		if err != nil {
 			if isRequestCanceled(r, err) {
@@ -2191,6 +2194,24 @@ func (s *Server) handleUpdateArcadeProfile(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+func (s *Server) revokeYouTubeProfileTokens(ctx context.Context, p cloudstore.ArcadeProfile) {
+	if !s.oauthConfigured() {
+		return
+	}
+	tok := p.YouTubeRefreshToken
+	if tok == "" {
+		tok = p.YouTubeAccessToken
+	}
+	if tok == "" {
+		return
+	}
+	revokeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.google.RevokeToken(revokeCtx, tok); err != nil {
+		s.cfg.Logger.Warn("Failed to revoke YouTube token", "arcade", p.ArcadeSlug, "err", err)
+	}
+}
+
 func (s *Server) handleDisconnectArcadeYouTube(w http.ResponseWriter, r *http.Request) {
 	arcade, ok := s.loadArcade(w, r)
 	if !ok {
@@ -2201,11 +2222,56 @@ func (s *Server) handleDisconnectArcadeYouTube(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
 		return
 	}
+	if profile, err := s.store.GetArcadeProfile(r.Context(), arcade.Slug, u.GoogleSub); err == nil {
+		s.revokeYouTubeProfileTokens(r.Context(), profile)
+	}
 	if err := s.store.ClearArcadeProfileYouTubeTokens(r.Context(), arcade.Slug, u.GoogleSub); err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
 		s.cfg.Logger.Error("ClearArcadeProfileYouTubeTokens failed", "arcade", arcade.Slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to disconnect YouTube."})
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
+	u, authed := s.currentUser(r)
+	if !authed {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
+		return
+	}
+	if profiles, err := s.store.ListArcadeProfilesByUser(r.Context(), u.GoogleSub); err != nil {
+		s.cfg.Logger.Warn("ListArcadeProfilesByUser failed during account deletion", "err", err)
+	} else {
+		for _, p := range profiles {
+			s.revokeYouTubeProfileTokens(r.Context(), p)
+		}
+	}
+	deletedClips, err := s.store.DeleteUser(r.Context(), u.GoogleSub)
+	if errors.Is(err, cloudstore.ErrOwnsArcades) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "Delete your arcades first before deleting your account."})
+		return
+	}
+	if errors.Is(err, cloudstore.ErrLastSuperAdmin) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "Add another site admin before deleting your account."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("DeleteUser failed", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to delete account."})
+		return
+	}
+	for _, cl := range deletedClips {
+		s.queueClipDelete(cl.CabID, cl.ID)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   s.cfg.SecureCookies,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -2889,7 +2955,12 @@ func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
 		return
 	}
-	if cmd.RequestedBySub != u.GoogleSub && !s.playerAccess(r.Context(), arcade, u.GoogleSub).CanLiveView() {
+	if cmd.Type != "split_now" {
+		if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
+			return
+		}
+	} else if cmd.RequestedBySub != u.GoogleSub && !s.playerAccess(r.Context(), arcade, u.GoogleSub).CanLiveView() {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "You do not have access to this command."})
 		return
 	}
@@ -2967,6 +3038,10 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 	}
 	if end.Sub(start) < time.Second {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Clip range must be at least 1 second long."})
+		return
+	}
+	if end.Sub(start) > cloudstore.MaxClipDuration {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Clips can be at most 4 hours long."})
 		return
 	}
 
@@ -3049,6 +3124,17 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"clip": clip})
 }
 
+func (s *Server) approvedAccessError(ctx context.Context, arcade cloudstore.Arcade, userSub string) string {
+	access := s.playerAccess(ctx, arcade, userSub)
+	if access.Status == cloudstore.AccessApproved {
+		return ""
+	}
+	if access.Status == cloudstore.AccessBlocked {
+		return "This arcade has blocked your access."
+	}
+	return "Arcade access is required."
+}
+
 func (s *Server) authorizeClipRead(w http.ResponseWriter, r *http.Request) (cloudstore.Clip, bool) {
 	arcade, ok := s.loadArcade(w, r)
 	if !ok {
@@ -3063,6 +3149,10 @@ func (s *Server) authorizeClipRead(w http.ResponseWriter, r *http.Request) (clou
 	now := time.Now().UTC()
 	if err != nil || clip.UserSub != u.GoogleSub || clip.ArcadeSlug != arcade.Slug || clip.Status != cloudstore.ClipStatusReady || !now.Before(clip.ExpiresAt) || !isValidSegmentID(clip.ID) {
 		http.NotFound(w, r)
+		return cloudstore.Clip{}, false
+	}
+	if msg := s.approvedAccessError(r.Context(), arcade, u.GoogleSub); msg != "" {
+		http.Error(w, msg, http.StatusForbidden)
 		return cloudstore.Clip{}, false
 	}
 	return clip, true
@@ -3107,6 +3197,10 @@ func (s *Server) handleDeleteClip(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
 		return
 	}
+	if msg := s.approvedAccessError(r.Context(), arcade, u.GoogleSub); msg != "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": msg})
+		return
+	}
 	if err := s.deleteClip(r.Context(), clip); err != nil {
 		if errors.Is(err, cloudstore.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
@@ -3132,6 +3226,10 @@ func (s *Server) handleUploadClip(w http.ResponseWriter, r *http.Request) {
 	clip, err := s.store.GetClip(r.Context(), r.PathValue("clipId"))
 	if err != nil || clip.UserSub != u.GoogleSub || clip.ArcadeSlug != arcade.Slug {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
+		return
+	}
+	if msg := s.approvedAccessError(r.Context(), arcade, u.GoogleSub); msg != "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": msg})
 		return
 	}
 	now := time.Now().UTC()
@@ -3229,6 +3327,10 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Upload job not found."})
 		return
 	}
+	if msg := s.approvedAccessError(r.Context(), arcade, u.GoogleSub); msg != "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": msg})
+		return
+	}
 	now := time.Now().UTC()
 	isStaleUploading := job.Status == cloudstore.JobStatusUploading && !job.UpdatedAt.IsZero() && now.Sub(job.UpdatedAt) > staleUploadRetryAfter
 	if job.Status != cloudstore.JobStatusFailed && !isStaleUploading {
@@ -3284,6 +3386,10 @@ func (s *Server) handleSetJobArchived(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Upload job not found."})
 		return
 	}
+	if msg := s.approvedAccessError(r.Context(), arcade, u.GoogleSub); msg != "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": msg})
+		return
+	}
 	var req struct {
 		Archived *bool `json:"archived"`
 	}
@@ -3315,6 +3421,10 @@ func (s *Server) handleArchiveAllJobs(w http.ResponseWriter, r *http.Request) {
 	u, authed := s.currentUser(r)
 	if !authed {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
+		return
+	}
+	if msg := s.approvedAccessError(r.Context(), arcade, u.GoogleSub); msg != "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": msg})
 		return
 	}
 	jobs, err := s.store.ListJobsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 100)
@@ -3560,16 +3670,19 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		return recentUnmapped[i].LastSeenAt.After(recentUnmapped[j].LastSeenAt)
 	})
 
-	invites, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteArcadeCoAdmin, arcade.Slug)
-	if err != nil {
-		s.cfg.Logger.Warn("ListInviteCodes failed in admin overview", "arcade", arcade.Slug, "err", err)
-	}
-	if invites == nil {
-		invites = []cloudstore.InviteCode{}
+	isArcadeOwner := s.isArcadeOwner(r.Context(), arcade, u.GoogleSub)
+	invites := []cloudstore.InviteCode{}
+	if isArcadeOwner {
+		loaded, err := s.store.ListInviteCodes(r.Context(), cloudstore.InviteArcadeCoAdmin, arcade.Slug)
+		if err != nil {
+			s.cfg.Logger.Warn("ListInviteCodes failed in admin overview", "arcade", arcade.Slug, "err", err)
+		} else if loaded != nil {
+			invites = loaded
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"arcade":                 s.toAdminArcadeView(arcade),
-		"is_arcade_owner":        s.isArcadeOwner(r.Context(), arcade, u.GoogleSub),
+		"is_arcade_owner":        isArcadeOwner,
 		"server_version":         s.cfg.ServerVersion,
 		"desired_daemon_version": s.desiredDaemonVersion(),
 		"public_url":             s.cfg.PublicBaseURL,
@@ -3591,8 +3704,8 @@ func (s *Server) handleAdminAddArcadeAdmin(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
+	if !s.isArcadeOwner(r.Context(), arcade, u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Only the arcade owner can manage arcade admins."})
 		return
 	}
 	var req struct {
@@ -3629,8 +3742,8 @@ func (s *Server) handleAdminRemoveArcadeAdmin(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
+	if !s.isArcadeOwner(r.Context(), arcade, u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Only the arcade owner can manage arcade admins."})
 		return
 	}
 	targetSub := strings.TrimSpace(r.PathValue("userSub"))
@@ -3730,8 +3843,8 @@ func (s *Server) handleAdminCreateCoAdminInvite(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
+	if !s.isArcadeOwner(r.Context(), arcade, u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Only the arcade owner can manage arcade admins."})
 		return
 	}
 	var req struct {
@@ -3770,8 +3883,8 @@ func (s *Server) handleAdminDeleteCoAdminInvite(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"})
 		return
 	}
-	if !s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Arcade admin access required."})
+	if !s.isArcadeOwner(r.Context(), arcade, u.GoogleSub) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Only the arcade owner can manage arcade admins."})
 		return
 	}
 	code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))

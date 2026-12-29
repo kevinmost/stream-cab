@@ -55,6 +55,7 @@ interface WaveformChunk {
 }
 
 const MIN_CLIP_MS = 5_000;
+const MAX_CLIP_MS = 4 * 60 * 60_000;
 const NUDGE_MS = 5_000;
 const DEFAULT_SELECTION_MS = 15 * 60_000;
 const YOUTUBE_UNVERIFIED_LIMIT_SEC = 895; // 14:55
@@ -1558,6 +1559,10 @@ export function DvrTimeline({
     setValidationError("");
     if (!hasTimelineData || effectiveEndMs <= effectiveStartMs) {
       setValidationError("Select a valid clip range before extracting.");
+      return;
+    }
+    if (effectiveEndMs - effectiveStartMs > MAX_CLIP_MS) {
+      setValidationError("Clips can be at most 4 hours long.");
       return;
     }
     const trimmedTitle = customTitle.trim();

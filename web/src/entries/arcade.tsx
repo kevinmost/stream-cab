@@ -5,10 +5,11 @@ import { AccessRequests } from "../components/admin/AccessRequests";
 import type { Act } from "../components/admin/ui";
 import { AdminView } from "../components/AdminView";
 import { BrandHeader } from "../components/BrandHeader";
+import { useConfirmDialog } from "../components/ConfirmDialog";
 import { DemoBanner } from "../components/DemoBanner";
 import { PastUploads } from "../components/PastUploads";
 import { PlayerView } from "../components/PlayerView";
-import { APIError, createArcadeAPI } from "../lib/api";
+import { APIError, createArcadeAPI, platformAPI } from "../lib/api";
 import {
   RECENT_ADMIN_KEY,
   RECENT_PLAYER_KEY,
@@ -117,7 +118,9 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
   const [accessRequests, setAccessRequests] = useState<AdminPlayer[]>([]);
   const [showingAdmin, setShowingAdmin] = useState(cfg.mode === "admin");
   const [signingOut, setSigningOut] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const [disconnectingYT, setDisconnectingYT] = useState(false);
+  const { confirm, dialog: confirmDialog } = useConfirmDialog();
   const [retryingJobIDs, setRetryingJobIDs] = useState<Set<string>>(() => new Set());
   const [archivingJobIDs, setArchivingJobIDs] = useState<Set<string>>(() => new Set());
   const [archivingAllJobs, setArchivingAllJobs] = useState(false);
@@ -309,6 +312,27 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     }
   };
 
+  const handleDeleteAccount = async () => {
+    if (deletingAccount || cfg.demo) return;
+    const confirmed = await confirm({
+      title: "Delete your account?",
+      message:
+        "This permanently deletes your Stream Cab account, display names, arcade access, YouTube connections, clips, and upload history.",
+      confirmLabel: "Delete account",
+      tone: "danger",
+    });
+    if (!confirmed) return;
+    setAlertMsg("");
+    setDeletingAccount(true);
+    try {
+      await platformAPI.deleteAccount();
+      window.location.href = "/";
+    } catch (err) {
+      setAlertMsg(err instanceof Error ? err.message : "Could not delete your account.");
+      setDeletingAccount(false);
+    }
+  };
+
   const handleNeedsReconnect = useCallback(() => {
     bumpMutationSeq();
     setUser((prev) => (prev ? { ...prev, needs_reconnect: true } : prev));
@@ -495,6 +519,8 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
           onDisconnectYouTube={() => void handleDisconnectYouTube()}
           signingOut={signingOut}
           onSignOut={() => void handleSignOut()}
+          deletingAccount={deletingAccount}
+          onDeleteAccount={cfg.demo ? undefined : () => void handleDeleteAccount()}
         />
       </div>
     ) : null;
@@ -674,6 +700,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
           </>
         ) : null}
       </footer>
+      {confirmDialog}
     </main>
   );
 }

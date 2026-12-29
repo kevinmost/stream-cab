@@ -25,6 +25,9 @@ const (
 
 	// ReserveDiskBytes is the free space a cab keeps by deleting live view footage early.
 	ReserveDiskBytes int64 = 10 << 30
+
+	// MaxClipDuration caps individual clip extraction length.
+	MaxClipDuration = 4 * time.Hour
 )
 
 // OBSChange is one OBS setting that differs from what Stream Cab recommends.

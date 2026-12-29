@@ -212,8 +212,8 @@ function PrivacyPage() {
           </p>
           <p>
             Server HTTP request logs record client IP addresses, request paths, status codes, and
-            diagnostic error context (which may include opaque account identifiers), kept
-            temporarily for security and operations.
+            diagnostic error context (which may include opaque account identifiers), kept for up to
+            14 days for security and operations.
           </p>
           <p>
             Opaque account identifiers, invite codes, per-arcade display names and admin lists,
@@ -243,8 +243,9 @@ function PrivacyPage() {
             >
               Google Account Permissions
             </a>{" "}
-            page. To have your stored data deleted, including your Google account identifier, YouTube
-            tokens, display names, arcade access, and clip and upload history,{" "}
+            page. You can delete your Stream Cab account and stored data directly from the Account
+            menu inside the app (after deleting any arcades you own), or to request deletion by
+            email,{" "}
             {contactEmail ? (
               <>
                 email{" "}

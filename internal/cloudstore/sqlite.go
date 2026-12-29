@@ -647,6 +647,24 @@ func (s *SQLiteStore) DeleteArcade(ctx context.Context, slug string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM arcade_profiles WHERE arcade_slug = ?`, key); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM invite_codes WHERE arcade_slug = ?`, key); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cab_timelines WHERE arcade_slug = ? OR cab_id IN (SELECT id FROM cabs WHERE arcade_slug = ?)`, key, key); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cabs WHERE arcade_slug = ?`, key); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM clips WHERE arcade_slug = ?`, key); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE arcade_slug = ?`, key); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM commands WHERE arcade_slug = ?`, key); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -936,7 +954,12 @@ func (s *SQLiteStore) ListCabsByArcade(ctx context.Context, arcadeSlug string) (
 }
 
 func (s *SQLiteStore) DeleteCab(ctx context.Context, cabID string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM cabs WHERE id = ?`, cabID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `DELETE FROM cabs WHERE id = ?`, cabID)
 	if err != nil {
 		return err
 	}
@@ -947,7 +970,19 @@ func (s *SQLiteStore) DeleteCab(ctx context.Context, cabID string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cab_timelines WHERE cab_id = ?`, cabID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM clips WHERE cab_id = ?`, cabID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE cab_id = ?`, cabID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM commands WHERE cab_id = ?`, cabID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteStore) UpdateCabHeartbeat(ctx context.Context, cabID string, hb CabHeartbeat) error {
@@ -1377,6 +1412,210 @@ FROM arcade_profiles WHERE arcade_slug = ? ORDER BY display_name ASC, user_sub A
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListArcadeProfilesByUser(ctx context.Context, userSub string) ([]ArcadeProfile, error) {
+	userSub = strings.TrimSpace(userSub)
+	if userSub == "" {
+		return []ArcadeProfile{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json,
+       auto_save_sessions, auto_save_enabled_at,
+       access_status, access_auto_save, access_live_view, access_requested_at,
+       youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry,
+       created_at, updated_at
+FROM arcade_profiles
+WHERE user_sub = ?
+ORDER BY arcade_slug ASC`, userSub)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ArcadeProfile{}
+	for rows.Next() {
+		var (
+			p                        ArcadeProfile
+			gameTagsJSON             string
+			gameTagLinkedAtJSON      string
+			autoSaveInt              int
+			autoSaveEnabledAt        int64
+			accessRequestedAt        int64
+			refreshEnc, accessEnc    string
+			ytExpiry, created, upd   int64
+		)
+		if err := rows.Scan(
+			&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON,
+			&autoSaveInt, &autoSaveEnabledAt,
+			&p.Access.Status, &p.Access.AutoSave, &p.Access.LiveView, &accessRequestedAt,
+			&refreshEnc, &accessEnc, &ytExpiry,
+			&created, &upd,
+		); err != nil {
+			return nil, err
+		}
+		refresh, err := s.box.Decrypt(refreshEnc)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt arcade youtube refresh token: %w", err)
+		}
+		access, err := s.box.Decrypt(accessEnc)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt arcade youtube access token: %w", err)
+		}
+		p.GameTags = decodeGameTagsJSON(gameTagsJSON)
+		p.GameTagLinkedAt = decodeGameTagLinkedAtJSON(gameTagLinkedAtJSON)
+		p.AutoSaveSessions = autoSaveInt != 0
+		p.AutoSaveEnabledAt = fromUnixNano(autoSaveEnabledAt)
+		p.Access.RequestedAt = fromUnixNano(accessRequestedAt)
+		p.YouTubeRefreshToken = refresh
+		p.YouTubeAccessToken = access
+		p.YouTubeTokenExpiry = fromUnixNano(ytExpiry)
+		p.CreatedAt = fromUnixNano(created)
+		p.UpdatedAt = fromUnixNano(upd)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) DeleteUser(ctx context.Context, userSub string) ([]Clip, error) {
+	userSub = strings.TrimSpace(userSub)
+	if userSub == "" {
+		return nil, ErrNotFound
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var owned int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM arcades WHERE owner_sub = ?`, userSub).Scan(&owned); err != nil {
+		return nil, err
+	}
+	if owned > 0 {
+		return nil, ErrOwnsArcades
+	}
+
+	var isSuper, superCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM super_admins WHERE user_sub = ?`, userSub).Scan(&isSuper); err != nil {
+		return nil, err
+	}
+	if isSuper > 0 {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM super_admins`).Scan(&superCount); err != nil {
+			return nil, err
+		}
+		if superCount <= 1 {
+			return nil, ErrLastSuperAdmin
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM super_admins WHERE user_sub = ?`, userSub); err != nil {
+			return nil, err
+		}
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT `+clipSelectCols+` FROM clips WHERE user_sub = ?`, userSub)
+	if err != nil {
+		return nil, err
+	}
+	var deletedClips []Clip
+	for rows.Next() {
+		cl, err := scanSQLiteClip(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		deletedClips = append(deletedClips, cl)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	for _, stmt := range []string{
+		`DELETE FROM sessions WHERE user_sub = ?`,
+		`DELETE FROM clips WHERE user_sub = ?`,
+		`DELETE FROM jobs WHERE user_sub = ?`,
+		`DELETE FROM arcade_profiles WHERE user_sub = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, userSub); err != nil {
+			return nil, err
+		}
+	}
+
+	type arcadeAdminsRow struct {
+		slug string
+		raw  string
+	}
+	arcRows, err := tx.QueryContext(ctx, `SELECT slug, admin_subs_json FROM arcades`)
+	if err != nil {
+		return nil, err
+	}
+	var toUpdate []arcadeAdminsRow
+	for arcRows.Next() {
+		var r arcadeAdminsRow
+		if err := arcRows.Scan(&r.slug, &r.raw); err != nil {
+			_ = arcRows.Close()
+			return nil, err
+		}
+		toUpdate = append(toUpdate, r)
+	}
+	if err := arcRows.Err(); err != nil {
+		_ = arcRows.Close()
+		return nil, err
+	}
+	_ = arcRows.Close()
+
+	nowNano := unixNanoOrZero(time.Now().UTC())
+	for _, r := range toUpdate {
+		var subs []string
+		if err := json.Unmarshal([]byte(r.raw), &subs); err != nil {
+			continue
+		}
+		if !containsID(subs, userSub) {
+			continue
+		}
+		next := make([]string, 0, len(subs))
+		for _, id := range NormalizeIDs(subs) {
+			if id != userSub {
+				next = append(next, id)
+			}
+		}
+		enc, err := json.Marshal(next)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE arcades SET admin_subs_json = ?, updated_at = ? WHERE slug = ?`, string(enc), nowNano, r.slug); err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM users WHERE google_sub = ?`, userSub); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return deletedClips, nil
+}
+
+func (s *SQLiteStore) PurgeExpired(ctx context.Context, now time.Time) (int64, error) {
+	cutoff := unixNanoOrZero(now.UTC())
+	var total int64
+	stmts := []string{
+		`DELETE FROM sessions WHERE expires_at > 0 AND expires_at < ?`,
+		`DELETE FROM auto_save_claims WHERE expires_at > 0 AND expires_at < ?`,
+		`DELETE FROM clips WHERE expires_at > 0 AND expires_at < ?`,
+		`DELETE FROM commands WHERE expires_at > 0 AND expires_at < ?`,
+		`DELETE FROM invite_codes WHERE redeemed_by_sub = '' AND expires_at > 0 AND expires_at < ?`,
+	}
+	for _, stmt := range stmts {
+		res, err := s.db.ExecContext(ctx, stmt, cutoff)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total, nil
 }
 
 // --- Cab timelines ---

@@ -323,6 +323,10 @@ systemctl list-units "stream-cab-install-*"       # is an install running?
 
 The [first-super-admin code](#bootstrapping-your-first-super-admin) is logged only while the database has no super-admin, so a database already in use with Cloud Run normally prints none. To look for it, run `journalctl -u stream-cab | grep bootstrap_invite_code`.
 
+The VPS installer caps systemd journal retention at 14 days and 500 MB via `/etc/systemd/journald.conf.d/stream-cab.conf`.
+
+For Firestore deployments, the server periodically purges expired rows on startup (+5 minutes) and every 6 hours. You can optionally enable native Firestore TTL policies on the `expires_at` field of `sessions`, `clips`, `commands`, `auto_save_claims`, and `invite_codes` (unredeemed invites only — note that Firestore TTL deletes *any* document with a past `expires_at`, so skip `invite_codes` if you want to keep redeemed invite audit history).
+
 ### VPS Google Key
 
 A deploy that finds no key on the server creates one for `stream-cab-vps` and stores it only there, at `/etc/stream-cab/gcp.json` (root, mode 0600). Later deploys check it and never replace it automatically. If organization policy `iam.disableServiceAccountKeyCreation` or `iam.managed.disableServiceAccountKeyCreation` blocks key creation, an Organization Policy Administrator must allow it. An exception for this project alone is enough, and it can be removed once the key exists, because the policy blocks only creation. **The key does not expire by itself**, and it gives database access to anyone who gets root on the VPS.

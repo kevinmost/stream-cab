@@ -648,6 +648,10 @@ func (c *CachedStore) ListArcadeProfiles(ctx context.Context, arcadeSlug string)
 	return cloneArcadeProfiles(list), nil
 }
 
+func (c *CachedStore) ListArcadeProfilesByUser(ctx context.Context, userSub string) ([]ArcadeProfile, error) {
+	return c.inner.ListArcadeProfilesByUser(ctx, userSub)
+}
+
 func (c *CachedStore) SetArcadeProfileGameTag(ctx context.Context, arcadeSlug, userSub, gameType, tag string) error {
 	err := c.inner.SetArcadeProfileGameTag(ctx, arcadeSlug, userSub, gameType, tag)
 	if err == nil {
@@ -829,6 +833,56 @@ func (c *CachedStore) DeleteSession(ctx context.Context, rawToken string) error 
 		c.mu.Unlock()
 	}
 	return c.inner.DeleteSession(ctx, rawToken)
+}
+
+func (c *CachedStore) DeleteUser(ctx context.Context, userSub string) ([]Clip, error) {
+	clips, err := c.inner.DeleteUser(ctx, userSub)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(userSub)
+	c.mu.Lock()
+	delete(c.users, trimmed)
+	c.usersGen++
+	for hash, ent := range c.sessions {
+		if ent.userSub == trimmed {
+			delete(c.sessions, hash)
+		}
+	}
+	c.sessionsGen++
+	clear(c.profiles)
+	c.profilesGen++
+	clear(c.arcadeProfiles)
+	c.arcadeProfGen++
+	clear(c.arcades)
+	c.arcadesGen++
+	c.superAdmins = cachedValue[[]string]{}
+	c.superAdminsGen++
+	clear(c.clipsByUserArcade)
+	c.clipsGen++
+	clear(c.pendingClips)
+	c.pendingClipsGen++
+	clear(c.jobsByUserArcade)
+	c.jobsGen++
+	clear(c.pendingJobs)
+	c.pendingJobsGen++
+	c.mu.Unlock()
+	return clips, nil
+}
+
+func (c *CachedStore) PurgeExpired(ctx context.Context, now time.Time) (int64, error) {
+	n, err := c.inner.PurgeExpired(ctx, now)
+	if n > 0 {
+		c.mu.Lock()
+		clear(c.clipsByUserArcade)
+		c.clipsGen++
+		clear(c.pendingClips)
+		c.pendingClipsGen++
+		clear(c.pendingCmds)
+		c.pendingCmdsGen++
+		c.mu.Unlock()
+	}
+	return n, err
 }
 
 // --- Cabs ---

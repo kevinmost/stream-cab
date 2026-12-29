@@ -543,11 +543,54 @@ func (s *FirestoreStore) DeleteArcade(ctx context.Context, slug string) error {
 			return err
 		}
 	}
+	// Collect cab IDs so legacy cab_timelines lacking arcade_slug are deleted too.
+	cabIt := s.client.Collection("cabs").Where("arcade_slug", "==", key).Documents(ctx)
+	var cabIDs []string
+	for {
+		snap, err := cabIt.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			cabIt.Stop()
+			return err
+		}
+		cabIDs = append(cabIDs, snap.Ref.ID)
+	}
+	cabIt.Stop()
+	for _, cabID := range cabIDs {
+		if _, err := s.client.Collection("cab_timelines").Doc(cabID).Delete(ctx); err != nil && !isNotFoundErr(err) {
+			return err
+		}
+	}
+	for _, coll := range []string{"invite_codes", "cabs", "cab_timelines", "clips", "jobs", "commands"} {
+		if err := s.deleteDocsByField(ctx, coll, "arcade_slug", key); err != nil {
+			return err
+		}
+	}
 	_, err := ref.Delete(ctx)
 	if isNotFoundErr(err) {
 		return ErrNotFound
 	}
 	return err
+}
+
+func (s *FirestoreStore) deleteDocsByField(ctx context.Context, collection, field, value string) error {
+	it := s.client.Collection(collection).Where(field, "==", value).Documents(ctx)
+	defer it.Stop()
+	for {
+		snap, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := snap.Ref.Delete(ctx); err != nil && !isNotFoundErr(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func normalizeArcade(a Arcade, id string) Arcade {
@@ -858,9 +901,14 @@ func (s *FirestoreStore) DeleteCab(ctx context.Context, cabID string) error {
 		return err
 	}
 
-	// Clean up timeline document.
+	// Clean up timeline document and cab-scoped records.
 	if _, err := s.client.Collection("cab_timelines").Doc(cabID).Delete(ctx); err != nil && !isNotFoundErr(err) {
 		return err
+	}
+	for _, coll := range []string{"clips", "jobs", "commands"} {
+		if err := s.deleteDocsByField(ctx, coll, "cab_id", cabID); err != nil {
+			return err
+		}
 	}
 
 	if _, err := ref.Delete(ctx); err != nil && !isNotFoundErr(err) {
@@ -1332,6 +1380,146 @@ func (s *FirestoreStore) ListArcadeProfiles(ctx context.Context, arcadeSlug stri
 		return out[i].UserSub < out[j].UserSub
 	})
 	return out, nil
+}
+
+func (s *FirestoreStore) ListArcadeProfilesByUser(ctx context.Context, userSub string) ([]ArcadeProfile, error) {
+	userSub = strings.TrimSpace(userSub)
+	if userSub == "" {
+		return []ArcadeProfile{}, nil
+	}
+	arcades, err := s.ListArcades(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := []ArcadeProfile{}
+	for _, a := range arcades {
+		p, err := s.GetArcadeProfile(ctx, a.Slug, userSub)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func (s *FirestoreStore) DeleteUser(ctx context.Context, userSub string) ([]Clip, error) {
+	userSub = strings.TrimSpace(userSub)
+	if userSub == "" {
+		return nil, ErrNotFound
+	}
+	arcades, err := s.ListArcades(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range arcades {
+		if strings.TrimSpace(a.OwnerSub) == userSub {
+			return nil, ErrOwnsArcades
+		}
+	}
+	superSubs, err := s.ListSuperAdminSubs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if containsID(superSubs, userSub) {
+		if len(superSubs) <= 1 {
+			return nil, ErrLastSuperAdmin
+		}
+		if err := s.RemoveSuperAdmin(ctx, userSub); err != nil && !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+	}
+
+	var deletedClips []Clip
+	clipIt := s.client.Collection("clips").Where("user_sub", "==", userSub).Documents(ctx)
+	for {
+		snap, err := clipIt.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			clipIt.Stop()
+			return nil, err
+		}
+		var doc fsClipDoc
+		if err := snap.DataTo(&doc); err == nil {
+			deletedClips = append(deletedClips, fromFSClip(doc))
+		}
+		if _, err := snap.Ref.Delete(ctx); err != nil && !isNotFoundErr(err) {
+			clipIt.Stop()
+			return nil, err
+		}
+	}
+	clipIt.Stop()
+
+	for _, coll := range []string{"jobs", "sessions"} {
+		if err := s.deleteDocsByField(ctx, coll, "user_sub", userSub); err != nil {
+			return nil, err
+		}
+	}
+
+	now := time.Now().UTC()
+	for _, a := range arcades {
+		if _, err := s.client.Collection("arcades").Doc(a.Slug).Collection("profiles").Doc(userSub).Delete(ctx); err != nil && !isNotFoundErr(err) {
+			return nil, err
+		}
+		if containsID(a.AdminSubs, userSub) {
+			next := make([]string, 0, len(a.AdminSubs))
+			for _, id := range NormalizeIDs(a.AdminSubs) {
+				if id != userSub {
+					next = append(next, id)
+				}
+			}
+			if _, err := s.client.Collection("arcades").Doc(a.Slug).Update(ctx, []firestore.Update{
+				{Path: "admin_subs", Value: next},
+				{Path: "updated_at", Value: now},
+			}); err != nil && !isNotFoundErr(err) {
+				return nil, err
+			}
+		}
+	}
+
+	if _, err := s.client.Collection("users").Doc(userSub).Delete(ctx); err != nil && !isNotFoundErr(err) {
+		return nil, err
+	}
+	return deletedClips, nil
+}
+
+func (s *FirestoreStore) PurgeExpired(ctx context.Context, now time.Time) (int64, error) {
+	cutoff := now.UTC()
+	minTS := time.Unix(1, 0).UTC()
+	var total int64
+	for _, coll := range []string{"sessions", "auto_save_claims", "clips", "commands", "invite_codes"} {
+		it := s.client.Collection(coll).
+			Where("expires_at", ">", minTS).
+			Where("expires_at", "<", cutoff).
+			Limit(200).
+			Documents(ctx)
+		for {
+			snap, err := it.Next()
+			if errors.Is(err, iterator.Done) {
+				break
+			}
+			if err != nil {
+				it.Stop()
+				return total, err
+			}
+			if coll == "invite_codes" {
+				if redeemed, _ := snap.Data()["redeemed_by_sub"].(string); strings.TrimSpace(redeemed) != "" {
+					continue
+				}
+			}
+			if _, err := snap.Ref.Delete(ctx); err != nil && !isNotFoundErr(err) {
+				it.Stop()
+				return total, err
+			}
+			total++
+		}
+		it.Stop()
+	}
+	return total, nil
 }
 
 // --- Cab timelines ---

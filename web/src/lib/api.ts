@@ -144,6 +144,12 @@ export const platformAPI = {
     });
   },
 
+  deleteAccount(): Promise<{ ok: boolean }> {
+    return fetchJSON<{ ok: boolean }>("/api/account", {
+      method: "DELETE",
+    });
+  },
+
   getDirectoryEntry(slug: string): Promise<DirectoryEntry> {
     return fetchJSON<DirectoryEntry>(`/api/directory/${encodeURIComponent(slug)}`);
   },

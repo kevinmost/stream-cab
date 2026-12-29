@@ -19,6 +19,7 @@ const (
 	googleAuthURL     = "https://accounts.google.com/o/oauth2/v2/auth"
 	googleTokenURL    = "https://oauth2.googleapis.com/token"
 	googleUserInfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
+	googleRevokeURL   = "https://oauth2.googleapis.com/revoke"
 
 	// Minimal scope sets: opaque identity only (zero PII) and optional youtube.upload (single sensitive scope).
 	ScopeSignIn            = "openid"
@@ -40,6 +41,7 @@ type GoogleClient struct {
 	AuthURL     string
 	TokenURL    string
 	UserInfoURL string
+	RevokeURL   string
 }
 
 // NewGoogleClient constructs a GoogleClient with standard Google OAuth endpoints.
@@ -52,6 +54,7 @@ func NewGoogleClient(clientID, clientSecret, redirectURL string) *GoogleClient {
 		AuthURL:      googleAuthURL,
 		TokenURL:     googleTokenURL,
 		UserInfoURL:  googleUserInfoURL,
+		RevokeURL:    googleRevokeURL,
 	}
 }
 
@@ -87,7 +90,9 @@ func (g *GoogleClient) AuthCodeURLWithScopes(state, pkceVerifier, scopes string,
 	q.Set("response_type", "code")
 	q.Set("scope", scopes)
 	q.Set("state", state)
-	q.Set("access_type", "offline")
+	if strings.TrimSpace(scopes) != ScopeSignIn {
+		q.Set("access_type", "offline")
+	}
 	if forceConsent {
 		// Request consent + account picker so players can select their personal/Brand YouTube
 		// channel and Google issues a fresh refresh token.
@@ -125,6 +130,31 @@ func (g *GoogleClient) Refresh(ctx context.Context, refreshToken string) (TokenR
 	form.Set("grant_type", "refresh_token")
 
 	return g.postToken(ctx, form)
+}
+
+// RevokeToken best-effort revokes a Google OAuth refresh or access token.
+func (g *GoogleClient) RevokeToken(ctx context.Context, token string) error {
+	tok := strings.TrimSpace(token)
+	if tok == "" || strings.TrimSpace(g.RevokeURL) == "" {
+		return nil
+	}
+	form := url.Values{}
+	form.Set("token", tok)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.RevokeURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := g.HTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("oauth revoke request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("oauth revoke HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func (g *GoogleClient) postToken(ctx context.Context, form url.Values) (TokenResponse, error) {

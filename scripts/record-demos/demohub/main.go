@@ -243,7 +243,7 @@ func seedDemoData(ctx context.Context, st *cloudstore.SQLiteStore, spritesDir, c
 	if err := st.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{
 		ArcadeSlug:  "neon-arcade",
 		UserSub:     "sub-owner-demo",
-		DisplayName: "Kevin",
+		DisplayName: "Alex",
 	}); err != nil {
 		return err
 	}
