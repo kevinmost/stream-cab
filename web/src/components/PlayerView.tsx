@@ -512,18 +512,19 @@ export function PlayerView({
         />
       )}
 
-      {clipsSection}
-
-      {access.live_view ? (
+      {access.live_view_level !== "none" && (access.live_view_level || access.live_view) ? (
         <LiveView
           api={api}
           timezone={timezone}
           cabs={cabs}
+          liveViewLevel={access.live_view_level ?? (access.live_view ? "full" : "none")}
           onClipExtracted={handleClipExtracted}
           onCabsUpdated={onCabsUpdated}
           onAlert={onAlert}
         />
       ) : null}
+
+      {clipsSection}
 
       {confirmDialog}
     </div>

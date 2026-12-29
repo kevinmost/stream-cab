@@ -726,7 +726,12 @@ func (s *Server) logBootstrapInvite(inv cloudstore.InviteCode) {
 	s.cfg.Logger.Warn("NO SUPER-ADMIN CONFIGURED — sign in at /super-admin and redeem this one-time bootstrap invite code", args...)
 }
 
-var fullAccess = cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, AutoSave: true, LiveView: true}
+var fullAccess = cloudstore.PlayerAccess{
+	Status:        cloudstore.AccessApproved,
+	AutoSave:      true,
+	LiveView:      true,
+	LiveViewLevel: cloudstore.LiveViewFull,
+}
 
 // playerAccess returns what sub may do in the arcade. Admins always have everything.
 func (s *Server) playerAccess(ctx context.Context, arcade cloudstore.Arcade, sub string) cloudstore.PlayerAccess {
@@ -1224,23 +1229,46 @@ func (s *Server) setArcadeDisplayName(ctx context.Context, arcadeSlug, userSub, 
 	return profile, nil
 }
 
+const (
+	playTimelineWindow   = 2 * time.Hour
+	playTimelineMergeGap = 5 * time.Second
+)
+
+type playTimelineSpanView struct {
+	Side      int       `json:"side"` // 1 or 2
+	StartTime time.Time `json:"start_time"`
+	EndTime   time.Time `json:"end_time"`
+	Label     string    `json:"label,omitempty"`
+	Mapped    bool      `json:"mapped,omitempty"`
+	IsMe      bool      `json:"is_me,omitempty"`
+	BasicMode bool      `json:"basic_mode,omitempty"`
+}
+
+type playTimelineView struct {
+	WindowStart time.Time              `json:"window_start"`
+	WindowEnd   time.Time              `json:"window_end"`
+	Anonymized  bool                   `json:"anonymized"`
+	Spans       []playTimelineSpanView `json:"spans"`
+}
+
 type cabView struct {
-	ID                string    `json:"id"`
-	Name              string    `json:"name"`
-	GameType          string    `json:"game_type,omitempty"`
-	OBSCaptureSource  string    `json:"obs_capture_source,omitempty"`
-	OBSSources        []string  `json:"obs_sources,omitempty"`
-	AutoSaveDisabled  bool      `json:"auto_save_disabled,omitempty"`
-	LowBitratePreview bool      `json:"low_bitrate_preview,omitempty"`
-	Online            bool      `json:"online"`
-	OBSConnected      bool      `json:"obs_connected"`
-	RecordingActive   bool      `json:"recording_active"`
-	SplitSupported    bool      `json:"split_supported"`
-	RecordingError    string    `json:"recording_error,omitempty"`
-	DVRChunkCount     int       `json:"dvr_chunk_count"`
-	DVRRetentionHours int       `json:"dvr_retention_hours"`
-	DVRSpanSec        float64   `json:"dvr_span_sec"`
-	LastSeenAt        time.Time `json:"last_seen_at"`
+	ID                string            `json:"id"`
+	Name              string            `json:"name"`
+	GameType          string            `json:"game_type,omitempty"`
+	OBSCaptureSource  string            `json:"obs_capture_source,omitempty"`
+	OBSSources        []string          `json:"obs_sources,omitempty"`
+	AutoSaveDisabled  bool              `json:"auto_save_disabled,omitempty"`
+	LowBitratePreview bool              `json:"low_bitrate_preview,omitempty"`
+	Online            bool              `json:"online"`
+	OBSConnected      bool              `json:"obs_connected"`
+	RecordingActive   bool              `json:"recording_active"`
+	SplitSupported    bool              `json:"split_supported"`
+	RecordingError    string            `json:"recording_error,omitempty"`
+	DVRChunkCount     int               `json:"dvr_chunk_count"`
+	DVRRetentionHours int               `json:"dvr_retention_hours"`
+	DVRSpanSec        float64           `json:"dvr_span_sec"`
+	LastSeenAt        time.Time         `json:"last_seen_at"`
+	PlayTimeline      *playTimelineView `json:"play_timeline,omitempty"`
 	cabLimitsView
 }
 
@@ -1434,6 +1462,21 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 	cabViews := []cabView{}
 	clips := []clipView{}
 	userJobs := []cloudstore.Job{}
+	var arcadeProfiles []cloudstore.ArcadeProfile
+	loadedProfiles := false
+	loadProfilesOnce := func() []cloudstore.ArcadeProfile {
+		if loadedProfiles {
+			return arcadeProfiles
+		}
+		loadedProfiles = true
+		if profiles, err := s.store.ListArcadeProfiles(r.Context(), arcade.Slug); err != nil {
+			s.cfg.Logger.Warn("ListArcadeProfiles failed in handleArcadeMe", "arcade", arcade.Slug, "err", err)
+		} else {
+			arcadeProfiles = profiles
+		}
+		return arcadeProfiles
+	}
+	level := access.EffectiveLiveViewLevel()
 	if isArcadeAdmin || access.Status == cloudstore.AccessApproved {
 		cabs, err := s.store.ListCabsByArcade(r.Context(), arcade.Slug)
 		if err != nil {
@@ -1444,9 +1487,22 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cabs."})
 			return
 		}
+		needProfilesForTimeline := (level == cloudstore.LiveViewNames || level == cloudstore.LiveViewFull) &&
+			slices.ContainsFunc(cabs, func(c cloudstore.Cab) bool { return strings.TrimSpace(c.GameType) != "" })
+		if needProfilesForTimeline {
+			loadProfilesOnce()
+		}
 		cabViews = make([]cabView, 0, len(cabs))
 		for _, c := range cabs {
-			cabViews = append(cabViews, toCabView(c, now))
+			cv := toCabView(c, now)
+			if access.CanViewPlayTimeline() && strings.TrimSpace(c.GameType) != "" {
+				tl, tlErr := s.getCabTimelineCached(r.Context(), c.ID)
+				if tlErr != nil && !errors.Is(tlErr, cloudstore.ErrNotFound) && !isRequestCanceled(r, tlErr) {
+					s.cfg.Logger.Warn("getCabTimelineCached failed for play_timeline", "arcade", arcade.Slug, "cab_id", c.ID, "err", tlErr)
+				}
+				cv.PlayTimeline = buildPlayTimeline(level, c, tl, arcadeProfiles, u.GoogleSub, now)
+			}
+			cabViews = append(cabViews, cv)
 		}
 
 		rawClips, err := s.store.ListClipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, allClipsLimit)
@@ -1505,9 +1561,8 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 	}
 	if isArcadeAdmin {
 		// The rest of the page still works without the requests.
-		if profiles, err := s.store.ListArcadeProfiles(r.Context(), arcade.Slug); err != nil {
-			s.cfg.Logger.Warn("ListArcadeProfiles failed in handleArcadeMe", "arcade", arcade.Slug, "err", err)
-		} else {
+		profiles := loadProfilesOnce()
+		if profiles != nil {
 			body["access_requests"] = slices.DeleteFunc(s.adminPlayers(r.Context(), arcade, profiles), func(p adminPlayerView) bool {
 				return p.Status != string(cloudstore.AccessPending)
 			})
@@ -1701,13 +1756,20 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 type accessView struct {
-	Status   string `json:"status"` // none, pending, approved, or blocked
-	AutoSave bool   `json:"auto_save"`
-	LiveView bool   `json:"live_view"`
+	Status        string `json:"status"` // none, pending, approved, or blocked
+	AutoSave      bool   `json:"auto_save"`
+	LiveView      bool   `json:"live_view"`
+	LiveViewLevel string `json:"live_view_level"`
 }
 
 func toAccessView(a cloudstore.PlayerAccess) accessView {
-	v := accessView{Status: string(a.Status), AutoSave: a.CanAutoSave(), LiveView: a.CanLiveView()}
+	level := a.EffectiveLiveViewLevel()
+	v := accessView{
+		Status:        string(a.Status),
+		AutoSave:      a.CanAutoSave(),
+		LiveView:      level == cloudstore.LiveViewFull,
+		LiveViewLevel: string(level),
+	}
 	if v.Status == "" {
 		v.Status = "none"
 	}
@@ -1890,6 +1952,163 @@ func resolveTimelineAnnotations(ctx context.Context, store cloudstore.Store, arc
 	}
 	profiles, _ := store.ListArcadeProfiles(ctx, arcadeSlug)
 	return resolveTimelineAnnotationsWithProfiles(profiles, gameType, viewerSub, raw)
+}
+
+func buildPlayTimeline(
+	level cloudstore.LiveViewLevel,
+	cab cloudstore.Cab,
+	tl cloudstore.CabTimeline,
+	profiles []cloudstore.ArcadeProfile,
+	viewerSub string,
+	now time.Time,
+) *playTimelineView {
+	if level == cloudstore.LiveViewNone || strings.TrimSpace(cab.GameType) == "" {
+		return nil
+	}
+	windowEnd := now.UTC()
+	windowStart := windowEnd.Add(-playTimelineWindow)
+	spans := []playTimelineSpanView{}
+
+	clampSpan := func(rawStart, rawEnd time.Time) (time.Time, time.Time, bool) {
+		s := rawStart.UTC()
+		e := rawEnd.UTC()
+		if s.Before(windowStart) {
+			s = windowStart
+		}
+		if e.After(windowEnd) {
+			e = windowEnd
+		}
+		if !e.After(s) {
+			return time.Time{}, time.Time{}, false
+		}
+		return s, e, true
+	}
+
+	sortSpans := func(items []playTimelineSpanView) {
+		slices.SortFunc(items, func(a, b playTimelineSpanView) int {
+			if a.Side != b.Side {
+				if a.Side < b.Side {
+					return -1
+				}
+				return 1
+			}
+			if a.StartTime.Before(b.StartTime) {
+				return -1
+			}
+			if a.StartTime.After(b.StartTime) {
+				return 1
+			}
+			if a.EndTime.Before(b.EndTime) {
+				return -1
+			}
+			if a.EndTime.After(b.EndTime) {
+				return 1
+			}
+			return 0
+		})
+	}
+
+	if level == cloudstore.LiveViewAnonymized {
+		for _, ann := range tl.Annotations {
+			start, end, ok := clampSpan(ann.StartTime, ann.EndTime)
+			if !ok {
+				continue
+			}
+			if ann.BasicMode {
+				spans = append(spans,
+					playTimelineSpanView{Side: 1, StartTime: start, EndTime: end},
+					playTimelineSpanView{Side: 2, StartTime: start, EndTime: end},
+				)
+				continue
+			}
+			if len(ann.RawTags) == 0 {
+				continue
+			}
+			if ann.Side == 1 || ann.Side == 2 {
+				spans = append(spans, playTimelineSpanView{Side: ann.Side, StartTime: start, EndTime: end})
+				continue
+			}
+			if len(ann.RawTags) >= 1 {
+				spans = append(spans, playTimelineSpanView{Side: 1, StartTime: start, EndTime: end})
+			}
+			if len(ann.RawTags) >= 2 {
+				spans = append(spans, playTimelineSpanView{Side: 2, StartTime: start, EndTime: end})
+			}
+		}
+		sortSpans(spans)
+		merged := make([]playTimelineSpanView, 0, len(spans))
+		for _, sp := range spans {
+			if n := len(merged); n > 0 && merged[n-1].Side == sp.Side && !sp.StartTime.After(merged[n-1].EndTime.Add(playTimelineMergeGap)) {
+				if sp.EndTime.After(merged[n-1].EndTime) {
+					merged[n-1].EndTime = sp.EndTime
+				}
+				continue
+			}
+			merged = append(merged, sp)
+		}
+		return &playTimelineView{
+			WindowStart: windowStart,
+			WindowEnd:   windowEnd,
+			Anonymized:  true,
+			Spans:       merged,
+		}
+	}
+
+	resolved := resolveTimelineAnnotationsWithProfiles(profiles, cab.GameType, viewerSub, tl.Annotations)
+	for _, ann := range resolved {
+		start, end, ok := clampSpan(ann.StartTime, ann.EndTime)
+		if !ok {
+			continue
+		}
+		if ann.BasicMode {
+			spans = append(spans,
+				playTimelineSpanView{Side: 1, StartTime: start, EndTime: end, Label: "Basic Mode", BasicMode: true},
+				playTimelineSpanView{Side: 2, StartTime: start, EndTime: end, Label: "Basic Mode", BasicMode: true},
+			)
+			continue
+		}
+		makeNamed := func(side int, players []dvrAnnotationPlayerView) playTimelineSpanView {
+			labels := make([]string, 0, len(players))
+			mapped := false
+			isMe := false
+			for _, p := range players {
+				labels = append(labels, p.Label)
+				if p.Mapped {
+					mapped = true
+				}
+				if p.IsMe {
+					isMe = true
+				}
+			}
+			return playTimelineSpanView{
+				Side:      side,
+				StartTime: start,
+				EndTime:   end,
+				Label:     strings.Join(labels, " · "),
+				Mapped:    mapped,
+				IsMe:      isMe,
+			}
+		}
+		if ann.Side == 1 || ann.Side == 2 {
+			if len(ann.Players) > 0 {
+				spans = append(spans, makeNamed(ann.Side, ann.Players))
+			}
+			continue
+		}
+		if len(ann.Players) >= 1 {
+			spans = append(spans, makeNamed(1, ann.Players[:1]))
+		}
+		if len(ann.Players) >= 2 {
+			spans = append(spans, makeNamed(2, ann.Players[1:2]))
+		}
+	}
+	sortSpans(spans)
+	return &playTimelineView{
+		WindowStart: windowStart,
+		WindowEnd:   windowEnd,
+		Anonymized:  false,
+		Spans:       spans,
+	}
 }
 
 func resolveTimelineAnnotationsWithProfiles(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, raw []cloudstore.DVRAnnotation) []dvrAnnotationView {

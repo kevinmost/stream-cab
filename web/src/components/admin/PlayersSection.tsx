@@ -1,7 +1,7 @@
 import { type FormEvent, useId, useState } from "react";
 import type { ArcadeAPI } from "../../lib/api";
 import { formatRelativeTime } from "../../lib/hub";
-import type { AdminPlayer, AdminUnmappedTag, GameProfile, PlayerRole } from "../../types";
+import type { AdminPlayer, AdminUnmappedTag, GameProfile, LiveViewLevel, PlayerRole } from "../../types";
 import { type ConfirmDialogOptions, useConfirmDialog } from "../ConfirmDialog";
 import { StatusChip } from "../CollapsibleCard";
 import { AccessRequests, requestsLabel } from "./AccessRequests";
@@ -261,17 +261,30 @@ function PlayerRow({
         {role !== "player" ? (
           <span className="shrink-0 text-xs text-subtle">Full access</span>
         ) : approved ? (
-          <div className="flex shrink-0 gap-5">
+          <div className="flex shrink-0 flex-wrap items-center gap-4">
             <Switch
               label="Auto-save"
               checked={player.auto_save}
               onChange={(on) => act(() => api.updatePlayer(sub, { auto_save: on }))}
             />
-            <Switch
-              label="Live view"
-              checked={player.live_view}
-              onChange={(on) => act(() => api.updatePlayer(sub, { live_view: on }))}
-            />
+            <label className="flex items-center gap-2 text-xs text-muted">
+              <span className="font-medium text-ink">Live view</span>
+              <select
+                aria-label={`Live view permission for ${name}`}
+                value={player.live_view_level}
+                onChange={(e) =>
+                  act(() =>
+                    api.updatePlayer(sub, { live_view_level: e.target.value as LiveViewLevel }),
+                  )
+                }
+                className="min-h-11 rounded-lg border border-border-strong bg-bg px-2.5 text-base font-medium text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:min-h-9 sm:text-xs"
+              >
+                <option value="none">None</option>
+                <option value="anonymized">Anonymized</option>
+                <option value="names">With Names</option>
+                <option value="full">Full</option>
+              </select>
+            </label>
           </div>
         ) : (
           <button

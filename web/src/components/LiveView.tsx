@@ -8,9 +8,11 @@ import type {
   DVRChunkItem,
   DVRSongItem,
   HLSGenerationItem,
+  LiveViewLevel,
 } from "../types";
-import { cabStatus, CollapsibleCard } from "./CollapsibleCard";
+import { cabActivityStatus, cabStatus, CollapsibleCard, StatusChip } from "./CollapsibleCard";
 import { useConfirmDialog } from "./ConfirmDialog";
+import { PlayTimelineBar } from "./PlayTimelineBar";
 
 const LazyDvrTimeline = lazy(() =>
   import("./DvrTimeline").then((m) => ({ default: m.DvrTimeline })),
@@ -22,41 +24,77 @@ export interface LiveViewProps {
   api: ArcadeAPI;
   timezone: string;
   cabs: CabView[];
+  liveViewLevel: LiveViewLevel;
   /** replacedID is the clip that was deleted to make room, if any. */
   onClipExtracted: (clip: ClipItem, replacedID?: string) => void;
   onCabsUpdated: (updater: (prev: CabView[]) => CabView[]) => void;
   onAlert: (msg: string) => void;
 }
 
-export function LiveView({ cabs, ...rest }: LiveViewProps) {
+export function LiveView({ cabs, liveViewLevel, ...rest }: LiveViewProps) {
   // Always collapsed on page load — never persisted. One cab at a time, so only one streams.
   const [openCabID, setOpenCabID] = useState("");
   const headingId = useId();
+  const isFull = liveViewLevel === "full";
+  const shownCabs = isFull ? cabs : cabs.filter((c) => Boolean(c.game_type?.trim()));
+  if (shownCabs.length === 0) return null;
 
   return (
     <section aria-labelledby={headingId} className="space-y-3">
-      <div className="space-y-0.5">
-        <h2 id={headingId} className="text-base font-semibold text-ink">
-          Live view
-        </h2>
-        <p className="text-xs text-subtle">Watch and clip from a cab's live timeline</p>
-      </div>
-      {cabs.map((cab) => (
-        <CollapsibleCard
-          key={cab.id}
-          title={cab.name}
-          chips={[cabStatus(cab)]}
-          open={openCabID === cab.id}
-          onToggle={() => setOpenCabID((prev) => (prev === cab.id ? "" : cab.id))}
-        >
-          <CabLivePanel {...rest} cab={cab} />
-        </CollapsibleCard>
-      ))}
+      <h2 id={headingId} className="sr-only">
+        Cabinets
+      </h2>
+      {shownCabs.map((cab) => {
+        const showBar =
+          Boolean(cab.play_timeline) &&
+          (cab.online || (cab.play_timeline?.spans.length ?? 0) > 0);
+        const bar =
+          showBar && cab.play_timeline ? (
+            <PlayTimelineBar
+              timeline={cab.play_timeline}
+              timezone={rest.timezone}
+              offline={!cab.online}
+              interactive={!isFull}
+            />
+          ) : null;
+
+        if (!isFull) {
+          return (
+            <div
+              key={cab.id}
+              className="rounded-2xl border border-border bg-surface px-4 py-3 shadow-xl shadow-black/25 sm:px-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 sm:flex-nowrap">
+                <h3 className="max-w-full shrink-0 truncate text-base font-semibold text-ink">
+                  {cab.name}
+                </h3>
+                <div className="flex flex-wrap gap-1.5 sm:order-3 sm:shrink-0 sm:justify-end">
+                  <StatusChip {...cabActivityStatus(cab)} />
+                </div>
+                {bar ? <div className="w-full min-w-0 sm:order-2 sm:w-auto sm:flex-1">{bar}</div> : null}
+              </div>
+            </div>
+          );
+        }
+
+        return (
+          <CollapsibleCard
+            key={cab.id}
+            title={cab.name}
+            headerMiddle={bar}
+            chips={[cabStatus(cab)]}
+            open={openCabID === cab.id}
+            onToggle={() => setOpenCabID((prev) => (prev === cab.id ? "" : cab.id))}
+          >
+            <CabLivePanel {...rest} cab={cab} />
+          </CollapsibleCard>
+        );
+      })}
     </section>
   );
 }
 
-type CabLiveProps = Omit<LiveViewProps, "cabs"> & { cab: CabView };
+type CabLiveProps = Omit<LiveViewProps, "cabs" | "liveViewLevel"> & { cab: CabView };
 
 function CabLivePanel({
   api,
@@ -124,7 +162,13 @@ function CabLivePanel({
             online: data.cab.online,
             recordingActive: data.cab.recording_active,
           };
-          onCabsUpdated((prev) => prev.map((c) => (c.id === data.cab.id ? data.cab : c)));
+          onCabsUpdated((prev) =>
+            prev.map((c) =>
+              c.id === data.cab.id
+                ? { ...data.cab, play_timeline: data.cab.play_timeline ?? c.play_timeline }
+                : c,
+            ),
+          );
         }
       } catch (err) {
         if (!mountedRef.current || reqID !== timelineReqSeqRef.current) return;

@@ -136,20 +136,67 @@ const (
 	AccessBlocked  AccessStatus = "blocked"
 )
 
+// LiveViewLevel controls how much of a cab's activity and live DVR a player can see.
+type LiveViewLevel string
+
+const (
+	LiveViewNone       LiveViewLevel = "none"
+	LiveViewAnonymized LiveViewLevel = "anonymized"
+	LiveViewNames      LiveViewLevel = "names"
+	LiveViewFull       LiveViewLevel = "full"
+)
+
+// ParseLiveViewLevel parses a LiveViewLevel string.
+func ParseLiveViewLevel(raw string) (LiveViewLevel, bool) {
+	switch LiveViewLevel(raw) {
+	case LiveViewNone, LiveViewAnonymized, LiveViewNames, LiveViewFull:
+		return LiveViewLevel(raw), true
+	default:
+		return "", false
+	}
+}
+
 // PlayerAccess is what an arcade lets a player do on all of its cabs. AutoSave and LiveView count
 // only while Status is AccessApproved. Arcade admins can do everything whatever this says.
 type PlayerAccess struct {
-	Status      AccessStatus `json:"status" firestore:"status"`
-	AutoSave    bool         `json:"auto_save" firestore:"auto_save"` // Their own songs are saved as clips.
-	LiveView    bool         `json:"live_view" firestore:"live_view"` // They can watch cabs and cut clips from the recording.
-	RequestedAt time.Time    `json:"requested_at" firestore:"requested_at"`
+	Status        AccessStatus  `json:"status" firestore:"status"`
+	AutoSave      bool          `json:"auto_save" firestore:"auto_save"` // Their own songs are saved as clips.
+	LiveView      bool          `json:"live_view" firestore:"live_view"` // Legacy boolean mirroring LiveViewLevel == LiveViewFull.
+	LiveViewLevel LiveViewLevel `json:"live_view_level,omitempty" firestore:"live_view_level,omitempty"`
+	RequestedAt   time.Time     `json:"requested_at" firestore:"requested_at"`
+}
+
+// EffectiveLiveViewLevel returns the player's active LiveViewLevel, upgrading legacy approved
+// profiles without an explicit level (live_view=true -> full, live_view=false -> anonymized).
+func (a PlayerAccess) EffectiveLiveViewLevel() LiveViewLevel {
+	if a.Status != AccessApproved {
+		return LiveViewNone
+	}
+	if level, ok := ParseLiveViewLevel(string(a.LiveViewLevel)); ok {
+		return level
+	}
+	if a.LiveView {
+		return LiveViewFull
+	}
+	return LiveViewAnonymized
+}
+
+// SetLiveViewLevel sets both LiveViewLevel and the legacy LiveView boolean.
+func (a *PlayerAccess) SetLiveViewLevel(level LiveViewLevel) {
+	a.LiveViewLevel = level
+	a.LiveView = level == LiveViewFull
 }
 
 // CanAutoSave reports whether the player's own songs are saved as clips.
 func (a PlayerAccess) CanAutoSave() bool { return a.Status == AccessApproved && a.AutoSave }
 
 // CanLiveView reports whether the player can watch cabs and cut clips from their recordings.
-func (a PlayerAccess) CanLiveView() bool { return a.Status == AccessApproved && a.LiveView }
+func (a PlayerAccess) CanLiveView() bool { return a.EffectiveLiveViewLevel() == LiveViewFull }
+
+// CanViewPlayTimeline reports whether the player can see the cab-header play timeline.
+func (a PlayerAccess) CanViewPlayTimeline() bool {
+	return a.EffectiveLiveViewLevel() != LiveViewNone
+}
 
 // CabHeartbeat reports live daemon, OBS continuous recording, and local DVR status.
 type CabHeartbeat struct {

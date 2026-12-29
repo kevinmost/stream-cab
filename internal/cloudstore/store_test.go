@@ -1406,3 +1406,53 @@ func TestSQLiteUpdateArcadeListActiveJobsAndRequeueStale(t *testing.T) {
 		t.Fatalf("statuses after requeue: stale=%s fresh=%s", stale.Status, fresh.Status)
 	}
 }
+
+func TestPlayerAccessLiveViewLevelsAndSQLiteRoundTrip(t *testing.T) {
+	cases := []struct {
+		name   string
+		access PlayerAccess
+		want   LiveViewLevel
+	}{
+		{"unapproved_none", PlayerAccess{Status: AccessPending, LiveView: true, LiveViewLevel: LiveViewFull}, LiveViewNone},
+		{"blocked_none", PlayerAccess{Status: AccessBlocked, LiveView: true}, LiveViewNone},
+		{"legacy_false_upgrades_to_anonymized", PlayerAccess{Status: AccessApproved, LiveView: false}, LiveViewAnonymized},
+		{"legacy_true_maps_to_full", PlayerAccess{Status: AccessApproved, LiveView: true}, LiveViewFull},
+		{"explicit_none_stays_none", PlayerAccess{Status: AccessApproved, LiveView: false, LiveViewLevel: LiveViewNone}, LiveViewNone},
+		{"explicit_names", PlayerAccess{Status: AccessApproved, LiveViewLevel: LiveViewNames}, LiveViewNames},
+		{"explicit_full", PlayerAccess{Status: AccessApproved, LiveViewLevel: LiveViewFull}, LiveViewFull},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.access.EffectiveLiveViewLevel(); got != tc.want {
+				t.Fatalf("EffectiveLiveViewLevel = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	ctx := context.Background()
+	st := openTestSQLite(t)
+	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "arc", UserSub: "u1", DisplayName: "Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, level := range []LiveViewLevel{LiveViewNone, LiveViewAnonymized, LiveViewNames, LiveViewFull} {
+		updated, err := st.UpdateArcadeProfileAccess(ctx, "arc", "u1", func(a *PlayerAccess) error {
+			a.Status = AccessApproved
+			a.AutoSave = true
+			a.SetLiveViewLevel(level)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("update %s: %v", level, err)
+		}
+		if updated.LiveViewLevel != level || updated.LiveView != (level == LiveViewFull) {
+			t.Fatalf("after update %s: got %+v", level, updated)
+		}
+		prof, err := st.GetArcadeProfile(ctx, "arc", "u1")
+		if err != nil {
+			t.Fatalf("get %s: %v", level, err)
+		}
+		if prof.Access.EffectiveLiveViewLevel() != level || prof.Access.CanLiveView() != (level == LiveViewFull) || prof.Access.CanViewPlayTimeline() != (level != LiveViewNone) {
+			t.Fatalf("round-trip %s: got %+v", level, prof.Access)
+		}
+	}
+}

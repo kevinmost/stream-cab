@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS arcade_profiles (
 	access_status TEXT NOT NULL DEFAULT '',
 	access_auto_save INTEGER NOT NULL DEFAULT 0,
 	access_live_view INTEGER NOT NULL DEFAULT 0,
+	access_live_view_level TEXT NOT NULL DEFAULT '',
 	access_requested_at INTEGER NOT NULL DEFAULT 0,
 	youtube_refresh_token_enc TEXT NOT NULL DEFAULT '',
 	youtube_access_token_enc TEXT NOT NULL DEFAULT '',
@@ -244,6 +245,7 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE arcade_profiles ADD COLUMN access_status TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE arcade_profiles ADD COLUMN access_auto_save INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE arcade_profiles ADD COLUMN access_live_view INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE arcade_profiles ADD COLUMN access_live_view_level TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE arcade_profiles ADD COLUMN access_requested_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN game_type TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cabs ADD COLUMN obs_capture_source TEXT NOT NULL DEFAULT ''`,
@@ -1124,9 +1126,9 @@ func (s *SQLiteStore) GetArcadeProfile(ctx context.Context, arcadeSlug, userSub 
 		created, updated      int64
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json, auto_save_sessions, auto_save_enabled_at, access_status, access_auto_save, access_live_view, access_requested_at, youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry, created_at, updated_at
+SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json, auto_save_sessions, auto_save_enabled_at, access_status, access_auto_save, access_live_view, access_live_view_level, access_requested_at, youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry, created_at, updated_at
 FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSub).
-		Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON, &autoSaveInt, &autoSaveEnabledAt, &p.Access.Status, &p.Access.AutoSave, &p.Access.LiveView, &accessRequestedAt, &refreshEnc, &accessEnc, &ytExpiry, &created, &updated)
+		Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON, &autoSaveInt, &autoSaveEnabledAt, &p.Access.Status, &p.Access.AutoSave, &p.Access.LiveView, &p.Access.LiveViewLevel, &accessRequestedAt, &refreshEnc, &accessEnc, &ytExpiry, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ArcadeProfile{}, ErrNotFound
 	}
@@ -1335,9 +1337,9 @@ func (s *SQLiteStore) UpdateArcadeProfileAccess(ctx context.Context, arcadeSlug,
 	var access PlayerAccess
 	var requestedAt int64
 	err = tx.QueryRowContext(ctx, `
-SELECT access_status, access_auto_save, access_live_view, access_requested_at
+SELECT access_status, access_auto_save, access_live_view, access_live_view_level, access_requested_at
 FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSub).
-		Scan(&access.Status, &access.AutoSave, &access.LiveView, &requestedAt)
+		Scan(&access.Status, &access.AutoSave, &access.LiveView, &access.LiveViewLevel, &requestedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PlayerAccess{}, ErrNotFound
 	}
@@ -1349,9 +1351,9 @@ FROM arcade_profiles WHERE arcade_slug = ? AND user_sub = ?`, arcadeSlug, userSu
 		return PlayerAccess{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `
-UPDATE arcade_profiles SET access_status = ?, access_auto_save = ?, access_live_view = ?, access_requested_at = ?, updated_at = ?
+UPDATE arcade_profiles SET access_status = ?, access_auto_save = ?, access_live_view = ?, access_live_view_level = ?, access_requested_at = ?, updated_at = ?
 WHERE arcade_slug = ? AND user_sub = ?`,
-		string(access.Status), boolToInt(access.AutoSave), boolToInt(access.LiveView), unixNanoOrZero(access.RequestedAt),
+		string(access.Status), boolToInt(access.AutoSave), boolToInt(access.LiveView), string(access.LiveViewLevel), unixNanoOrZero(access.RequestedAt),
 		unixNanoOrZero(time.Now()), arcadeSlug, userSub); err != nil {
 		return PlayerAccess{}, err
 	}
@@ -1364,7 +1366,7 @@ func (s *SQLiteStore) ListArcadeProfiles(ctx context.Context, arcadeSlug string)
 		return []ArcadeProfile{}, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json, auto_save_sessions, auto_save_enabled_at, access_status, access_auto_save, access_live_view, access_requested_at, created_at, updated_at
+SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json, auto_save_sessions, auto_save_enabled_at, access_status, access_auto_save, access_live_view, access_live_view_level, access_requested_at, created_at, updated_at
 FROM arcade_profiles WHERE arcade_slug = ? ORDER BY display_name ASC, user_sub ASC`, arcadeSlug)
 	if err != nil {
 		return nil, err
@@ -1381,7 +1383,7 @@ FROM arcade_profiles WHERE arcade_slug = ? ORDER BY display_name ASC, user_sub A
 			accessRequestedAt   int64
 			created, updated    int64
 		)
-		if err := rows.Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON, &autoSaveInt, &autoSaveEnabledAt, &p.Access.Status, &p.Access.AutoSave, &p.Access.LiveView, &accessRequestedAt, &created, &updated); err != nil {
+		if err := rows.Scan(&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON, &autoSaveInt, &autoSaveEnabledAt, &p.Access.Status, &p.Access.AutoSave, &p.Access.LiveView, &p.Access.LiveViewLevel, &accessRequestedAt, &created, &updated); err != nil {
 			return nil, err
 		}
 		p.GameTags = decodeGameTagsJSON(gameTagsJSON)
@@ -1404,7 +1406,7 @@ func (s *SQLiteStore) ListArcadeProfilesByUser(ctx context.Context, userSub stri
 	rows, err := s.db.QueryContext(ctx, `
 SELECT arcade_slug, user_sub, display_name, game_tags_json, game_tag_linked_at_json,
        auto_save_sessions, auto_save_enabled_at,
-       access_status, access_auto_save, access_live_view, access_requested_at,
+       access_status, access_auto_save, access_live_view, access_live_view_level, access_requested_at,
        youtube_refresh_token_enc, youtube_access_token_enc, youtube_token_expiry,
        created_at, updated_at
 FROM arcade_profiles
@@ -1429,7 +1431,7 @@ ORDER BY arcade_slug ASC`, userSub)
 		if err := rows.Scan(
 			&p.ArcadeSlug, &p.UserSub, &p.DisplayName, &gameTagsJSON, &gameTagLinkedAtJSON,
 			&autoSaveInt, &autoSaveEnabledAt,
-			&p.Access.Status, &p.Access.AutoSave, &p.Access.LiveView, &accessRequestedAt,
+			&p.Access.Status, &p.Access.AutoSave, &p.Access.LiveView, &p.Access.LiveViewLevel, &accessRequestedAt,
 			&refreshEnc, &accessEnc, &ytExpiry,
 			&created, &upd,
 		); err != nil {

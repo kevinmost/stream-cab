@@ -1,6 +1,7 @@
 import { type ReactNode, useId, useLayoutEffect, useRef } from "react";
 import { formatSpanDuration } from "../lib/hub";
 import type { AdminCabSummary, CabView } from "../types";
+import { isCabRecentlyActive } from "./playTimelineMath";
 
 export type Tone = "ok" | "warn" | "danger" | "neutral";
 
@@ -48,8 +49,18 @@ export function cabStatus(cab: CabView | AdminCabSummary): Chip {
   return { label: `Live · Recording${buffered}`, tone: "ok", pulse: true };
 }
 
+/** Simple activity state for non-Full play timeline cards. */
+export function cabActivityStatus(cab: CabView): Chip {
+  if (!cab.online) return { label: "Offline", tone: "neutral" };
+  if (isCabRecentlyActive(cab.play_timeline)) {
+    return { label: "Active", tone: "ok", pulse: true };
+  }
+  return { label: "Idle", tone: "neutral" };
+}
+
 export interface CollapsibleCardProps {
   title: string;
+  headerMiddle?: ReactNode;
   chips?: Chip[];
   /** Red, for things that are hard to undo. */
   danger?: boolean;
@@ -61,6 +72,7 @@ export interface CollapsibleCardProps {
 
 export function CollapsibleCard({
   title,
+  headerMiddle,
   chips = [],
   danger = false,
   open,
@@ -95,22 +107,42 @@ export function CollapsibleCard({
             danger ? "bg-danger/10 hover:bg-danger/20" : "hover:bg-elevated/60"
           } ${open ? "rounded-t-2xl" : "rounded-2xl"}`}
         >
-          <span className="flex min-w-0 flex-1 flex-col items-start gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-            <span
-              className={`max-w-full truncate text-base font-semibold ${
-                danger ? "text-red-200" : "text-ink"
-              }`}
-            >
-              {title}
-            </span>
-            {chips.length > 0 ? (
-              <span className="flex flex-wrap gap-1.5 sm:justify-end">
-                {chips.map((chip) => (
-                  <StatusChip key={chip.label} {...chip} />
-                ))}
+          {headerMiddle ? (
+            <span className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-3 gap-y-2 sm:flex-nowrap">
+              <span
+                className={`max-w-full shrink-0 truncate text-base font-semibold ${
+                  danger ? "text-red-200" : "text-ink"
+                }`}
+              >
+                {title}
               </span>
-            ) : null}
-          </span>
+              {chips.length > 0 ? (
+                <span className="flex flex-wrap gap-1.5 sm:order-3 sm:shrink-0 sm:justify-end">
+                  {chips.map((chip) => (
+                    <StatusChip key={chip.label} {...chip} />
+                  ))}
+                </span>
+              ) : null}
+              <span className="w-full min-w-0 sm:order-2 sm:w-auto sm:flex-1">{headerMiddle}</span>
+            </span>
+          ) : (
+            <span className="flex min-w-0 flex-1 flex-col items-start gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+              <span
+                className={`max-w-full truncate text-base font-semibold ${
+                  danger ? "text-red-200" : "text-ink"
+                }`}
+              >
+                {title}
+              </span>
+              {chips.length > 0 ? (
+                <span className="flex flex-wrap gap-1.5 sm:justify-end">
+                  {chips.map((chip) => (
+                    <StatusChip key={chip.label} {...chip} />
+                  ))}
+                </span>
+              ) : null}
+            </span>
+          )}
           <svg
             viewBox="0 0 20 20"
             fill="currentColor"

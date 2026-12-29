@@ -61,14 +61,15 @@ type adminCabView struct {
 }
 
 type adminPlayerView struct {
-	UserSub     string            `json:"user_sub"`
-	DisplayName string            `json:"display_name"`
-	Role        string            `json:"role"`   // player, admin, owner, or super_admin
-	Status      string            `json:"status"` // none, pending, approved, or blocked
-	AutoSave    bool              `json:"auto_save"`
-	LiveView    bool              `json:"live_view"`
-	RequestedAt *time.Time        `json:"requested_at,omitempty"`
-	GameTags    map[string]string `json:"game_tags,omitempty"`
+	UserSub       string            `json:"user_sub"`
+	DisplayName   string            `json:"display_name"`
+	Role          string            `json:"role"`   // player, admin, owner, or super_admin
+	Status        string            `json:"status"` // none, pending, approved, or blocked
+	AutoSave      bool              `json:"auto_save"`
+	LiveView      bool              `json:"live_view"`
+	LiveViewLevel string            `json:"live_view_level"`
+	RequestedAt   *time.Time        `json:"requested_at,omitempty"`
+	GameTags      map[string]string `json:"game_tags,omitempty"`
 }
 
 func arcadeRole(arcade cloudstore.Arcade, sub string, superAdmins []string) string {
@@ -92,7 +93,7 @@ func toAdminPlayerView(p cloudstore.ArcadeProfile, role string) adminPlayerView 
 	av := toAccessView(access)
 	v := adminPlayerView{
 		UserSub: p.UserSub, DisplayName: strings.TrimSpace(p.DisplayName), Role: role,
-		Status: av.Status, AutoSave: av.AutoSave, LiveView: av.LiveView, GameTags: p.GameTags,
+		Status: av.Status, AutoSave: av.AutoSave, LiveView: av.LiveView, LiveViewLevel: av.LiveViewLevel, GameTags: p.GameTags,
 	}
 	if !p.Access.RequestedAt.IsZero() {
 		v.RequestedAt = &p.Access.RequestedAt
@@ -845,9 +846,10 @@ func (s *Server) handleAdminUpdatePlayer(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		Status   cloudstore.AccessStatus `json:"status"`
-		AutoSave *bool                   `json:"auto_save"`
-		LiveView *bool                   `json:"live_view"`
+		Status        cloudstore.AccessStatus `json:"status"`
+		AutoSave      *bool                   `json:"auto_save"`
+		LiveView      *bool                   `json:"live_view"`
+		LiveViewLevel *string                 `json:"live_view_level"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
@@ -857,20 +859,40 @@ func (s *Server) handleAdminUpdatePlayer(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Status must be approved or blocked."})
 		return
 	}
+	var parsedLevel cloudstore.LiveViewLevel
+	if req.LiveViewLevel != nil {
+		var ok bool
+		parsedLevel, ok = cloudstore.ParseLiveViewLevel(strings.TrimSpace(*req.LiveViewLevel))
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Live view level must be none, anonymized, names, or full."})
+			return
+		}
+	}
 	_, err := s.store.UpdateArcadeProfileAccess(r.Context(), arcade.Slug, sub, func(a *cloudstore.PlayerAccess) error {
 		if req.Status != "" && req.Status != a.Status {
 			a.Status = req.Status
-			// New players can save their own songs but cannot watch the cabs.
-			a.AutoSave, a.LiveView = req.Status == cloudstore.AccessApproved, false
+			if req.Status == cloudstore.AccessApproved {
+				a.AutoSave = true
+				a.SetLiveViewLevel(cloudstore.LiveViewAnonymized)
+			} else {
+				a.AutoSave = false
+				a.SetLiveViewLevel(cloudstore.LiveViewNone)
+			}
 		}
-		if a.Status != cloudstore.AccessApproved && (req.AutoSave != nil || req.LiveView != nil) {
+		if a.Status != cloudstore.AccessApproved && (req.AutoSave != nil || req.LiveView != nil || req.LiveViewLevel != nil) {
 			return errPlayerNotApproved
 		}
 		if req.AutoSave != nil {
 			a.AutoSave = *req.AutoSave
 		}
-		if req.LiveView != nil {
-			a.LiveView = *req.LiveView
+		if req.LiveViewLevel != nil {
+			a.SetLiveViewLevel(parsedLevel)
+		} else if req.LiveView != nil {
+			if *req.LiveView {
+				a.SetLiveViewLevel(cloudstore.LiveViewFull)
+			} else {
+				a.SetLiveViewLevel(cloudstore.LiveViewNone)
+			}
 		}
 		return nil
 	})

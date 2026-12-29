@@ -420,7 +420,7 @@ func TestDemoContractGolden(t *testing.T) {
 	call(owner, "updateCabRecording", "PUT", adminCab+"/recording", `{"keep_recording":true}`)
 	call(owner, "configureOBS", "POST", adminCab+"/configure-obs", "")
 	call(owner, "setMemberGameTag", "PUT", admin+"/game-tags", `{"user_sub":"sub-player-a","game_type":"piu_phoenix_2","tag":"NOVA#7410"}`)
-	call(owner, "updatePlayer", "PUT", admin+"/players/sub-player-a", `{"live_view":true}`)
+	call(owner, "updatePlayer", "PUT", admin+"/players/sub-player-a", `{"live_view_level":"full"}`)
 	call(owner, "updatePlayer", "PUT", admin+"/players/sub-player-b", `{"status":"approved"}`)
 	call(owner, "removePlayer", "DELETE", admin+"/players/sub-player-a", "")
 	call(owner, "rotateCabToken", "POST", adminCab+"/rotate-token", "")

@@ -196,6 +196,7 @@
             "piu_phoenix_2": "string"
           },
           "live_view": "boolean",
+          "live_view_level": "string",
           "requested_at?": "string",
           "role": "string",
           "status": "string",
@@ -268,6 +269,21 @@
             "string"
           ],
           "online": "boolean",
+          "play_timeline?": {
+            "anonymized": "boolean",
+            "spans": [
+              {
+                "end_time": "string",
+                "is_me?": "boolean",
+                "label": "string",
+                "mapped?": "boolean",
+                "side": "number",
+                "start_time": "string"
+              }
+            ],
+            "window_end": "string",
+            "window_start": "string"
+          },
           "recording_active": "boolean",
           "recording_error?": "string",
           "split_supported": "boolean"
@@ -310,6 +326,7 @@
         "access": {
           "auto_save": "boolean",
           "live_view": "boolean",
+          "live_view_level": "string",
           "status": "string"
         },
         "display_name": "string",
@@ -331,6 +348,7 @@
           "auto_save": "boolean",
           "display_name": "string",
           "live_view": "boolean",
+          "live_view_level": "string",
           "requested_at": "string",
           "role": "string",
           "status": "string",
@@ -365,6 +383,20 @@
             "string"
           ],
           "online": "boolean",
+          "play_timeline?": {
+            "anonymized": "boolean",
+            "spans": [
+              {
+                "end_time": "string",
+                "label": "string",
+                "mapped?": "boolean",
+                "side": "number",
+                "start_time": "string"
+              }
+            ],
+            "window_end": "string",
+            "window_start": "string"
+          },
           "recording_active": "boolean",
           "recording_error?": "string",
           "split_supported": "boolean"
@@ -383,6 +415,7 @@
         "access": {
           "auto_save": "boolean",
           "live_view": "boolean",
+          "live_view_level": "string",
           "status": "string"
         },
         "display_name": "string",
@@ -511,6 +544,7 @@
       "access": {
         "auto_save": "boolean",
         "live_view": "boolean",
+        "live_view_level": "string",
         "status": "string"
       },
       "display_name": "string"
@@ -686,6 +720,7 @@
           "piu_phoenix_2": "string"
         },
         "live_view": "boolean",
+        "live_view_level": "string",
         "requested_at?": "string",
         "role": "string",
         "status": "string",

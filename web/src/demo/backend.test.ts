@@ -229,21 +229,52 @@ describe("the demo arcade", () => {
     const { api } = visit("player", storage);
     const { api: admin } = visit("admin", storage);
     const access = async () => (await api.getMe()).user!.access;
-    expect(await access()).toEqual({ status: "approved", auto_save: true, live_view: true });
+    expect(await access()).toEqual({
+      status: "approved",
+      auto_save: true,
+      live_view: true,
+      live_view_level: "full",
+    });
+    await admin.updatePlayer("demo-player", { live_view_level: "anonymized" });
+    const anonMe = await api.getMe();
+    expect(anonMe.user!.access.live_view_level).toBe("anonymized");
+    const anonPT = anonMe.cabs![0].play_timeline!;
+    expect(anonPT.anonymized).toBe(true);
+    for (const sp of anonPT.spans) {
+      expect(sp.label).toBeUndefined();
+      expect(sp.mapped).toBeUndefined();
+      expect(sp.is_me).toBeUndefined();
+      expect(sp.basic_mode).toBeUndefined();
+    }
+    await expect(api.getTimeline("demo-cab-2")).rejects.toMatchObject({ status: 403 });
+
+    await admin.updatePlayer("demo-player", { live_view_level: "names" });
+    const namedMe = await api.getMe();
+    expect(namedMe.cabs![0].play_timeline!.anonymized).toBe(false);
+    await expect(api.getTimeline("demo-cab-2")).rejects.toMatchObject({ status: 403 });
+
+    await admin.updatePlayer("demo-player", { live_view_level: "none" });
+    expect((await api.getMe()).cabs![0].play_timeline).toBeUndefined();
+
     await admin.updatePlayer("demo-player", { live_view: false });
     await expect(api.getTimeline("demo-cab-2")).rejects.toMatchObject({ status: 403 });
     await admin.updatePlayer("demo-player", { status: "blocked" });
     await expect(api.join("Me")).rejects.toMatchObject({ status: 403 });
     await expect(admin.updatePlayer("demo-player", { live_view: true })).rejects.toMatchObject({ status: 400 });
 
-    // Asking again after a removal is approved after 10 seconds, without live view.
+    // Asking again after a removal is approved after 10 seconds, defaulting to anonymized.
     await admin.removePlayer("demo-player");
     expect((await admin.getAdminOverview()).players.map((p) => p.user_sub)).not.toContain("demo-player");
     expect((await api.join("Me")).access.status).toBe("pending");
     pass(5_000);
     expect((await access()).status).toBe("pending");
     pass(5_000);
-    expect(await access()).toEqual({ status: "approved", auto_save: true, live_view: false });
+    expect(await access()).toEqual({
+      status: "approved",
+      auto_save: true,
+      live_view: false,
+      live_view_level: "anonymized",
+    });
   });
 
   it("shows waiting requests to admins only", async () => {

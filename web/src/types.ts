@@ -114,6 +114,7 @@ export interface UserProfile {
 }
 
 export type AccessStatus = "none" | "pending" | "approved" | "blocked";
+export type LiveViewLevel = "none" | "anonymized" | "names" | "full";
 
 /** What the arcade lets a player do on all of its cabs. */
 export interface PlayerAccess {
@@ -122,6 +123,24 @@ export interface PlayerAccess {
   auto_save: boolean;
   /** They can watch cabs and cut clips from the recording. */
   live_view: boolean;
+  live_view_level: LiveViewLevel;
+}
+
+export interface PlayTimelineSpan {
+  side: 1 | 2;
+  start_time: string;
+  end_time: string;
+  label?: string;
+  mapped?: boolean;
+  is_me?: boolean;
+  basic_mode?: boolean;
+}
+
+export interface PlayTimeline {
+  window_start: string;
+  window_end: string;
+  anonymized: boolean;
+  spans: PlayTimelineSpan[];
 }
 
 /** Storage settings of a cab that players notice. */
@@ -177,6 +196,7 @@ export interface CabView extends CabLimits {
   dvr_retention_hours: number;
   dvr_span_sec: number;
   last_seen_at: string;
+  play_timeline?: PlayTimeline;
 }
 
 export interface GameProfile {
@@ -503,6 +523,7 @@ export interface UpdatePlayerRequest {
   status?: "approved" | "blocked";
   auto_save?: boolean;
   live_view?: boolean;
+  live_view_level?: LiveViewLevel;
 }
 
 export interface UpdatePlayerResponse {

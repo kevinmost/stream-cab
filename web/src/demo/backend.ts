@@ -4,7 +4,16 @@
 
 import { formatResultShort, songClipTitle } from "../lib/hub";
 import { fitsOnDisk } from "../lib/storage";
-import type { ArcadeMode, CabStorage, PlayerAccess, ReplaceableClip, TestDetectionResult } from "../types";
+import type {
+  ArcadeMode,
+  CabStorage,
+  LiveViewLevel,
+  PlayerAccess,
+  PlayTimeline,
+  PlayTimelineSpan,
+  ReplaceableClip,
+  TestDetectionResult,
+} from "../types";
 import type { BuiltClip, ClipBuilder, ClipPiece } from "./clips";
 import {
   CAB_DEFAULTS,
@@ -33,6 +42,28 @@ const COMMAND_RUNNING_MS = 1_000;
 const COMMAND_DONE_MS = 2_500;
 const CLIP_QUEUED_MS = 1_500;
 const AUTO_SAVE_SETTLE_MS = 45_000;
+const PLAY_TIMELINE_WINDOW_MS = 2 * 60 * 60_000;
+const PLAY_TIMELINE_MERGE_GAP_MS = 5_000;
+
+function isLiveViewLevel(v: unknown): v is LiveViewLevel {
+  return v === "none" || v === "anonymized" || v === "names" || v === "full";
+}
+
+function effectiveLiveViewLevel(a: PlayerAccess): LiveViewLevel {
+  if (a.status !== "approved") return "none";
+  if (isLiveViewLevel(a.live_view_level)) return a.live_view_level;
+  return a.live_view ? "full" : "anonymized";
+}
+
+function normalizeAccess(a: PlayerAccess): PlayerAccess {
+  const live_view_level = effectiveLiveViewLevel(a);
+  return {
+    status: a.status,
+    auto_save: a.status === "approved" && a.auto_save,
+    live_view: live_view_level === "full",
+    live_view_level,
+  };
+}
 const DAY_MS = 24 * 60 * 60_000;
 const INVITE_LIFETIME_MS = 14 * 24 * 60 * 60_000;
 const GB = 1024 ** 3;
@@ -401,7 +432,12 @@ export class DemoBackend {
     const { store, now } = ctx;
     for (const p of store.profiles) {
       if (p.access.status !== "pending" || !p.approveAt || now < p.approveAt) continue;
-      p.access = { status: "approved", auto_save: true, live_view: false };
+      p.access = {
+        status: "approved",
+        auto_save: true,
+        live_view: false,
+        live_view_level: "anonymized",
+      };
       delete p.approveAt;
     }
     for (const clip of store.clips.filter((c) => c.expiresAt <= now)) this.opts.clips.forget(clip.id);
@@ -491,8 +527,10 @@ export class DemoBackend {
   }
 
   private access(store: DemoStore, sub: string): PlayerAccess {
-    if (this.isAdmin(store, sub)) return { status: "approved", auto_save: true, live_view: true };
-    return store.profiles.find((p) => p.sub === sub)?.access ?? NO_ACCESS;
+    if (this.isAdmin(store, sub)) {
+      return { status: "approved", auto_save: true, live_view: true, live_view_level: "full" };
+    }
+    return normalizeAccess(store.profiles.find((p) => p.sub === sub)?.access ?? NO_ACCESS);
   }
 
   private requireLiveView({ store, sub }: Context): void {
@@ -674,7 +712,12 @@ export class DemoBackend {
         needs_reconnect: false,
         game_tags: { ...profile?.tags },
       },
-      cabs: approved ? store.cabs.map((c) => this.cabView(ctx, c)) : [],
+      cabs: approved
+        ? store.cabs.map((c) => {
+            const pt = this.buildPlayTimeline(ctx, c, access.live_view_level);
+            return { ...this.cabView(ctx, c), ...(pt ? { play_timeline: pt } : {}) };
+          })
+        : [],
       clips: approved
         ? store.clips
             .filter((c) => c.sub === sub)
@@ -761,6 +804,103 @@ export class DemoBackend {
       raw_tag: tag,
       mapped: true,
       is_me: profile.sub === sub,
+    };
+  }
+
+  private buildPlayTimeline(
+    ctx: Context,
+    cab: StoredCab,
+    level: LiveViewLevel,
+  ): PlayTimeline | undefined {
+    if (level === "none" || !cab.gameType.trim()) return undefined;
+    const windowEnd = ctx.now;
+    const windowStart = windowEnd - PLAY_TIMELINE_WINDOW_MS;
+    const feed = this.feed(ctx.footage, cab);
+    const spans: PlayTimelineSpan[] = [];
+
+    const clampSpan = (rawStart: string, rawEnd: string): [number, number] | null => {
+      const s = Math.max(windowStart, Date.parse(rawStart));
+      const e = Math.min(windowEnd, Date.parse(rawEnd));
+      if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return null;
+      return [s, e];
+    };
+    const sortSpans = (items: PlayTimelineSpan[]) => {
+      items.sort(
+        (a, b) =>
+          a.side - b.side ||
+          Date.parse(a.start_time) - Date.parse(b.start_time) ||
+          Date.parse(a.end_time) - Date.parse(b.end_time),
+      );
+    };
+
+    if (level === "anonymized") {
+      for (const ann of feed?.annotations ?? []) {
+        const range = clampSpan(ann.start_time, ann.end_time);
+        if (!range) continue;
+        const [s, e] = range;
+        if (ann.raw_tags.length === 0) continue;
+        if (ann.side === 1 || ann.side === 2) {
+          spans.push({ side: ann.side, start_time: iso(s), end_time: iso(e) });
+          continue;
+        }
+        spans.push({ side: 1, start_time: iso(s), end_time: iso(e) });
+        if (ann.raw_tags.length >= 2) {
+          spans.push({ side: 2, start_time: iso(s), end_time: iso(e) });
+        }
+      }
+      sortSpans(spans);
+      const merged: PlayTimelineSpan[] = [];
+      for (const sp of spans) {
+        const prev = merged[merged.length - 1];
+        if (
+          prev &&
+          prev.side === sp.side &&
+          Date.parse(sp.start_time) <= Date.parse(prev.end_time) + PLAY_TIMELINE_MERGE_GAP_MS
+        ) {
+          if (Date.parse(sp.end_time) > Date.parse(prev.end_time)) {
+            prev.end_time = sp.end_time;
+          }
+          continue;
+        }
+        merged.push(sp);
+      }
+      return {
+        window_start: iso(windowStart),
+        window_end: iso(windowEnd),
+        anonymized: true,
+        spans: merged,
+      };
+    }
+
+    for (const ann of feed?.annotations ?? []) {
+      const range = clampSpan(ann.start_time, ann.end_time);
+      if (!range) continue;
+      const [s, e] = range;
+      const players = ann.raw_tags
+        .map((tag) => this.player(ctx, cab.gameType, tag))
+        .filter((p) => Boolean(p.raw_tag));
+      if (players.length === 0) continue;
+      const makeSpan = (side: 1 | 2, list: typeof players): PlayTimelineSpan => ({
+        side,
+        start_time: iso(s),
+        end_time: iso(e),
+        label: list.map((p) => p.label).join(" · "),
+        ...(list.some((p) => p.mapped) ? { mapped: true } : {}),
+        ...(list.some((p) => p.is_me) ? { is_me: true } : {}),
+      });
+      if (ann.side === 1 || ann.side === 2) {
+        spans.push(makeSpan(ann.side, players));
+      } else {
+        spans.push(makeSpan(1, players.slice(0, 1)));
+        if (players.length >= 2) spans.push(makeSpan(2, players.slice(1, 2)));
+      }
+    }
+    sortSpans(spans);
+    return {
+      window_start: iso(windowStart),
+      window_end: iso(windowEnd),
+      anonymized: false,
+      spans,
     };
   }
 
@@ -1030,15 +1170,40 @@ export class DemoBackend {
     if (status && status !== "approved" && status !== "blocked") {
       throw new HTTPError(400, "Status must be approved or blocked.");
     }
-    const access = { ...profile.access };
+    const access = { ...normalizeAccess(profile.access) };
     if ((status === "approved" || status === "blocked") && status !== access.status) {
-      Object.assign(access, { status, auto_save: status === "approved", live_view: false });
+      if (status === "approved") {
+        Object.assign(access, {
+          status,
+          auto_save: true,
+          live_view: false,
+          live_view_level: "anonymized" as LiveViewLevel,
+        });
+      } else {
+        Object.assign(access, {
+          status,
+          auto_save: false,
+          live_view: false,
+          live_view_level: "none" as LiveViewLevel,
+        });
+      }
     }
-    for (const key of ["auto_save", "live_view"] as const) {
-      const value = body[key];
-      if (typeof value !== "boolean") continue;
+    const rawLevel = body.live_view_level;
+    if (typeof rawLevel === "string") {
+      if (!isLiveViewLevel(rawLevel)) {
+        throw new HTTPError(400, "Live view level must be none, anonymized, names, or full.");
+      }
       if (access.status !== "approved") throw new HTTPError(400, "Approve this player first.");
-      access[key] = value;
+      access.live_view_level = rawLevel;
+      access.live_view = rawLevel === "full";
+    } else if (typeof body.live_view === "boolean") {
+      if (access.status !== "approved") throw new HTTPError(400, "Approve this player first.");
+      access.live_view_level = body.live_view ? "full" : "none";
+      access.live_view = body.live_view;
+    }
+    if (typeof body.auto_save === "boolean") {
+      if (access.status !== "approved") throw new HTTPError(400, "Approve this player first.");
+      access.auto_save = body.auto_save;
     }
     profile.access = access;
     delete profile.approveAt;

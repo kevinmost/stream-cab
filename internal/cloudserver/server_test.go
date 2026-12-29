@@ -260,7 +260,7 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 		Cabs []cabView `json:"cabs"`
 	}
 	_ = json.Unmarshal(meRaw, &meData)
-	if meData.User.Sub != "sub-alice" || len(meData.Cabs) != 0 || meData.User.Access != (accessView{Status: "none"}) {
+	if meData.User.Sub != "sub-alice" || len(meData.Cabs) != 0 || meData.User.Access != (accessView{Status: "none", LiveViewLevel: "none"}) {
 		t.Fatalf("unexpected arcade/me: %s", string(meRaw))
 	}
 
@@ -294,7 +294,7 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	}
 	_ = json.NewDecoder(joinOK.Body).Decode(&joinOut)
 	_ = joinOK.Body.Close()
-	if joinOK.StatusCode != http.StatusOK || joinOut.Access != (accessView{Status: "pending"}) {
+	if joinOK.StatusCode != http.StatusOK || joinOut.Access != (accessView{Status: "pending", LiveViewLevel: "none"}) {
 		t.Fatalf("valid join unexpected: %d %+v", joinOK.StatusCode, joinOut)
 	}
 
@@ -333,7 +333,7 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	}
 	_ = json.NewDecoder(renameResp.Body).Decode(&renameOut)
 	_ = renameResp.Body.Close()
-	if renameResp.StatusCode != http.StatusOK || renameOut.Access != (accessView{Status: "approved", AutoSave: true, LiveView: true}) || renameOut.DisplayName != "Alice PIU" {
+	if renameResp.StatusCode != http.StatusOK || renameOut.Access != (accessView{Status: "approved", AutoSave: true, LiveView: true, LiveViewLevel: "full"}) || renameOut.DisplayName != "Alice PIU" {
 		t.Fatalf("approved rename unexpected: %d %+v", renameResp.StatusCode, renameOut)
 	}
 

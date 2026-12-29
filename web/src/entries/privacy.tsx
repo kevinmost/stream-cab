@@ -12,7 +12,7 @@ function PrivacyPage() {
       <BrandHeader title="Privacy Policy" subtitle="Stream Cab" href="/" />
 
       <article className="space-y-6 rounded-2xl border border-border bg-surface p-6 text-sm leading-relaxed text-muted shadow-xl shadow-black/25 sm:p-8">
-        <p className="text-xs text-subtle">Last updated: December 28, 2026</p>
+        <p className="text-xs text-subtle">Last updated: December 29, 2026</p>
 
         <section className="space-y-2">
           <h2 className="text-base font-semibold text-ink">What Stream Cab does</h2>
@@ -71,8 +71,13 @@ function PrivacyPage() {
               </strong>{" "}
               When requesting access to an arcade, you choose any display name once per arcade
               (1–40 characters). It is stored per arcade and shown to that arcade&apos;s
-              administrators (so they can approve and manage your access) and to players granted live
-              view at that arcade on the DVR timeline, without revealing your Google identity.
+              administrators (so they can approve and manage your access) and to players granted{" "}
+              <strong className="font-semibold text-ink">With Names</strong> or{" "}
+              <strong className="font-semibold text-ink">Full</strong> live view at that arcade on
+              the play timeline and DVR timeline, without revealing your Google identity. Players on{" "}
+              <strong className="font-semibold text-ink">Anonymized</strong> (the default for newly
+              approved players) see only unnamed cabinet activity blocks, and players on{" "}
+              <strong className="font-semibold text-ink">None</strong> see no timeline at all.
             </li>
             <li>
               <strong className="font-semibold text-ink">
@@ -104,9 +109,15 @@ function PrivacyPage() {
           <p>
             While a cabinet is recording, its capture PC reads on-screen game tags, song titles,
             charts, and scores — including for players who have not signed up for Stream Cab — to
-            annotate the rolling DVR timeline. These annotations are visible to that arcade&apos;s
-            administrators and players granted live view, and are kept only for the cabinet&apos;s
-            rolling live-view retention window (6 hours by default, up to 24 hours).
+            annotate the rolling DVR timeline. Arcade admins control what each approved player sees
+            using a 4-tier Live View permission: <strong className="font-semibold text-ink">None</strong>{" "}
+            (hidden), <strong className="font-semibold text-ink">Anonymized</strong> (default — P1/P2
+            occupancy blocks over the last 2 hours with no names, tags, or video),{" "}
+            <strong className="font-semibold text-ink">With Names</strong> (player display names,
+            unlinked game tags, and Basic Mode over the last 2 hours, no song details or video), and{" "}
+            <strong className="font-semibold text-ink">Full</strong> (play timeline plus full live
+            DVR video, song annotations, and clip extraction). Data is kept only for the
+            cabinet&apos;s rolling live-view retention window (6 hours by default, up to 24 hours).
           </p>
         </section>
 

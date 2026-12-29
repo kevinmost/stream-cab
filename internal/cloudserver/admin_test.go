@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1182,5 +1183,217 @@ func TestPlayerPermissions(t *testing.T) {
 	want("rejoin", do(player, "POST", "/join", `{"display_name":"Ann"}`), http.StatusOK)
 	if p := status(); p.Status != "pending" || len(p.GameTags) != 0 {
 		t.Fatalf("after rejoining: %+v", p)
+	}
+}
+
+func TestPlayTimelineAndLiveViewLevels(t *testing.T) {
+	ctx := context.Background()
+	h := newAdminTestHarness(t, nil)
+	now := time.Now().UTC().Truncate(time.Second)
+	const slug = "play-arc"
+
+	if err := h.store.CreateArcade(ctx, cloudstore.Arcade{
+		Slug: slug, Name: "Play Arcade", OwnerSub: "sub-operator", Timezone: "UTC", TitlePrefix: "Play",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []cloudstore.Cab{
+		{ID: "piu-1", ArcadeSlug: slug, Name: "PIU 1", GameType: "piu_phoenix_2", DaemonTokenHash: "h1", LastSeenAt: now, CreatedAt: now, UpdatedAt: now},
+		{ID: "generic-1", ArcadeSlug: slug, Name: "Generic", DaemonTokenHash: "h2", LastSeenAt: now, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := h.store.UpsertCab(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.store.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{ArcadeSlug: slug, UserSub: "sub-alice", DisplayName: "Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetArcadeProfileGameTag(ctx, slug, "sub-alice", "piu_phoenix_2", "ALICE#1111"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{ArcadeSlug: slug, UserSub: "sub-player-a", DisplayName: "Viewer"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetArcadeProfileGameTag(ctx, slug, "sub-player-a", "piu_phoenix_2", "VIEWER#2222"); err != nil {
+		t.Fatal(err)
+	}
+	// Viewer starts pending so admin approval defaults can be tested.
+	setAccess(t, h.store, slug, "sub-player-a", cloudstore.PlayerAccess{Status: cloudstore.AccessPending, RequestedAt: now})
+
+	// Seed timeline with: >2h old span (excluded), boundary span (clamped), adjacent BasicMode + named spans (merged when anonymized).
+	if err := h.store.UpsertCabTimeline(ctx, cloudstore.CabTimeline{
+		CabID: "piu-1", ArcadeSlug: slug, UpdatedAt: now,
+		Annotations: []cloudstore.DVRAnnotation{
+			{StartTime: now.Add(-3 * time.Hour), EndTime: now.Add(-150 * time.Minute), Side: 1, RawTags: []string{"OLD#0001"}},
+			{StartTime: now.Add(-130 * time.Minute), EndTime: now.Add(-100 * time.Minute), Side: 1, RawTags: []string{"ALICE#1111"}},
+			{StartTime: now.Add(-40 * time.Minute), EndTime: now.Add(-30 * time.Minute), Side: 1, RawTags: []string{"VIEWER#2222"}},
+			{StartTime: now.Add(-29*time.Minute - 58*time.Second), EndTime: now.Add(-20 * time.Minute), BasicMode: true},
+			{StartTime: now.Add(-15 * time.Minute), EndTime: now.Add(-5 * time.Minute), Side: 2, RawTags: []string{"GUEST#9999"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := h.loginAs("operator")
+	viewer := h.loginAs("player-a")
+	do := func(cl *http.Client, method, path, body string) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, h.server.URL+"/api/arcades/"+slug+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := cl.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	// Reject invalid live_view_level and setting level before approval.
+	if code, _ := do(owner, "PUT", "/admin/players/sub-player-a", `{"live_view_level":"bogus"}`); code != http.StatusBadRequest {
+		t.Fatalf("invalid level = %d, want 400", code)
+	}
+	if code, _ := do(owner, "PUT", "/admin/players/sub-player-a", `{"live_view_level":"names"}`); code != http.StatusBadRequest {
+		t.Fatalf("level before approval = %d, want 400", code)
+	}
+
+	// Approval defaults to anonymized (live_view: false).
+	code, raw := do(owner, "PUT", "/admin/players/sub-player-a", `{"status":"approved"}`)
+	if code != http.StatusOK {
+		t.Fatalf("approve = %d %s", code, raw)
+	}
+	var upd struct {
+		Player adminPlayerView `json:"player"`
+	}
+	if err := json.Unmarshal(raw, &upd); err != nil {
+		t.Fatal(err)
+	}
+	if upd.Player.LiveViewLevel != "anonymized" || upd.Player.LiveView {
+		t.Fatalf("after approval: %+v, want anonymized & live_view=false", upd.Player)
+	}
+
+	getMe := func() ([]byte, map[string]any) {
+		t.Helper()
+		st, b := do(viewer, "GET", "/me", "")
+		if st != http.StatusOK {
+			t.Fatalf("GET /me = %d %s", st, b)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		return b, m
+	}
+
+	// Anonymized: no names, tags, is_me, basic_mode in raw play_timeline JSON; adjacent P1+BasicMode merged; generic cab omitted.
+	_, me := getMe()
+	cabs := me["cabs"].([]any)
+	var piuCab, genCab map[string]any
+	for _, item := range cabs {
+		cm := item.(map[string]any)
+		if cm["id"] == "piu-1" {
+			piuCab = cm
+		} else if cm["id"] == "generic-1" {
+			genCab = cm
+		}
+	}
+	if _, hasPT := genCab["play_timeline"]; hasPT {
+		t.Fatalf("expected cab without game_type to omit play_timeline: %+v", genCab)
+	}
+	ptRaw, _ := json.Marshal(piuCab["play_timeline"])
+	ptStr := string(ptRaw)
+	for _, leak := range []string{"Alice", "ALICE#1111", "VIEWER#2222", "GUEST#9999", "OLD#0001", "Basic Mode", "basic_mode", "is_me", "mapped", "label"} {
+		if strings.Contains(ptStr, leak) {
+			t.Fatalf("anonymized play_timeline leaked %q: %s", leak, ptStr)
+		}
+	}
+	var anonPT playTimelineView
+	if err := json.Unmarshal(ptRaw, &anonPT); err != nil {
+		t.Fatal(err)
+	}
+	if !anonPT.Anonymized || len(anonPT.Spans) != 4 {
+		// P1: clamped -120..-100, merged -40..-20 (VIEWER + BasicMode); P2: BasicMode -30..-20, GUEST -15..-5.
+		t.Fatalf("anonymized play_timeline = %+v, want anonymized=true and 4 spans", anonPT)
+	}
+	if code, _ := do(viewer, "GET", "/cabs/piu-1/dvr/timeline", ""); code != http.StatusForbidden {
+		t.Fatalf("anonymized /dvr/timeline = %d, want 403", code)
+	}
+
+	// With Names: shows labels, self-highlight, Basic Mode, unlinked tags, but still 403 on DVR/HLS/split/clips.
+	if code, _ := do(owner, "PUT", "/admin/players/sub-player-a", `{"live_view_level":"names"}`); code != http.StatusOK {
+		t.Fatalf("set names = %d", code)
+	}
+	_, me = getMe()
+	for _, item := range me["cabs"].([]any) {
+		cm := item.(map[string]any)
+		if cm["id"] == "piu-1" {
+			piuCab = cm
+		}
+	}
+	ptRaw, _ = json.Marshal(piuCab["play_timeline"])
+	var namedPT playTimelineView
+	if err := json.Unmarshal(ptRaw, &namedPT); err != nil {
+		t.Fatal(err)
+	}
+	if namedPT.Anonymized || len(namedPT.Spans) != 5 {
+		t.Fatalf("names play_timeline = %+v, want anonymized=false and 5 spans", namedPT)
+	}
+	var sawAlice, sawSelf, sawBasic, sawGuest bool
+	for _, sp := range namedPT.Spans {
+		if sp.Label == "Alice" && sp.Mapped && !sp.IsMe {
+			sawAlice = true
+		}
+		if sp.Label == "Viewer" && sp.IsMe {
+			sawSelf = true
+		}
+		if sp.Label == "Basic Mode" && sp.BasicMode {
+			sawBasic = true
+		}
+		if sp.Label == "GUEST#9999" && !sp.Mapped {
+			sawGuest = true
+		}
+	}
+	if !sawAlice || !sawSelf || !sawBasic || !sawGuest {
+		t.Fatalf("names play_timeline missing expected labels (alice=%v self=%v basic=%v guest=%v): %+v", sawAlice, sawSelf, sawBasic, sawGuest, namedPT.Spans)
+	}
+	for _, route := range []struct{ m, p, b string }{
+		{"GET", "/cabs/piu-1/dvr/timeline", ""},
+		{"GET", "/cabs/piu-1/dvr/hls/playlist.m3u8", ""},
+		{"POST", "/cabs/piu-1/dvr/split", ""},
+		{"POST", "/cabs/piu-1/clips", fmt.Sprintf(`{"start_time":%q,"end_time":%q,"title":"No"}`, now.Add(-10*time.Minute).Format(time.RFC3339), now.Add(-9*time.Minute).Format(time.RFC3339))},
+	} {
+		if code, _ := do(viewer, route.m, route.p, route.b); code != http.StatusForbidden {
+			t.Fatalf("names %s %s = %d, want 403", route.m, route.p, code)
+		}
+	}
+
+	// Explicit None: omits play_timeline completely and denies DVR.
+	if code, _ := do(owner, "PUT", "/admin/players/sub-player-a", `{"live_view_level":"none"}`); code != http.StatusOK {
+		t.Fatalf("set none = %d", code)
+	}
+	_, me = getMe()
+	for _, item := range me["cabs"].([]any) {
+		cm := item.(map[string]any)
+		if _, hasPT := cm["play_timeline"]; hasPT {
+			t.Fatalf("none mode must omit play_timeline: %+v", cm)
+		}
+	}
+
+	// Full: includes named play_timeline and grants /dvr/timeline 200.
+	if code, _ := do(owner, "PUT", "/admin/players/sub-player-a", `{"live_view_level":"full"}`); code != http.StatusOK {
+		t.Fatalf("set full = %d", code)
+	}
+	_, me = getMe()
+	for _, item := range me["cabs"].([]any) {
+		cm := item.(map[string]any)
+		if cm["id"] == "piu-1" && cm["play_timeline"] == nil {
+			t.Fatalf("full mode missing play_timeline on piu-1")
+		}
+	}
+	if code, _ := do(viewer, "GET", "/cabs/piu-1/dvr/timeline", ""); code != http.StatusOK {
+		t.Fatalf("full /dvr/timeline = %d, want 200", code)
 	}
 }

@@ -149,7 +149,12 @@ export const CAB_DEFAULTS = {
   keepRecording: true,
 };
 
-export const NO_ACCESS: PlayerAccess = { status: "none", auto_save: false, live_view: false };
+export const NO_ACCESS: PlayerAccess = {
+  status: "none",
+  auto_save: false,
+  live_view: false,
+  live_view_level: "none",
+};
 
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -160,7 +165,12 @@ export function subForMode(mode: ArcadeMode): string {
 
 export function newStore(footage: DemoFootage, now: number, timezone: string): DemoStore {
   const joined = now - 30 * DAY_MS;
-  const full: PlayerAccess = { status: "approved", auto_save: true, live_view: true };
+  const full: PlayerAccess = {
+    status: "approved",
+    auto_save: true,
+    live_view: true,
+    live_view_level: "full",
+  };
   const profile = (
     sub: string,
     name: string,
@@ -198,7 +208,12 @@ export function newStore(footage: DemoFootage, now: number, timezone: string): D
       profile(OWNER_SUB, "Demo Owner", full),
       profile(PLAYER_SUB, "You", full, footage.viewer_tag),
       profile("demo-coadmin", "Sam (sample)", full),
-      profile("demo-member", "Riley (sample)", { ...full, live_view: false }, "SAMPLE#0001"),
+      profile(
+        "demo-member",
+        "Riley (sample)",
+        { ...full, live_view: false, live_view_level: "anonymized" },
+        "SAMPLE#0001",
+      ),
       profile("demo-request", "Alex (sample)", { ...NO_ACCESS, status: "pending" }),
     ],
     cabs: [
