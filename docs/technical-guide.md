@@ -38,19 +38,23 @@ Windows OBS PC (stream-cab-daemon.exe)
 
 ## Cabinet Daemon Setup (Windows + OBS)
 
-1. In **`https://stream.cab/admin`**, create a cabinet.
-2. Copy the one-time **Cab Daemon Token** (rotatable anytime under **DANGER ZONE** on `/admin/<slug>`).
-3. On that cabinet's Windows OBS PC, run the installer in PowerShell:
+1. In **`https://stream.cab/admin`**, create a cabinet to get a **15-minute single-use pairing code** (`CB-XXXX-XXXX`) and a PowerShell one-liner with your server URL baked in.
+2. On that cabinet's Windows OBS PC, run the installer in PowerShell and enter the pairing code when prompted:
 
 ```powershell
-irm https://raw.githubusercontent.com/kevinmost/stream-cab/main/scripts/install-daemon.ps1 | iex
+$env:STREAM_CAB_SERVER_URL = 'https://stream.cab'; irm https://raw.githubusercontent.com/kevinmost/stream-cab/main/scripts/install-daemon.ps1 | iex
 ```
 
-The installer downloads and verifies `stream-cab-daemon.exe` from GitHub Releases (SHA-256 + Ed25519 signature; pin a specific tag with `$env:STREAM_CAB_VERSION`), installs `ffmpeg` via `winget` if missing, runs the interactive DPAPI setup wizard (sealing `cab_token` and `obs_ws_password`), and registers a silent `conhost.exe --headless` startup Scheduled Task (`StreamCab-Daemon`).
+The installer downloads and verifies `stream-cab-daemon.exe` from GitHub Releases (SHA-256 + Ed25519 signature; pin a specific tag with `$env:STREAM_CAB_VERSION`), installs `ffmpeg` via `winget` if missing (refreshing `PATH`), runs `stream-cab-daemon.exe pair` (exchanging `CB-XXXX-XXXX` for a fresh token sealed with Windows DPAPI), and registers a silent `conhost.exe --headless` startup Scheduled Task (`StreamCab-Daemon`).
 
-During setup, the daemon automatically:
-- **Detects or enables OBS WebSocket** by reading/updating OBS's `plugin_config/obs-websocket/config.json` (generating and sealing a password if needed).
-- **Inspects and configures your active OBS profile** over WebSocket v5: sets Output Mode to `Advanced`, Recording Format to `Matroska Video (.mkv)` (avoiding Hybrid MP4's time-splitting bug), Recording Type to `Standard`, and enables **Automatic File Splitting** by time (default `5` min). When migrating from Simple mode, it preserves your existing recording folder and selects `(Use stream encoder)` for zero extra encoding overhead.
+The CLI `setup` wizard and `daemon.json` remain available as an advanced fallback.
+
+After pairing, finish setup from the **Setup checklist** inside the cab card on `/admin/<slug>` (auto-hides once all 5 steps pass, and reappears if any step regresses):
+- **Daemon online:** Generate a fresh pairing code anytime without interrupting a working cab; **Danger Zone → Rotate token** revokes the old token immediately and returns a new pairing code.
+- **FFmpeg ready:** Click **Install FFmpeg** to install via `winget` and hot-swap FFmpeg paths without restarting the daemon.
+- **OBS WebSocket self-healing & safe control:** If OBS WebSocket is already on, the daemon silently syncs the port and password into DPAPI (and re-syncs on auth failure). If OBS is closed with WebSocket off, it enables WebSocket in `config.json` automatically. It never modifies `config.json` while OBS is running and never force-kills OBS (**Launch OBS** / **Restart OBS** refuse while live streaming and abort if graceful close exceeds 15s).
+- **Recommended DVR settings:** Click **Apply recommended settings** (sets Output Mode to `Advanced`, Recording Format to `Matroska Video (.mkv)`, Recording Type to `Standard`, and time-based splitting). If switching from Simple to Advanced requires a restart, click **Restart OBS to finish setup**.
+- **Game & capture source:** Pick a game and OBS capture source, or click **Skip — DVR only**.
 
 > **Existing cabs / profile switches:** Use **Apply recommended settings** under **Recording** on `/admin/<slug>`, or run `C:\stream-cab-daemon\stream-cab-daemon.exe configure-obs` on the PC, to inspect or re-apply recommended OBS DVR settings. The daemon also monitors your active OBS profile for drift and surfaces an amber **OBS Config Warning** on `/admin/<slug>` if settings change.
 
@@ -89,7 +93,7 @@ At a player's clip limit, a new automatic clip replaces their oldest automatic c
   journalctl -u stream-cab -n 100 --no-pager
   journalctl -u caddy -n 100 --no-pager
   ```
-- **Windows Cab Daemon:** Rotating structured logs are written to `C:\stream-cab-daemon\data-daemon\daemon.log` (backups `daemon.log.1`–`daemon.log.3`). Tail live logs in PowerShell:
+- **Windows Cab Daemon:** Rotating structured logs are written to `C:\stream-cab-daemon\data-daemon\daemon.log` (backups `daemon.log.1`–`daemon.log.3`). Arcade admins can inspect the last 250 lines live from **Daemon logs** inside each cab card on `/admin/<slug>` (fetched over the cab tunnel with secrets redacted, with **Refresh**, **Auto-tail (5s)**, **All / Warn+Error** filter, and **Download .log**). Or tail locally in PowerShell:
   ```powershell
   Get-Content "C:\stream-cab-daemon\data-daemon\daemon.log" -Tail 50 -Wait
   ```

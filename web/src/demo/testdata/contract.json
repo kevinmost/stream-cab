@@ -44,7 +44,16 @@
         "split_supported": "boolean",
         "updated_at": "string"
       },
-      "cab_token": "string"
+      "cab_token": "string",
+      "pairing_code": "string",
+      "pairing_expires_at": "string"
+    },
+    "status": 201
+  },
+  "createCabPairingCode": {
+    "body": {
+      "expires_at": "string",
+      "pairing_code": "string"
     },
     "status": 201
   },
@@ -126,9 +135,11 @@
           "clip_retention_days": "number",
           "controllable": "boolean",
           "daemon_version?": "string",
+          "diagnostics_reported": "boolean",
           "dvr_chunk_count": "number",
           "dvr_retention_hours": "number",
           "dvr_span_sec": "number",
+          "ffmpeg_available": "boolean",
           "game_type?": "string",
           "id": "string",
           "keep_recording": "boolean",
@@ -147,9 +158,13 @@
             }
           ],
           "obs_connected": "boolean",
+          "obs_detail?": "string",
+          "obs_restart_required?": "boolean",
+          "obs_running?": "boolean",
           "obs_sources?": [
             "string"
           ],
+          "obs_state?": "string",
           "obs_version?": "string",
           "online": "boolean",
           "recording_active": "boolean",
@@ -171,7 +186,8 @@
             "recordings_free_bytes": "number",
             "recordings_total_bytes": "number",
             "same_drive": "boolean"
-          }
+          },
+          "winget_available": "boolean"
         }
       ],
       "coadmin_invites": [
@@ -219,6 +235,16 @@
           "name": "string"
         }
       ]
+    },
+    "status": 200
+  },
+  "getCabLogs": {
+    "body": {
+      "lines": [
+        "string"
+      ],
+      "total_bytes": "number",
+      "truncated": "boolean"
     },
     "status": 200
   },
@@ -539,6 +565,22 @@
     },
     "status": 200
   },
+  "installFFmpeg": {
+    "body": {
+      "command": {
+        "arcade_slug": "string",
+        "cab_id": "string",
+        "created_at": "string",
+        "expires_at": "string",
+        "id": "string",
+        "status": "string",
+        "status_detail": "string",
+        "type": "string",
+        "updated_at": "string"
+      }
+    },
+    "status": 202
+  },
   "join": {
     "body": {
       "access": {
@@ -550,6 +592,22 @@
       "display_name": "string"
     },
     "status": 200
+  },
+  "launchOBS": {
+    "body": {
+      "command": {
+        "arcade_slug": "string",
+        "cab_id": "string",
+        "created_at": "string",
+        "expires_at": "string",
+        "id": "string",
+        "status": "string",
+        "status_detail": "string",
+        "type": "string",
+        "updated_at": "string"
+      }
+    },
+    "status": 202
   },
   "logout": {
     "body": {
@@ -585,6 +643,22 @@
     },
     "status": 202
   },
+  "restartOBS": {
+    "body": {
+      "command": {
+        "arcade_slug": "string",
+        "cab_id": "string",
+        "created_at": "string",
+        "expires_at": "string",
+        "id": "string",
+        "status": "string",
+        "status_detail": "string",
+        "type": "string",
+        "updated_at": "string"
+      }
+    },
+    "status": 202
+  },
   "retryJob": {
     "body": {
       "error": "string"
@@ -593,7 +667,9 @@
   },
   "rotateCabToken": {
     "body": {
-      "cab_token": "string"
+      "cab_token": "string",
+      "pairing_code": "string",
+      "pairing_expires_at": "string"
     },
     "status": 200
   },
@@ -667,6 +743,7 @@
         "recording_active": "boolean",
         "recording_error?": "string",
         "report?": {
+          "ffmpeg_available": "boolean",
           "keep_recording": "boolean",
           "obs_changes": [
             {
@@ -675,6 +752,10 @@
               "label": "string"
             }
           ],
+          "obs_detail": "string",
+          "obs_restart_required": "boolean",
+          "obs_running": "boolean",
+          "obs_state": "string",
           "split_minutes": "number",
           "storage": {
             "auto_save_paused": "boolean",
@@ -691,8 +772,10 @@
             "recordings_free_bytes": "number",
             "recordings_total_bytes": "number",
             "same_drive": "boolean"
-          }
+          },
+          "winget_available": "boolean"
         },
+        "setup_game_skipped?": "boolean",
         "split_supported": "boolean",
         "updated_at": "string"
       }

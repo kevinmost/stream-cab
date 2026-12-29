@@ -17,6 +17,65 @@ import (
 
 // --- Outbound Cab Daemon APIs ---
 
+func (s *Server) handleDaemonPair(w http.ResponseWriter, r *http.Request) {
+	ip := requestClientIP(r)
+	if !s.pairLimiter.allow(ip) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many pairing attempts. Please wait a minute and try again."})
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	code := strings.ToUpper(strings.TrimSpace(req.Code))
+	if code == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Pairing code is required."})
+		return
+	}
+	inv, err := s.store.RedeemInviteCode(r.Context(), code, "cab-pair:"+ip, cloudstore.InviteCabPair, "")
+	if errors.Is(err, cloudstore.ErrInviteInvalid) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Pairing code is invalid, already used, or expired. Generate a new code in the Admin UI."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("RedeemInviteCode failed for daemon pair", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to verify pairing code."})
+		return
+	}
+	cab, err := s.store.GetCab(r.Context(), inv.Label)
+	if errors.Is(err, cloudstore.ErrNotFound) || (err == nil && !strings.EqualFold(cab.ArcadeSlug, inv.ArcadeSlug)) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cab not found for this pairing code."})
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Error("GetCab failed during daemon pair", "cab_id", inv.Label, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
+		return
+	}
+	rawToken, err := crypto.RandomToken(32)
+	if err != nil {
+		s.cfg.Logger.Error("RandomToken failed during daemon pair", "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to issue cab token."})
+		return
+	}
+	if err := s.store.SetCabTokenHash(r.Context(), cab.ID, crypto.HashToken(rawToken)); err != nil {
+		s.cfg.Logger.Error("SetCabTokenHash failed during daemon pair", "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save cab token."})
+		return
+	}
+	s.tunnels.Disconnect(cab.ID)
+	s.cfg.Logger.Info("Paired cab daemon", "arcade", cab.ArcadeSlug, "cab_id", cab.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cab_id":      cab.ID,
+		"cab_name":    cab.Name,
+		"arcade_slug": cab.ArcadeSlug,
+		"cab_token":   rawToken,
+	})
+}
+
 func (s *Server) authenticateDaemon(w http.ResponseWriter, r *http.Request) (cloudstore.Cab, bool) {
 	fail := func() (cloudstore.Cab, bool) {
 		if !s.badDaemonTokenLimiter.allow(requestClientIP(r)) {

@@ -1,5 +1,6 @@
 import type {
   AdminOverviewResponse,
+  CabLogsResponse,
   CabTimelineResponse,
   ClipItem,
   CommandStatus,
@@ -13,6 +14,7 @@ import type {
   JobItem,
   JoinResponse,
   MeResponse,
+  PairingCodeResponse,
   PlatformMeResponse,
   RedeemCoAdminResponse,
   RedeemInviteResponse,
@@ -360,6 +362,51 @@ export function createArcadeAPI(slug: string) {
         `${base}/admin/cabs/${encodeURIComponent(cabID)}/configure-obs`,
         { method: "POST" },
       );
+    },
+
+    launchOBS(cabID: string): Promise<{ command: CommandStatus }> {
+      return fetchJSON<{ command: CommandStatus }>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/obs/launch`,
+        { method: "POST" },
+      );
+    },
+
+    restartOBS(cabID: string): Promise<{ command: CommandStatus }> {
+      return fetchJSON<{ command: CommandStatus }>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/obs/restart`,
+        { method: "POST" },
+      );
+    },
+
+    installFFmpeg(cabID: string): Promise<{ command: CommandStatus }> {
+      return fetchJSON<{ command: CommandStatus }>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/install-ffmpeg`,
+        { method: "POST" },
+      );
+    },
+
+    createCabPairingCode(cabID: string): Promise<PairingCodeResponse> {
+      return fetchJSON<PairingCodeResponse>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/pairing-code`,
+        { method: "POST" },
+      );
+    },
+
+    getCabLogs(
+      cabID: string,
+      opts: { lines?: number; level?: "all" | "warn" } = {},
+    ): Promise<CabLogsResponse> {
+      const qs = new URLSearchParams();
+      if (opts.lines) qs.set("lines", String(opts.lines));
+      if (opts.level === "warn") qs.set("level", "warn");
+      const query = qs.toString();
+      return fetchJSON<CabLogsResponse>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/logs${query ? `?${query}` : ""}`,
+      );
+    },
+
+    cabLogsDownloadURL(cabID: string): string {
+      return `${base}/admin/cabs/${encodeURIComponent(cabID)}/logs?download=1`;
     },
 
     testCabDetection(cabID: string): Promise<{ command: CommandStatus }> {

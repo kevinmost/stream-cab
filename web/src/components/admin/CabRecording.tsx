@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { ArcadeAPI } from "../../lib/api";
 import type { AdminCabSummary } from "../../types";
 import { useConfirmDialog } from "../ConfirmDialog";
+import { obsStateSummary } from "./CabSetupChecklist";
 import { whyNotControllable } from "./CabStorageSettings";
 import {
   type Act,
@@ -20,10 +21,12 @@ export function CabRecording({
   api,
   cab,
   act,
+  onRefresh,
 }: {
   api: ArcadeAPI;
   cab: AdminCabSummary;
   act: Act;
+  onRefresh?: () => void | Promise<void>;
 }) {
   const [split, setSplit] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
@@ -69,7 +72,7 @@ export function CabRecording({
         tone: "warn",
       })
     ) {
-      void runJob("configure", () => api.configureOBS(cab.id), 60_000);
+      void runJob("configure", () => api.configureOBS(cab.id), 65_000, onRefresh);
     }
   };
 
@@ -123,9 +126,78 @@ export function CabRecording({
         </p>
 
         {blocked ? null : !cab.obs_connected ? (
-          <p className="text-xs text-subtle">OBS is not connected, so its settings are unknown.</p>
+          <div className="space-y-2">
+            <p className="text-xs text-amber-200">{obsStateSummary(cab)}</p>
+            {cab.obs_state === "not_running" ? (
+              <button
+                type="button"
+                disabled={job?.running}
+                onClick={() =>
+                  void runJob("launch_obs", () => api.launchOBS(cab.id), 65_000, onRefresh)
+                }
+                className={plainButton}
+              >
+                Launch OBS
+              </button>
+            ) : cab.obs_state === "websocket_disabled" || cab.obs_state === "auth_failed" ? (
+              <button
+                type="button"
+                disabled={job?.running}
+                onClick={async () => {
+                  if (
+                    await confirm({
+                      title:
+                        cab.obs_state === "websocket_disabled"
+                          ? `Enable WebSocket and restart OBS on ${cab.name}?`
+                          : `Reset WebSocket and restart OBS on ${cab.name}?`,
+                      message:
+                        "OBS will close normally (never force-killed), update its WebSocket config, and relaunch. Aborts if OBS is live streaming or refuses to close.",
+                      confirmLabel: "Restart OBS",
+                      tone: "warn",
+                    })
+                  ) {
+                    void runJob("restart_obs", () => api.restartOBS(cab.id), 65_000, onRefresh);
+                  }
+                }}
+                className={plainButton}
+              >
+                {cab.obs_state === "websocket_disabled"
+                  ? "Enable WebSocket & restart OBS"
+                  : "Reset WebSocket & restart OBS"}
+              </button>
+            ) : null}
+          </div>
         ) : changes.length === 0 ? (
-          <p className="text-xs text-emerald-200">OBS uses the recommended settings.</p>
+          <div className="space-y-2">
+            <p className="text-xs text-emerald-200">OBS uses the recommended settings.</p>
+            {cab.obs_restart_required ? (
+              <div className="space-y-2">
+                <p className="text-xs text-amber-200">
+                  Restart OBS once so the switch from Simple to Advanced mode takes effect.
+                </p>
+                <button
+                  type="button"
+                  disabled={job?.running}
+                  onClick={async () => {
+                    if (
+                      await confirm({
+                        title: `Restart OBS on ${cab.name} to finish setup?`,
+                        message:
+                          "OBS will close normally and relaunch so MKV splitting takes effect. Aborts if OBS is live streaming.",
+                        confirmLabel: "Restart OBS",
+                        tone: "warn",
+                      })
+                    ) {
+                      void runJob("restart_obs", () => api.restartOBS(cab.id), 65_000, onRefresh);
+                    }
+                  }}
+                  className={plainButton}
+                >
+                  Restart OBS to finish setup
+                </button>
+              </div>
+            ) : null}
+          </div>
         ) : (
           <div className="space-y-2">
             <p className="text-xs font-medium text-amber-200">

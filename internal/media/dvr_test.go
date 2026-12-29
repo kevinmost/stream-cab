@@ -322,6 +322,26 @@ func TestPruneCachesAndClipPathSafety(t *testing.T) {
 	}
 }
 
+func TestSetFFmpegPathsConcurrent(t *testing.T) {
+	mgr := NewDVRManager("", 6*time.Hour, t.TempDir(), t.TempDir(), t.TempDir(), "", "old-ffmpeg", "old-ffprobe", nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 50 {
+			mgr.SetFFmpegPaths("new-ffmpeg", "new-ffprobe")
+			_, _ = mgr.ffmpegPaths()
+		}
+	}()
+	for range 50 {
+		_, _ = mgr.ffmpegPaths()
+	}
+	<-done
+	ff, fp := mgr.ffmpegPaths()
+	if ff != "new-ffmpeg" || fp != "new-ffprobe" {
+		t.Fatalf("ffmpegPaths() = (%q, %q), want (new-ffmpeg, new-ffprobe)", ff, fp)
+	}
+}
+
 func writeFailingTool(t *testing.T, name string) string {
 	t.Helper()
 	dir := t.TempDir()

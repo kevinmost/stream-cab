@@ -959,6 +959,9 @@ func (s *FirestoreStore) UpdateCabSettings(ctx context.Context, cabID string, se
 	if settings.LowBitratePreview != nil {
 		updates = append(updates, firestore.Update{Path: "low_bitrate_preview", Value: *settings.LowBitratePreview})
 	}
+	if settings.SetupGameSkipped != nil {
+		updates = append(updates, firestore.Update{Path: "setup_game_skipped", Value: *settings.SetupGameSkipped})
+	}
 	for path, v := range map[string]*int{
 		"live_retention_hours": settings.LiveRetentionHours,
 		"clip_retention_days":  settings.ClipRetentionDays,

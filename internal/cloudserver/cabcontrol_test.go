@@ -319,3 +319,116 @@ func TestDaemonReconcileClips(t *testing.T) {
 		t.Fatalf("the expired clip's preview is still cached (%d bytes)", n)
 	}
 }
+
+func TestPairingCodesRotationAndRemoteCommands(t *testing.T) {
+	e := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+
+	// Create cab returns a 15-minute CB- pairing code.
+	var created struct {
+		Cab               cloudstore.Cab `json:"cab"`
+		CabToken          string         `json:"cab_token"`
+		PairingCode       string         `json:"pairing_code"`
+		PairingExpiresAt  time.Time      `json:"pairing_expires_at"`
+	}
+	if code := e.call(t, e.ownerCl, "POST", "/api/arcades/club-piu/admin/cabs", map[string]string{"id": "pair-cab", "name": "Pair Cab"}, &created); code != http.StatusCreated {
+		t.Fatalf("createCab = %d", code)
+	}
+	if !strings.HasPrefix(created.PairingCode, "CB-") || created.PairingExpiresAt.Before(time.Now().Add(10*time.Minute)) {
+		t.Fatalf("unexpected pairing code: %q exp=%v", created.PairingCode, created.PairingExpiresAt)
+	}
+
+	// Pair endpoint exchanges code once for a fresh token.
+	var paired struct {
+		CabID    string `json:"cab_id"`
+		CabToken string `json:"cab_token"`
+	}
+	if code := e.call(t, http.DefaultClient, "POST", "/daemon/v1/pair", map[string]string{"code": strings.ToLower(created.PairingCode)}, &paired); code != http.StatusOK {
+		t.Fatalf("pair = %d", code)
+	}
+	if paired.CabID != "pair-cab" || paired.CabToken == "" || paired.CabToken == created.CabToken {
+		t.Fatalf("unexpected pair reply: %+v", paired)
+	}
+	// Replay rejected.
+	if code := e.call(t, http.DefaultClient, "POST", "/daemon/v1/pair", map[string]string{"code": created.PairingCode}, nil); code != http.StatusUnauthorized {
+		t.Fatalf("replayed pair = %d, want 401", code)
+	}
+
+	// Minting a re-pairing code keeps the existing token working until redeemed.
+	var rePair struct {
+		PairingCode string `json:"pairing_code"`
+	}
+	if code := e.call(t, e.ownerCl, "POST", testCabAdmin+"/pairing-code", nil, &rePair); code != http.StatusCreated || !strings.HasPrefix(rePair.PairingCode, "CB-") {
+		t.Fatalf("pairing-code = %d %+v", code, rePair)
+	}
+	e.heartbeat(t, roomyStorage())
+
+	// Rotate token revokes immediately AND returns a fresh pairing code.
+	var rotated struct {
+		CabToken    string `json:"cab_token"`
+		PairingCode string `json:"pairing_code"`
+	}
+	if code := e.call(t, e.ownerCl, "POST", testCabAdmin+"/rotate-token", nil, &rotated); code != http.StatusOK || !strings.HasPrefix(rotated.PairingCode, "CB-") {
+		t.Fatalf("rotate-token = %d %+v", code, rotated)
+	}
+	if code := e.call(t, http.DefaultClient, "POST", "/daemon/v1/heartbeat", cloudstore.CabHeartbeat{}, nil); code != http.StatusUnauthorized {
+		t.Fatalf("old token after rotate = %d, want 401", code)
+	}
+	// Re-pair with the rotated pairing code restores access.
+	var pairedAfter struct {
+		CabID    string `json:"cab_id"`
+		CabToken string `json:"cab_token"`
+	}
+	if code := e.call(t, http.DefaultClient, "POST", "/daemon/v1/pair", map[string]string{"code": rotated.PairingCode}, &pairedAfter); code != http.StatusOK || pairedAfter.CabID != "piu-1" {
+		t.Fatalf("pair after rotate = %d %+v", code, pairedAfter)
+	}
+	e.cabToken = pairedAfter.CabToken
+	e.heartbeat(t, roomyStorage())
+
+	// Setup game skip & clear on selecting a game.
+	if code := e.call(t, e.ownerCl, "PUT", testCabAdmin, map[string]any{"game_type": "", "setup_game_skipped": true}, nil); code != http.StatusOK {
+		t.Fatalf("skip game = %d", code)
+	}
+	if c, _ := e.store.GetCab(ctx, "piu-1"); !c.SetupGameSkipped {
+		t.Fatal("expected SetupGameSkipped=true")
+	}
+	if code := e.call(t, e.ownerCl, "PUT", testCabAdmin, map[string]any{"game_type": "piu_phoenix_2"}, nil); code != http.StatusOK {
+		t.Fatalf("set game = %d", code)
+	}
+	if c, _ := e.store.GetCab(ctx, "piu-1"); c.SetupGameSkipped {
+		t.Fatal("expected selecting a game to clear SetupGameSkipped")
+	}
+
+	// Queue and deduplicate launch_obs, restart_obs, install_ffmpeg.
+	for _, ep := range []struct{ path, typ string }{
+		{"/obs/launch", launchOBSCommandType},
+		{"/obs/restart", restartOBSCommandType},
+		{"/install-ffmpeg", installFFmpegCommandType},
+	} {
+		var r1, r2 struct {
+			Command struct {
+				ID   string `json:"id"`
+				Type string `json:"type"`
+			} `json:"command"`
+		}
+		if code := e.call(t, e.ownerCl, "POST", testCabAdmin+ep.path, nil, &r1); code != http.StatusAccepted || r1.Command.Type != ep.typ {
+			t.Fatalf("%s first = %d %+v", ep.path, code, r1)
+		}
+		if code := e.call(t, e.ownerCl, "POST", testCabAdmin+ep.path, nil, &r2); code != http.StatusAccepted || r2.Command.ID != r1.Command.ID {
+			t.Fatalf("%s dedup = %d %+v vs %+v", ep.path, code, r2, r1)
+		}
+	}
+
+	// Player is forbidden from logs.
+	if code := e.call(t, e.aliceCl, "GET", testCabAdmin+"/logs", nil, nil); code != http.StatusForbidden {
+		t.Fatalf("player logs = %d, want 403", code)
+	}
+
+	// Redaction check.
+	redacted := redactDaemonLog("time=1 level=INFO Authorization: Bearer secretTok123 cab_token=abc obs_ws_password=\"pw!\" code=CB-1234-5678")
+	for _, leak := range []string{"secretTok123", "abc", "pw!", "CB-1234-5678"} {
+		if strings.Contains(redacted, leak) {
+			t.Fatalf("redactDaemonLog leaked %q in %q", leak, redacted)
+		}
+	}
+}

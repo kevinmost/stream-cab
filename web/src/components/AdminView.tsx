@@ -138,6 +138,7 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
         publicURL={publicURL}
         githubRepo={githubRepo}
         act={act}
+        onRefresh={load}
         openCabID={openCabID}
         onOpenCab={setOpenCabID}
       />

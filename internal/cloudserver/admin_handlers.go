@@ -45,6 +45,7 @@ type adminCabView struct {
 	OBSSources        []string  `json:"obs_sources,omitempty"`
 	AutoSaveDisabled  bool      `json:"auto_save_disabled,omitempty"`
 	LowBitratePreview bool      `json:"low_bitrate_preview,omitempty"`
+	SetupGameSkipped  bool      `json:"setup_game_skipped,omitempty"`
 	Online            bool      `json:"online"`
 	OBSConnected      bool      `json:"obs_connected"`
 	RecordingActive   bool      `json:"recording_active"`
@@ -215,6 +216,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			OBSSources:        c.OBSSources,
 			AutoSaveDisabled:  c.AutoSaveDisabled,
 			LowBitratePreview: c.LowBitratePreview,
+			SetupGameSkipped:  c.SetupGameSkipped,
 			Online:            c.Online(now),
 			OBSConnected:      c.OBSConnected,
 			RecordingActive:   c.RecordingActive,
@@ -557,9 +559,45 @@ func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save cab."})
 		return
 	}
+	inv, err := s.createCabPairingInvite(r.Context(), arcade.Slug, cab.ID, u.GoogleSub)
+	if err != nil {
+		s.cfg.Logger.Error("CreateInviteCode failed for cab pairing", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create pairing code."})
+		return
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"cab":       cab,
-		"cab_token": rawToken,
+		"cab":                cab,
+		"cab_token":          rawToken,
+		"pairing_code":       inv.Code,
+		"pairing_expires_at": inv.ExpiresAt,
+	})
+}
+
+func (s *Server) createCabPairingInvite(ctx context.Context, arcadeSlug, cabID, createdBySub string) (cloudstore.InviteCode, error) {
+	return s.createUniqueInvite(ctx, cloudstore.InviteCode{
+		Kind:         cloudstore.InviteCabPair,
+		ArcadeSlug:   arcadeSlug,
+		Label:        cabID,
+		CreatedBySub: createdBySub,
+		ExpiresAt:    time.Now().UTC().Add(pairCodeTTL),
+	})
+}
+
+func (s *Server) handleAdminCreatePairingCode(w http.ResponseWriter, r *http.Request) {
+	arcade, cab, ok := s.authorizeCabAdmin(w, r)
+	if !ok {
+		return
+	}
+	u, _ := s.currentUser(r)
+	inv, err := s.createCabPairingInvite(r.Context(), arcade.Slug, cab.ID, u.GoogleSub)
+	if err != nil {
+		s.cfg.Logger.Error("CreateInviteCode failed for cab re-pairing", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create pairing code."})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"pairing_code": inv.Code,
+		"expires_at":   inv.ExpiresAt,
 	})
 }
 
@@ -602,6 +640,7 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		OBSCaptureSource  *string `json:"obs_capture_source"`
 		AutoSaveDisabled  *bool   `json:"auto_save_disabled"`
 		LowBitratePreview *bool   `json:"low_bitrate_preview"`
+		SetupGameSkipped  *bool   `json:"setup_game_skipped"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		s.cfg.Logger.Warn("Invalid JSON in update cab", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
@@ -613,6 +652,7 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 	settings := cloudstore.CabSettings{
 		AutoSaveDisabled:  req.AutoSaveDisabled,
 		LowBitratePreview: req.LowBitratePreview,
+		SetupGameSkipped:  req.SetupGameSkipped,
 	}
 	if name := strings.TrimSpace(req.Name); name != "" {
 		if len([]rune(name)) > 80 {
@@ -630,6 +670,14 @@ func (s *Server) handleAdminUpdateCab(w http.ResponseWriter, r *http.Request) {
 		}
 		cab.GameType = gt
 		settings.GameType = &gt
+		if gt != "" && req.SetupGameSkipped == nil {
+			f := false
+			cab.SetupGameSkipped = false
+			settings.SetupGameSkipped = &f
+		}
+	}
+	if req.SetupGameSkipped != nil {
+		cab.SetupGameSkipped = *req.SetupGameSkipped
 	}
 	if req.OBSCaptureSource != nil {
 		src := strings.TrimSpace(*req.OBSCaptureSource)
@@ -971,7 +1019,18 @@ func (s *Server) handleAdminRotateToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.tunnels.Disconnect(cab.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"cab_token": rawToken})
+	u, _ := s.currentUser(r)
+	inv, err := s.createCabPairingInvite(r.Context(), arcade.Slug, cab.ID, u.GoogleSub)
+	if err != nil {
+		s.cfg.Logger.Error("CreateInviteCode failed on rotate token", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Token rotated, but failed to create a pairing code. Generate one from the cab card."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cab_token":          rawToken,
+		"pairing_code":       inv.Code,
+		"pairing_expires_at": inv.ExpiresAt,
+	})
 }
 
 func (s *Server) handleAdminDeleteCab(w http.ResponseWriter, r *http.Request) {

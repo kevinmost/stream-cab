@@ -38,7 +38,8 @@ func (m *DVRManager) EnsureClipThumbnail(ctx context.Context, clipID, mp4Path st
 	if safeID == "" {
 		return "", errors.New("invalid clip ID")
 	}
-	ffmpegBin, err := exec.LookPath(m.ffmpegPath)
+	ffmpegPath, _ := m.ffmpegPaths()
+	ffmpegBin, err := exec.LookPath(ffmpegPath)
 	if err != nil {
 		return "", fmt.Errorf("ffmpeg not available for clip thumbnail: %w", err)
 	}

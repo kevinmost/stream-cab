@@ -14,6 +14,7 @@ const (
 	RootClips   = "clips"
 	RootSprites = "sprites"
 	RootHLS     = "hls"
+	RootLogs    = "logs"
 )
 
 // Root is one flat, read-only directory exposed to the server.
@@ -23,6 +24,8 @@ type Root struct {
 	Dir func() string
 	// Allow optionally restricts which file names are served.
 	Allow func(name string) bool
+	// Resolve optionally maps the requested virtual name to the actual basename inside Dir.
+	Resolve func(name string) string
 }
 
 // validName accepts only a plain file name. ':' is refused because it selects an
@@ -40,7 +43,15 @@ func filesHandler(roots map[string]Root) http.Handler {
 			http.Error(w, "file not found", http.StatusNotFound)
 			return
 		}
-		f, info, err := openRegular(root.Dir(), name)
+		target := name
+		if root.Resolve != nil {
+			target = root.Resolve(name)
+			if !validName(target) {
+				http.Error(w, "file not found", http.StatusNotFound)
+				return
+			}
+		}
+		f, info, err := openRegular(root.Dir(), target)
 		if err != nil {
 			// The cause can contain a local path, so it is not sent to the server.
 			http.Error(w, "file not found", http.StatusNotFound)

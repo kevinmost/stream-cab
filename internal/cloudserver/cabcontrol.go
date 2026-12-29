@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,13 +19,31 @@ import (
 )
 
 const (
-	configureOBSCommandType = "configure_obs"
+	configureOBSCommandType  = "configure_obs"
+	launchOBSCommandType     = "launch_obs"
+	restartOBSCommandType    = "restart_obs"
+	installFFmpegCommandType = "install_ffmpeg"
+	maxLogViewBytes          = int64(256 << 10)
+	maxLogDownloadBytes      = int64(1 << 20)
 	// allClipsLimit is more clips than a player can have, for lists that must be complete.
 	allClipsLimit    = 10_000
 	maxReconcileClip = 1000
 	// minClaimLifetime outlasts the longest live view, so that a song is never saved twice.
 	minClaimLifetime = 48 * time.Hour
 )
+
+var (
+	logBearerRe = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+`)
+	logSecretRe = regexp.MustCompile(`(?i)((?:cab_token|obs_ws_password|access_token|refresh_token|authorization)["']?\s*[:=]\s*["']?)[^\s"',&]+`)
+	logPairRe   = regexp.MustCompile(`\bCB-[A-Z0-9]{4}-[A-Z0-9]{4}\b`)
+)
+
+func redactDaemonLog(text string) string {
+	text = logBearerRe.ReplaceAllString(text, "${1}[REDACTED]")
+	text = logSecretRe.ReplaceAllString(text, "${1}[REDACTED]")
+	text = logPairRe.ReplaceAllString(text, "[REDACTED-CODE]")
+	return text
+}
 
 // cabLimitsView is what players see of a cab's storage settings.
 type cabLimitsView struct {
@@ -44,12 +65,19 @@ func toCabLimitsView(c cloudstore.Cab, now time.Time) cabLimitsView {
 // cabControlView is what admins see on top of that.
 type cabControlView struct {
 	// Controllable is false until the cab runs a version that follows these settings.
-	Controllable       bool                   `json:"controllable"`
-	LiveRetentionHours int                    `json:"live_retention_hours"`
-	SplitMinutes       int                    `json:"split_minutes"`
-	KeepRecording      bool                   `json:"keep_recording"`
-	OBSChanges         []cloudstore.OBSChange `json:"obs_changes"`
-	Storage            *cloudstore.CabStorage `json:"storage,omitempty"`
+	Controllable        bool                   `json:"controllable"`
+	DiagnosticsReported bool                   `json:"diagnostics_reported"`
+	OBSState            string                 `json:"obs_state,omitempty"`
+	OBSRunning          bool                   `json:"obs_running,omitempty"`
+	OBSDetail           string                 `json:"obs_detail,omitempty"`
+	OBSRestartRequired  bool                   `json:"obs_restart_required,omitempty"`
+	FFmpegAvailable     bool                   `json:"ffmpeg_available"`
+	WingetAvailable     bool                   `json:"winget_available"`
+	LiveRetentionHours  int                    `json:"live_retention_hours"`
+	SplitMinutes        int                    `json:"split_minutes"`
+	KeepRecording       bool                   `json:"keep_recording"`
+	OBSChanges          []cloudstore.OBSChange `json:"obs_changes"`
+	Storage             *cloudstore.CabStorage `json:"storage,omitempty"`
 }
 
 func toCabControlView(c cloudstore.Cab) cabControlView {
@@ -61,8 +89,19 @@ func toCabControlView(c cloudstore.Cab) cabControlView {
 		OBSChanges:         []cloudstore.OBSChange{},
 		Storage:            cabStorage(c),
 	}
-	if c.Report != nil && c.Report.OBSChanges != nil {
-		v.OBSChanges = c.Report.OBSChanges
+	if c.Report != nil {
+		if c.Report.OBSChanges != nil {
+			v.OBSChanges = c.Report.OBSChanges
+		}
+		if c.Report.OBSState != "" {
+			v.DiagnosticsReported = true
+			v.OBSState = c.Report.OBSState
+			v.OBSRunning = c.Report.OBSRunning
+			v.OBSDetail = c.Report.OBSDetail
+			v.OBSRestartRequired = c.Report.OBSRestartRequired
+			v.FFmpegAvailable = c.Report.FFmpegAvailable
+			v.WingetAvailable = c.Report.WingetAvailable
+		}
 	}
 	return v
 }
@@ -169,6 +208,45 @@ func (s *Server) handleAdminUpdateCabRecording(w http.ResponseWriter, r *http.Re
 	s.saveCabControl(w, r, arcade, cab, cloudstore.CabSettings{SplitMinutes: req.SplitMinutes, KeepRecording: req.KeepRecording})
 }
 
+func (s *Server) queueCabCommand(w http.ResponseWriter, r *http.Request, arcade cloudstore.Arcade, cab cloudstore.Cab, cmdType, detail string, ttl time.Duration) {
+	u, _ := s.currentUser(r)
+	now := time.Now().UTC()
+	pending, err := s.store.ListPendingCommandsByCab(r.Context(), cab.ID, now)
+	if err != nil {
+		s.cfg.Logger.Error("ListPendingCommandsByCab failed", "arcade", arcade.Slug, "cab_id", cab.ID, "type", cmdType, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to check pending commands."})
+		return
+	}
+	for _, existing := range pending {
+		if existing.Type == cmdType && existing.Status == cloudstore.CommandPending && (existing.ExpiresAt.IsZero() || !now.After(existing.ExpiresAt)) {
+			_ = s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow))
+			writeJSON(w, http.StatusAccepted, map[string]any{"command": toCommandView(existing)})
+			return
+		}
+	}
+	cmd := cloudstore.Command{
+		ID:             uuid.NewString(),
+		ArcadeSlug:     arcade.Slug,
+		CabID:          cab.ID,
+		Type:           cmdType,
+		RequestedBySub: u.GoogleSub,
+		Status:         cloudstore.CommandPending,
+		StatusDetail:   detail,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		ExpiresAt:      now.Add(ttl),
+	}
+	if err := s.store.CreateCommand(r.Context(), cmd); err != nil {
+		s.cfg.Logger.Error("CreateCommand failed", "arcade", arcade.Slug, "cab_id", cab.ID, "type", cmdType, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue command."})
+		return
+	}
+	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+		s.cfg.Logger.Warn("TouchCabActivity failed", "arcade", arcade.Slug, "cab_id", cab.ID, "type", cmdType, "err", err)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"command": toCommandView(cmd)})
+}
+
 func (s *Server) handleAdminConfigureOBS(w http.ResponseWriter, r *http.Request) {
 	arcade, cab, ok := s.authorizeOnlineCabAdmin(w, r)
 	if !ok {
@@ -178,29 +256,125 @@ func (s *Server) handleAdminConfigureOBS(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "OBS is not connected on this cab."})
 		return
 	}
-	u, _ := s.currentUser(r)
-	now := time.Now().UTC()
-	cmd := cloudstore.Command{
-		ID:             uuid.NewString(),
-		ArcadeSlug:     arcade.Slug,
-		CabID:          cab.ID,
-		Type:           configureOBSCommandType,
-		RequestedBySub: u.GoogleSub,
-		Status:         cloudstore.CommandPending,
-		StatusDetail:   "Waiting for cab daemon to change OBS settings…",
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		ExpiresAt:      now.Add(60 * time.Second),
-	}
-	if err := s.store.CreateCommand(r.Context(), cmd); err != nil {
-		s.cfg.Logger.Error("CreateCommand failed for configure_obs", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue the OBS settings change."})
+	s.queueCabCommand(w, r, arcade, cab, configureOBSCommandType, "Waiting for cab daemon to change OBS settings…", 60*time.Second)
+}
+
+func (s *Server) handleAdminLaunchOBS(w http.ResponseWriter, r *http.Request) {
+	arcade, cab, ok := s.authorizeOnlineCabAdmin(w, r)
+	if !ok {
 		return
 	}
-	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
-		s.cfg.Logger.Warn("TouchCabActivity failed for configure_obs", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
+	s.queueCabCommand(w, r, arcade, cab, launchOBSCommandType, "Waiting for cab daemon to launch OBS Studio…", 60*time.Second)
+}
+
+func (s *Server) handleAdminRestartOBS(w http.ResponseWriter, r *http.Request) {
+	arcade, cab, ok := s.authorizeOnlineCabAdmin(w, r)
+	if !ok {
+		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"command": toCommandView(cmd)})
+	s.queueCabCommand(w, r, arcade, cab, restartOBSCommandType, "Waiting for cab daemon to restart OBS Studio…", 60*time.Second)
+}
+
+func (s *Server) handleAdminInstallFFmpeg(w http.ResponseWriter, r *http.Request) {
+	arcade, cab, ok := s.authorizeOnlineCabAdmin(w, r)
+	if !ok {
+		return
+	}
+	s.queueCabCommand(w, r, arcade, cab, installFFmpegCommandType, "Waiting for cab daemon to install FFmpeg…", 210*time.Second)
+}
+
+func (s *Server) handleAdminCabLogs(w http.ResponseWriter, r *http.Request) {
+	_, cab, ok := s.authorizeCabAdmin(w, r)
+	if !ok {
+		return
+	}
+	download := r.URL.Query().Get("download") == "1"
+	maxBytes := maxLogViewBytes
+	if download {
+		maxBytes = maxLogDownloadBytes
+	}
+
+	probe, err := s.OpenCabFile(r.Context(), cab.ID, tunnel.RootLogs, "daemon.log", 0, 1)
+	if errors.Is(err, tunnel.ErrNotConnected) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Cab is offline or not connected."})
+		return
+	}
+	if errors.Is(err, tunnel.ErrFileNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Daemon log file is not available on this cab yet."})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Could not read daemon logs from this cab."})
+		return
+	}
+	totalSize := probe.Size
+	_ = probe.Close()
+
+	var text string
+	truncated := false
+	if totalSize > 0 {
+		offset := max(int64(0), totalSize-maxBytes)
+		truncated = offset > 0
+		f, err := s.OpenCabFile(r.Context(), cab.ID, tunnel.RootLogs, "daemon.log", offset, maxBytes)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Could not read daemon logs from this cab."})
+			return
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(f, maxBytes))
+		_ = f.Close()
+		if readErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Could not finish reading daemon logs."})
+			return
+		}
+		text = string(raw)
+		if offset > 0 {
+			if idx := strings.IndexByte(text, '\n'); idx >= 0 {
+				text = text[idx+1:]
+			}
+		}
+		text = redactDaemonLog(text)
+	}
+
+	if download {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-daemon.log"`, cab.ID))
+		_, _ = io.WriteString(w, text)
+		return
+	}
+
+	limit := 250
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("lines")); rawLimit != "" {
+		if n, convErr := strconv.Atoi(rawLimit); convErr == nil {
+			limit = max(1, min(1000, n))
+		}
+	}
+	warnOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("level")), "warn")
+
+	var lines []string
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		if warnOnly {
+			upper := strings.ToUpper(line)
+			if !strings.Contains(upper, "LEVEL=WARN") && !strings.Contains(upper, "LEVEL=ERROR") {
+				continue
+			}
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) > limit {
+		lines = lines[len(lines)-limit:]
+		truncated = true
+	}
+	if lines == nil {
+		lines = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"lines":       lines,
+		"truncated":   truncated,
+		"total_bytes": totalSize,
+	})
 }
 
 // --- Clip limits and deletion ---

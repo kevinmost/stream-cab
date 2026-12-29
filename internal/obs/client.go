@@ -34,13 +34,25 @@ const (
 	eventSubscriptionInputs = 1 << 3
 	// EventSubscriptionOutputs (1 << 6) covers RecordStateChanged and RecordFileChanged.
 	eventSubscriptionOutputs = 1 << 6
+
+	StateNotInstalled      = "not_installed"
+	StateNotRunning        = "not_running"
+	StateWebSocketDisabled = "websocket_disabled"
+	StateAuthFailed        = "auth_failed"
+	StateConnected         = "connected"
 )
+
+var errOBSAuthFailed = errors.New("OBS WebSocket authentication failed")
 
 // Status describes the live state of OBS and its continuous recording output.
 type Status struct {
 	Connected         bool     `json:"connected"`
 	RecordingActive   bool     `json:"recording_active"`
 	OBSVersion        string   `json:"obs_version,omitempty"`
+	State             string   `json:"-"`
+	OBSRunning        bool     `json:"-"`
+	Detail            string   `json:"-"`
+	RestartRequired   bool     `json:"-"`
 	InputSources      []string `json:"-"`
 	RecordDirectory   string   `json:"-"`
 	CurrentRecordPath string   `json:"-"`
@@ -56,6 +68,10 @@ func statusEqual(a, b Status) bool {
 	return a.Connected == b.Connected &&
 		a.RecordingActive == b.RecordingActive &&
 		a.OBSVersion == b.OBSVersion &&
+		a.State == b.State &&
+		a.OBSRunning == b.OBSRunning &&
+		a.Detail == b.Detail &&
+		a.RestartRequired == b.RestartRequired &&
 		a.RecordDirectory == b.RecordDirectory &&
 		a.CurrentRecordPath == b.CurrentRecordPath &&
 		a.ProfileChecked == b.ProfileChecked &&
@@ -94,12 +110,18 @@ type Client struct {
 	status              Status
 	autoStartRecording  bool
 	configuring         bool // set while settings are applied, so that the watchdog leaves recording alone
+	pauseCount          int  // reference count for PauseAutoRecord callers
 	targetChunkMinutes  int
 	targetRecordDir     string
 	recordCheckInterval time.Duration
 	recordRestartDelay  time.Duration
 	recordRetryBase     time.Duration
 	recordWake          chan struct{}
+	reconnectWake       chan struct{}
+	configPath          string
+	onCredsSynced       func(wsURL, password string)
+	isOBSRunningFn      func() bool
+	findOBSExeFn        func() string
 	pendingReqs         map[string]chan requestResponseData
 	splitWaiter         chan string
 	onStatus            func(Status)
@@ -119,8 +141,159 @@ func NewClient(wsURL, password string, logger *slog.Logger) *Client {
 		logger:             logger,
 		targetChunkMinutes: 5,
 		recordWake:         make(chan struct{}, 1),
+		reconnectWake:      make(chan struct{}, 1),
+		isOBSRunningFn:     IsOBSRunning,
+		findOBSExeFn:       FindOBSExecutable,
 		pendingReqs:        make(map[string]chan requestResponseData),
 	}
+}
+
+// SetConfigPath overrides the obs-websocket config.json path used for self-healing.
+func (c *Client) SetConfigPath(path string) {
+	c.mu.Lock()
+	c.configPath = strings.TrimSpace(path)
+	c.mu.Unlock()
+}
+
+// SetOnCredentialsSynced registers a callback invoked whenever self-healing reads or writes
+// an OBS WebSocket URL/password that differs from the client's current credentials.
+func (c *Client) SetOnCredentialsSynced(fn func(wsURL, password string)) {
+	c.mu.Lock()
+	c.onCredsSynced = fn
+	c.mu.Unlock()
+}
+
+// SetProcessHooks overrides OS process checks (primarily for unit tests).
+func (c *Client) SetProcessHooks(isRunning func() bool, findExe func() string) {
+	c.mu.Lock()
+	if isRunning != nil {
+		c.isOBSRunningFn = isRunning
+	}
+	if findExe != nil {
+		c.findOBSExeFn = findExe
+	}
+	c.mu.Unlock()
+}
+
+// UpdateCredentials atomically replaces the WebSocket URL and password used on subsequent dials.
+func (c *Client) UpdateCredentials(wsURL, password string) {
+	c.mu.Lock()
+	c.url = strings.TrimSpace(wsURL)
+	c.password = password
+	c.mu.Unlock()
+}
+
+func (c *Client) credentials() (string, string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.url, c.password
+}
+
+// WakeReconnect wakes Run() immediately to retry connecting to OBS (e.g. after launching OBS).
+func (c *Client) WakeReconnect() {
+	if c.reconnectWake == nil {
+		return
+	}
+	select {
+	case c.reconnectWake <- struct{}{}:
+	default:
+	}
+}
+
+// EnsureWebSocketConfig checks local OBS installation, running state, and obs-websocket config.json.
+// When WebSocket is already enabled, it silently syncs the port and password into the client (and
+// invokes onCredentialsSynced). When WebSocket is disabled and OBS is closed (and allowWriteWhenClosed
+// is true), it generates a password, writes config.json, and syncs it. It never modifies config.json
+// while OBS is running.
+func (c *Client) EnsureWebSocketConfig(allowWriteWhenClosed bool) (wsURL, password, state, detail string, running, synced bool) {
+	c.mu.RLock()
+	cfgPath := c.configPath
+	curURL := c.url
+	curPass := c.password
+	isRunningFn := c.isOBSRunningFn
+	findExeFn := c.findOBSExeFn
+	cb := c.onCredsSynced
+	c.mu.RUnlock()
+
+	if isRunningFn != nil {
+		running = isRunningFn()
+	}
+	var exePath string
+	if !running && findExeFn != nil {
+		exePath = findExeFn()
+	}
+	if cfgPath == "" {
+		if !running && exePath == "" {
+			return curURL, curPass, StateNotInstalled, "OBS Studio is not installed on this cab PC.", false, false
+		}
+		if !running {
+			return curURL, curPass, StateNotRunning, "OBS Studio is not running.", false, false
+		}
+		return curURL, curPass, "", "", true, false
+	}
+
+	wsCfg, readErr := ReadWebSocketConfig(cfgPath)
+	if readErr != nil {
+		if !running {
+			return curURL, curPass, StateNotRunning, fmt.Sprintf("Could not read OBS WebSocket config: %v", readErr), false, false
+		}
+		return curURL, curPass, StateWebSocketDisabled, fmt.Sprintf("Could not read OBS WebSocket config: %v", readErr), true, false
+	}
+
+	if !running && exePath == "" && !wsCfg.Exists {
+		return curURL, curPass, StateNotInstalled, "OBS Studio is not installed on this cab PC.", false, false
+	}
+
+	if wsCfg.Exists && wsCfg.ServerEnabled {
+		nextURL := fmt.Sprintf("ws://127.0.0.1:%d", wsCfg.ServerPort)
+		nextPass := ""
+		if wsCfg.AuthRequired {
+			nextPass = wsCfg.ServerPassword
+		}
+		if nextURL != curURL || nextPass != curPass {
+			c.UpdateCredentials(nextURL, nextPass)
+			synced = true
+			if cb != nil {
+				cb(nextURL, nextPass)
+			}
+		}
+		if !running {
+			return nextURL, nextPass, StateNotRunning, "OBS Studio is not running.", false, synced
+		}
+		return nextURL, nextPass, "", "", true, synced
+	}
+
+	// WebSocket config is missing or disabled.
+	if running {
+		return curURL, curPass, StateWebSocketDisabled, "OBS Studio is running with WebSocket Server turned off.", true, false
+	}
+	if !allowWriteWhenClosed {
+		return curURL, curPass, StateNotRunning, "OBS Studio is not running.", false, false
+	}
+
+	pw := curPass
+	if pw == "" {
+		gen, genErr := GenerateWebSocketPassword()
+		if genErr != nil {
+			return curURL, curPass, StateNotRunning, fmt.Sprintf("Could not generate OBS WebSocket password: %v", genErr), false, false
+		}
+		pw = gen
+	}
+	port := wsCfg.ServerPort
+	if port <= 0 || port > 65535 {
+		port = DefaultWebSocketPort
+	}
+	if err := WriteWebSocketConfig(cfgPath, port, pw); err != nil {
+		return curURL, curPass, StateNotRunning, fmt.Sprintf("Could not enable OBS WebSocket: %v", err), false, false
+	}
+	nextURL := fmt.Sprintf("ws://127.0.0.1:%d", port)
+	c.UpdateCredentials(nextURL, pw)
+	synced = true
+	if cb != nil {
+		cb(nextURL, pw)
+	}
+	c.logger.Info("Enabled OBS WebSocket automatically in config.json", "port", port)
+	return nextURL, pw, StateNotRunning, "OBS WebSocket was enabled automatically. Launch OBS Studio to connect.", false, true
 }
 
 // SetAutoStartRecording configures whether the client keeps recording active
@@ -132,10 +305,65 @@ func (c *Client) SetAutoStartRecording(enabled bool) {
 	c.wakeRecordWatchdog()
 }
 
+// PauseAutoRecord temporarily suppresses the recording auto-start watchdog (for example while
+// stopping and gracefully closing OBS) and returns an idempotent resume function.
+func (c *Client) PauseAutoRecord() func() {
+	c.mu.Lock()
+	c.pauseCount++
+	c.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			if c.pauseCount > 0 {
+				c.pauseCount--
+			}
+			c.mu.Unlock()
+			c.wakeRecordWatchdog()
+		})
+	}
+}
+
+// ResetWebSocketConfig generates a fresh OBS WebSocket password and writes config.json while OBS
+// is closed, preserving the existing port if valid. It refuses to run while OBS is running.
+func (c *Client) ResetWebSocketConfig() error {
+	c.mu.RLock()
+	cfgPath := c.configPath
+	isRunningFn := c.isOBSRunningFn
+	cb := c.onCredsSynced
+	c.mu.RUnlock()
+
+	if cfgPath == "" {
+		return errors.New("OBS WebSocket config path is unavailable")
+	}
+	if isRunningFn != nil && isRunningFn() {
+		return errors.New("cannot reset OBS WebSocket config while OBS Studio is running")
+	}
+	wsCfg, _ := ReadWebSocketConfig(cfgPath)
+	port := wsCfg.ServerPort
+	if port <= 0 || port > 65535 {
+		port = DefaultWebSocketPort
+	}
+	pw, err := GenerateWebSocketPassword()
+	if err != nil {
+		return fmt.Errorf("generate OBS WebSocket password: %w", err)
+	}
+	if err := WriteWebSocketConfig(cfgPath, port, pw); err != nil {
+		return fmt.Errorf("reset OBS WebSocket config: %w", err)
+	}
+	nextURL := fmt.Sprintf("ws://127.0.0.1:%d", port)
+	c.UpdateCredentials(nextURL, pw)
+	if cb != nil {
+		cb(nextURL, pw)
+	}
+	c.logger.Info("Reset OBS WebSocket credentials in config.json", "port", port)
+	return nil
+}
+
 func (c *Client) isAutoStartRecording() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.autoStartRecording && !c.configuring
+	return c.autoStartRecording && !c.configuring && c.pauseCount == 0
 }
 
 func (c *Client) getRecordCheckInterval() time.Duration {
@@ -240,9 +468,6 @@ func (c *Client) updateStatus(mutate func(*Status)) {
 
 // Run maintains the OBS WebSocket connection with exponential backoff until ctx is canceled.
 func (c *Client) Run(ctx context.Context) {
-	if c.url == "" {
-		return
-	}
 	backoff := 1 * time.Second
 	const maxBackoff = 15 * time.Second
 
@@ -251,26 +476,95 @@ func (c *Client) Run(ctx context.Context) {
 			return
 		}
 
+		c.mu.RLock()
+		selfHeal := c.configPath != ""
+		c.mu.RUnlock()
+
+		var diagState, diagDetail string
+		running := true
+		var synced bool
+		if selfHeal {
+			var wsURL string
+			wsURL, _, diagState, diagDetail, running, synced = c.EnsureWebSocketConfig(true)
+			if wsURL == "" {
+				wsURL = fmt.Sprintf("ws://127.0.0.1:%d", DefaultWebSocketPort)
+			}
+			if diagState == StateNotInstalled || diagState == StateNotRunning || diagState == StateWebSocketDisabled {
+				c.updateStatus(func(s *Status) {
+					s.Connected = false
+					s.RecordingActive = false
+					s.CurrentRecordPath = ""
+					s.State = diagState
+					s.OBSRunning = running
+					s.Detail = diagDetail
+					s.Error = diagDetail
+				})
+				select {
+				case <-ctx.Done():
+					return
+				case <-c.reconnectWake:
+					backoff = 1 * time.Second
+				case <-time.After(5 * time.Second):
+				}
+				continue
+			}
+		}
+
 		err := c.connectAndServe(ctx)
 		if ctx.Err() != nil {
 			return
 		}
 
+		if selfHeal && errors.Is(err, errOBSAuthFailed) && !synced {
+			_, _, _, _, _, resynced := c.EnsureWebSocketConfig(false)
+			if resynced {
+				err = c.connectAndServe(ctx)
+				if ctx.Err() != nil {
+					return
+				}
+			}
+		}
+
+		nextState := diagState
+		nextDetail := ""
 		errMsg := "Disconnected from OBS WebSocket"
 		if err != nil {
 			errMsg = err.Error()
-			c.logger.Warn("OBS WebSocket connection ended", "err", err, "retry_in", backoff)
+			nextDetail = errMsg
+			if errors.Is(err, errOBSAuthFailed) {
+				nextState = StateAuthFailed
+				nextDetail = "OBS WebSocket password did not match. Reset WebSocket & restart OBS to repair it."
+			} else if !selfHeal {
+				// Direct URL mode without a config path skips OS process probing.
+			} else if !running {
+				nextState = StateNotRunning
+				nextDetail = "OBS Studio is not running."
+			} else {
+				_, _, postState, postDetail, postRunning, _ := c.EnsureWebSocketConfig(false)
+				running = postRunning
+				if postState != "" {
+					nextState = postState
+					nextDetail = postDetail
+				}
+			}
+			c.logger.Warn("OBS WebSocket connection ended", "err", err, "state", nextState, "retry_in", backoff)
 		}
 		c.updateStatus(func(s *Status) {
 			s.Connected = false
 			s.RecordingActive = false
 			s.CurrentRecordPath = ""
+			s.State = nextState
+			s.OBSRunning = running
+			s.Detail = nextDetail
 			s.Error = errMsg
 		})
 
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.reconnectWake:
+			backoff = 1 * time.Second
+			continue
 		case <-time.After(backoff):
 		}
 		backoff *= 2
@@ -323,10 +617,14 @@ type requestResponseData struct {
 }
 
 func (c *Client) dialAndIdentify(ctx context.Context) (*websocket.Conn, helloData, error) {
+	wsURL, password := c.credentials()
+	if wsURL == "" {
+		wsURL = fmt.Sprintf("ws://127.0.0.1:%d", DefaultWebSocketPort)
+	}
 	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
-	conn, _, err := dialer.DialContext(ctx, c.url, nil)
+	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
-		return nil, helloData{}, fmt.Errorf("cannot reach OBS at %s: %w", c.url, err)
+		return nil, helloData{}, fmt.Errorf("cannot reach OBS at %s: %w", wsURL, err)
 	}
 
 	cleanup := func() {
@@ -356,11 +654,11 @@ func (c *Client) dialAndIdentify(ctx context.Context) (*websocket.Conn, helloDat
 		EventSubscriptions: eventSubscriptionOutputs | eventSubscriptionConfig | eventSubscriptionInputs,
 	}
 	if hello.Authentication != nil {
-		if c.password == "" {
+		if password == "" {
 			cleanup()
-			return nil, helloData{}, errors.New("OBS WebSocket requires a password (set obs_ws_password / OBS_WS_PASSWORD)")
+			return nil, helloData{}, fmt.Errorf("%w: OBS WebSocket requires a password", errOBSAuthFailed)
 		}
-		ident.Authentication = computeOBSAuth(c.password, hello.Authentication.Salt, hello.Authentication.Challenge)
+		ident.Authentication = computeOBSAuth(password, hello.Authentication.Salt, hello.Authentication.Challenge)
 	}
 	if err := conn.WriteJSON(map[string]any{"op": opIdentify, "d": ident}); err != nil {
 		cleanup()
@@ -370,11 +668,11 @@ func (c *Client) dialAndIdentify(ctx context.Context) (*websocket.Conn, helloDat
 	// Step 3: Read Identified (op 2).
 	if err := conn.ReadJSON(&env); err != nil {
 		cleanup()
-		return nil, helloData{}, fmt.Errorf("read OBS identified (check password): %w", err)
+		return nil, helloData{}, fmt.Errorf("%w: read OBS identified (%v)", errOBSAuthFailed, err)
 	}
 	if env.Op != opIdentified {
 		cleanup()
-		return nil, helloData{}, fmt.Errorf("OBS authentication failed (expected op 2, got op %d)", env.Op)
+		return nil, helloData{}, fmt.Errorf("%w: expected op 2, got op %d", errOBSAuthFailed, env.Op)
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
@@ -477,9 +775,14 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	c.conn = conn
 	c.mu.Unlock()
 
-	c.logger.Info("Connected to OBS WebSocket", "url", c.url, "obs_ws_version", hello.OBSWebSocketVersion)
+	wsURL, _ := c.credentials()
+	c.logger.Info("Connected to OBS WebSocket", "url", wsURL, "obs_ws_version", hello.OBSWebSocketVersion)
 	c.updateStatus(func(s *Status) {
 		s.Connected = true
+		s.State = StateConnected
+		s.OBSRunning = true
+		s.Detail = ""
+		s.RestartRequired = false
 		s.OBSVersion = hello.OBSWebSocketVersion
 		s.ProfileChecked = false
 		s.SplitConfigOK = false
@@ -967,6 +1270,24 @@ func (c *Client) handleEvent(connCtx context.Context, ev eventData) {
 			}
 		}
 	}
+}
+
+// GetStreamStatus queries OBS for whether live streaming output is currently active.
+func (c *Client) GetStreamStatus(ctx context.Context) (bool, error) {
+	resp, err := c.sendRequest(ctx, "GetStreamStatus", nil)
+	if err != nil {
+		return false, fmt.Errorf("send GetStreamStatus: %w", err)
+	}
+	if !resp.RequestStatus.Result {
+		return false, fmt.Errorf("OBS GetStreamStatus failed (code %d): %s", resp.RequestStatus.Code, resp.RequestStatus.Comment)
+	}
+	var payload struct {
+		OutputActive bool `json:"outputActive"`
+	}
+	if err := json.Unmarshal(resp.ResponseData, &payload); err != nil {
+		return false, fmt.Errorf("parse GetStreamStatus response: %w", err)
+	}
+	return payload.OutputActive, nil
 }
 
 // GetRecordStatus queries OBS for whether recording is active and its current output path.

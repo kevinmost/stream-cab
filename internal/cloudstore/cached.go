@@ -1718,6 +1718,12 @@ func cabReportMeaningfullyChanged(prev, next *CabReport) bool {
 	}
 	if prev.SplitMinutes != next.SplitMinutes ||
 		prev.KeepRecording != next.KeepRecording ||
+		prev.OBSState != next.OBSState ||
+		prev.OBSRunning != next.OBSRunning ||
+		prev.OBSDetail != next.OBSDetail ||
+		prev.OBSRestartRequired != next.OBSRestartRequired ||
+		prev.FFmpegAvailable != next.FFmpegAvailable ||
+		prev.WingetAvailable != next.WingetAvailable ||
 		!slices.Equal(prev.OBSChanges, next.OBSChanges) {
 		return true
 	}

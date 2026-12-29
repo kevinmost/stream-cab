@@ -417,9 +417,23 @@ export interface AdminArcadeSettings {
   coadmin_count: number;
 }
 
+export type OBSState =
+  | "not_installed"
+  | "not_running"
+  | "websocket_disabled"
+  | "auth_failed"
+  | "connected";
+
 export interface AdminCabSummary extends CabLimits {
   /** The cab's version follows the storage and recording settings. */
   controllable: boolean;
+  diagnostics_reported: boolean;
+  obs_state?: OBSState;
+  obs_running?: boolean;
+  obs_detail?: string;
+  obs_restart_required?: boolean;
+  ffmpeg_available: boolean;
+  winget_available: boolean;
   live_retention_hours: number;
   split_minutes: number;
   keep_recording: boolean;
@@ -432,6 +446,7 @@ export interface AdminCabSummary extends CabLimits {
   obs_sources?: string[];
   auto_save_disabled?: boolean;
   low_bitrate_preview?: boolean;
+  setup_game_skipped?: boolean;
   online: boolean;
   obs_connected: boolean;
   recording_active: boolean;
@@ -494,6 +509,19 @@ export interface CreateCabRequest {
 export interface CreateCabResponse {
   cab: { id: string; name: string };
   cab_token?: string;
+  pairing_code?: string;
+  pairing_expires_at?: string;
+}
+
+export interface PairingCodeResponse {
+  pairing_code: string;
+  expires_at: string;
+}
+
+export interface CabLogsResponse {
+  lines: string[];
+  truncated: boolean;
+  total_bytes: number;
 }
 
 export interface UpdateCabRequest {
@@ -502,6 +530,7 @@ export interface UpdateCabRequest {
   obs_capture_source?: string;
   auto_save_disabled?: boolean;
   low_bitrate_preview?: boolean;
+  setup_game_skipped?: boolean;
 }
 
 export interface UpdateCabStorageRequest {
@@ -532,4 +561,6 @@ export interface UpdatePlayerResponse {
 
 export interface RotateTokenResponse {
   cab_token?: string;
+  pairing_code?: string;
+  pairing_expires_at?: string;
 }

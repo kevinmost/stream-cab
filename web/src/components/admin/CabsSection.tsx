@@ -1,11 +1,13 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { ArcadeAPI } from "../../lib/api";
 import { formatSeenAgo, slugify } from "../../lib/hub";
 import { formatClipRetention, formatGB, lowDiskBytes } from "../../lib/storage";
 import type { AdminCabSummary, GameProfile } from "../../types";
 import { type Chip, cabStatus, CollapsibleCard } from "../CollapsibleCard";
 import { type ConfirmDialogOptions, useConfirmDialog } from "../ConfirmDialog";
+import { CabLogViewer } from "./CabLogViewer";
 import { CabRecording } from "./CabRecording";
+import { CabSetupChecklist, installOneLiner } from "./CabSetupChecklist";
 import { CabStorageSettings } from "./CabStorageSettings";
 import { DetectionResult } from "./DetectionResult";
 import {
@@ -30,6 +32,7 @@ export interface CabsSectionProps {
   publicURL: string;
   githubRepo: string;
   act: Act;
+  onRefresh: () => void | Promise<void>;
   openCabID: string;
   onOpenCab: (cabID: string) => void;
 }
@@ -66,15 +69,22 @@ export function CabsSection({
         <AddCab
           api={rest.api}
           act={rest.act}
+          cabs={cabs}
           daemonVersion={rest.daemonVersion}
           publicURL={publicURL}
           githubRepo={githubRepo}
+          onPaired={(cabID) => {
+            setAdding(false);
+            onOpenCab(cabID);
+          }}
         />
       ) : null}
       {cabs.map((cab) => (
         <CabCard
           key={cab.id}
           {...rest}
+          publicURL={publicURL}
+          githubRepo={githubRepo}
           cab={cab}
           open={openCabID === cab.id}
           onToggle={() => onOpenCab(openCabID === cab.id ? "" : cab.id)}
@@ -94,30 +104,67 @@ export function CabsSection({
 function AddCab({
   api,
   act,
+  cabs,
   daemonVersion,
   publicURL,
   githubRepo,
-}: Pick<CabsSectionProps, "api" | "act" | "daemonVersion" | "publicURL" | "githubRepo">) {
+  onPaired,
+}: Pick<CabsSectionProps, "api" | "act" | "cabs" | "daemonVersion" | "publicURL" | "githubRepo"> & {
+  onPaired: (cabID: string) => void;
+}) {
   const [name, setName] = useState("");
   const [customID, setCustomID] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const [created, setCreated] = useState<{ name: string; token: string } | null>(null);
+  const [regenerating, setRegenerating] = useState(false);
+  const [created, setCreated] = useState<{
+    id: string;
+    name: string;
+    pairingCode: string;
+    expiresAt?: string;
+  } | null>(null);
   const id = customID ?? slugify(name, 49);
-  const installerRef = /^v\d+\.\d+\.\d+$/.test(daemonVersion) ? daemonVersion : "main";
+  const oneLiner = installOneLiner(publicURL, githubRepo, daemonVersion);
+
+  useEffect(() => {
+    if (!created) return;
+    if (cabs.some((c) => c.id === created.id && c.online)) {
+      onPaired(created.id);
+    }
+  }, [cabs, created, onPaired]);
 
   const create = async () => {
     setCreating(true);
     await act(async () => {
-      const { cab, cab_token } = await api.createCab({ id, name: name.trim() });
-      setCreated({ name: cab.name, token: cab_token ?? "" });
+      const res = await api.createCab({ id, name: name.trim() });
+      setCreated({
+        id: res.cab.id,
+        name: res.cab.name,
+        pairingCode: res.pairing_code ?? "",
+        expiresAt: res.pairing_expires_at,
+      });
     });
     setCreating(false);
+  };
+
+  const regenerate = async () => {
+    if (!created) return;
+    setRegenerating(true);
+    await act(async () => {
+      const res = await api.createCabPairingCode(created.id);
+      setCreated((prev) =>
+        prev ? { ...prev, pairingCode: res.pairing_code, expiresAt: res.expires_at } : prev,
+      );
+    });
+    setRegenerating(false);
   };
 
   return (
     <div className={`${cardClass} space-y-5 p-4 sm:p-5`}>
       {created ? (
-        <Notice tone="ok">{created.name} is added. Now connect its PC.</Notice>
+        <Notice tone="ok">
+          {created.name} is added. Waiting for its PC to connect — this card opens automatically
+          once it pairs.
+        </Notice>
       ) : (
         <form
           className="space-y-3"
@@ -162,47 +209,49 @@ function AddCab({
       <ol className="list-decimal space-y-4 pl-5 text-sm text-muted marker:font-semibold marker:text-ink">
         <li className="space-y-2">
           <p>On the cab&apos;s Windows PC, run this in PowerShell:</p>
-          <CopyRow
-            text={`irm https://raw.githubusercontent.com/${githubRepo || "kevinmost/stream-cab"}/${installerRef}/scripts/install-daemon.ps1 | iex`}
-          />
+          <CopyRow text={oneLiner} />
         </li>
         <li className="space-y-2">
-          <p>When it asks for the server URL, enter:</p>
-          <CopyRow text={publicURL} />
-        </li>
-        <li className="space-y-2">
-          <p>When it asks for the cab token, enter:</p>
+          <p>When it asks for the pairing code, enter:</p>
           {created ? (
-            <>
-              <CopyRow text={created.token} />
-              <p className="text-xs text-amber-200">Copy it now. It is shown only once.</p>
-            </>
+            <div className="space-y-2">
+              <CopyRow text={created.pairingCode} />
+              <div className="flex flex-wrap items-center gap-3">
+                <p className="text-xs text-amber-200">
+                  Single-use · valid for 15 minutes
+                  {created.expiresAt
+                    ? ` (until ${new Date(created.expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })})`
+                    : ""}
+                  .
+                </p>
+                <button
+                  type="button"
+                  disabled={regenerating}
+                  onClick={() => void regenerate()}
+                  className={plainButton}
+                >
+                  {regenerating ? "Generating…" : "New code"}
+                </button>
+              </div>
+            </div>
           ) : (
-            <p className="text-xs text-subtle">The token appears here once you add the cab.</p>
+            <p className="text-xs text-subtle">
+              A short pairing code appears here once you add the cab.
+            </p>
           )}
         </li>
       </ol>
 
       <details className="text-xs leading-relaxed text-muted">
         <summary className="min-h-8 cursor-pointer font-medium text-ink">
-          Setting up OBS by hand
+          Advanced / manual setup
         </summary>
         <p className="mt-1">
-          The installer sets up OBS for you. To run that part again, for example after switching OBS
-          profiles, use{" "}
-          <code className="font-mono text-ink">stream-cab-daemon.exe configure-obs</code>. To do it
-          yourself:
+          The daemon automatically syncs OBS WebSocket settings and reports any missing setup in the
+          cab&apos;s checklist. For manual fallback on the PC, use{" "}
+          <code className="font-mono text-ink">stream-cab-daemon.exe setup</code> or{" "}
+          <code className="font-mono text-ink">configure-obs</code>.
         </p>
-        <ol className="mt-2 list-decimal space-y-1 pl-5">
-          <li>In Settings → Output, set Output Mode to Advanced and open the Recording tab.</li>
-          <li>
-            Set Recording Format to Matroska Video (.mkv). Hybrid MP4 has a bug that breaks
-            splitting.
-          </li>
-          <li>If you also stream, pick “(Use stream encoder)” so that OBS encodes only once.</li>
-          <li>Turn on Automatic File Splitting, by time, every 5 minutes.</li>
-          <li>Turn on Tools → WebSocket Server Settings.</li>
-        </ol>
       </details>
     </div>
   );
@@ -216,7 +265,10 @@ interface CabForm {
   low_bitrate_preview: boolean;
 }
 
-type CabCardProps = Pick<CabsSectionProps, "api" | "games" | "daemonVersion" | "act"> & {
+type CabCardProps = Pick<
+  CabsSectionProps,
+  "api" | "games" | "daemonVersion" | "publicURL" | "githubRepo" | "act" | "onRefresh"
+> & {
   cab: AdminCabSummary;
   open: boolean;
   onToggle: () => void;
@@ -228,7 +280,10 @@ function CabCard({
   cab,
   games,
   daemonVersion,
+  publicURL,
+  githubRepo,
   act,
+  onRefresh,
   open,
   onToggle,
   confirm,
@@ -236,8 +291,19 @@ function CabCard({
   // Only what was typed, so that a reload does not undo it. Kept here so closing the card does not either.
   const [edits, setEdits] = useState<Partial<CabForm>>({});
   const [saving, setSaving] = useState(false);
+  const [pairing, setPairing] = useState<{ code: string; expiresAt: string } | null>(null);
+  const [pairingBusy, setPairingBusy] = useState(false);
   const { job, runJob } = useCabJob(api);
   const isGone = useIsGone();
+
+  const generatePairingCode = async () => {
+    setPairingBusy(true);
+    await act(async () => {
+      const res = await api.createCabPairingCode(cab.id);
+      setPairing({ code: res.pairing_code, expiresAt: res.expires_at });
+    });
+    setPairingBusy(false);
+  };
 
   const saved: CabForm = {
     name: cab.name,
@@ -323,6 +389,40 @@ function CabCard({
         <p className="text-xs leading-relaxed text-subtle">{facts.join(" · ")}</p>
         {cab.recording_error ? <Notice tone="warn">{cab.recording_error}</Notice> : null}
 
+        <CabSetupChecklist
+          api={api}
+          cab={cab}
+          publicURL={publicURL}
+          githubRepo={githubRepo}
+          daemonVersion={daemonVersion}
+          act={act}
+          onRefresh={onRefresh}
+          onGeneratePairingCode={() => void generatePairingCode()}
+        />
+
+        {pairing ? (
+          <div className="space-y-2 rounded-xl border border-accent/35 bg-accent/5 p-3.5 text-xs text-muted">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-ink">
+                New pairing code (keeps the current PC online until redeemed)
+              </span>
+              <button type="button" onClick={() => setPairing(null)} className={plainButton}>
+                Dismiss
+              </button>
+            </div>
+            <CopyRow text={pairing.code} />
+            <p className="text-amber-200">
+              Single-use · valid until{" "}
+              {new Date(pairing.expiresAt).toLocaleTimeString([], {
+                hour: "numeric",
+                minute: "2-digit",
+              })}
+              . Run this on the PC to pair:
+            </p>
+            <CopyRow text={installOneLiner(publicURL, githubRepo, daemonVersion)} />
+          </div>
+        ) : null}
+
         <form
           className="space-y-3"
           onSubmit={(e) => {
@@ -400,10 +500,10 @@ function CabCard({
         </form>
 
         <CabStorageSettings api={api} cab={cab} act={act} />
-        <CabRecording api={api} cab={cab} act={act} />
+        <CabRecording api={api} cab={cab} act={act} onRefresh={onRefresh} />
 
         <div className="space-y-3 border-t border-border/70 pt-4">
-          <h4 className="text-sm font-semibold text-ink">Tests</h4>
+          <h4 className="text-sm font-semibold text-ink">Tests &amp; pairing</h4>
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
@@ -429,6 +529,14 @@ function CabCard({
             >
               Restart
             </button>
+            <button
+              type="button"
+              disabled={pairingBusy}
+              onClick={() => void generatePairingCode()}
+              className={plainButton}
+            >
+              {pairingBusy ? "Generating…" : "Generate pairing code"}
+            </button>
           </div>
           {noDetection || noSplit ? (
             <p className="text-xs text-subtle">{noDetection || noSplit}</p>
@@ -436,6 +544,8 @@ function CabCard({
           {job ? <Notice tone={job.tone}>{job.message}</Notice> : null}
           {job?.detection ? <DetectionResult result={job.detection} /> : null}
         </div>
+
+        <CabLogViewer api={api} cab={cab} />
       </div>
     </CollapsibleCard>
   );

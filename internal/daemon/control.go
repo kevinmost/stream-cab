@@ -20,6 +20,7 @@ import (
 const (
 	configureOBSCommandType = "configure_obs"
 	configureOBSTimeout     = 40 * time.Second
+	obsLifecycleTimeout     = 60 * time.Second
 	remoteSettingsFilename  = "remote-settings.json"
 	// clipReconcileInterval is how often clips that expired or were deleted are looked for. Deletions
 	// normally arrive with a heartbeat; this also covers the ones that were missed.
@@ -181,7 +182,7 @@ func (d *Daemon) applyRemoteSettings(ctx context.Context, hb heartbeatResponse) 
 	go func() {
 		d.controlMu.Lock()
 		defer d.controlMu.Unlock()
-		opCtx, cancel := context.WithTimeout(ctx, configureOBSTimeout)
+		opCtx, cancel := context.WithTimeout(ctx, obsLifecycleTimeout)
 		defer cancel()
 		if next.StopPending {
 			d.stopRecordingForAdmin(opCtx, ctl)
@@ -231,7 +232,7 @@ func (d *Daemon) executeConfigureOBS(ctx context.Context, cmd cloudstore.Command
 	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "Changing OBS settings…", "")
 	d.controlMu.Lock()
 	defer d.controlMu.Unlock()
-	opCtx, cancel := context.WithTimeout(ctx, configureOBSTimeout)
+	opCtx, cancel := context.WithTimeout(ctx, obsLifecycleTimeout)
 	defer cancel()
 	res, err := ctl.ApplyRecommendedSettings(opCtx)
 	if err != nil {
@@ -343,13 +344,130 @@ func (d *Daemon) updateStorage(ctx context.Context) {
 func (d *Daemon) cabReport(st obs.Status) *cloudstore.CabReport {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	report := &cloudstore.CabReport{SplitMinutes: d.splitMinutes, KeepRecording: d.keepRecording, Storage: d.storage}
+	obsState := st.State
+	if obsState == "" {
+		if st.Connected {
+			obsState = cloudstore.OBSStateConnected
+		} else {
+			obsState = cloudstore.OBSStateNotRunning
+		}
+	}
+	report := &cloudstore.CabReport{
+		SplitMinutes:       d.splitMinutes,
+		KeepRecording:      d.keepRecording,
+		Storage:            d.storage,
+		OBSState:           obsState,
+		OBSRunning:         st.OBSRunning || st.Connected,
+		OBSDetail:          st.Detail,
+		OBSRestartRequired: st.RestartRequired,
+		FFmpegAvailable:    d.ffmpegAvailable,
+		WingetAvailable:    d.wingetAvailable,
+	}
 	if st.Connected && st.ProfileChecked {
 		for _, ch := range st.ProfileChanges {
 			report.OBSChanges = append(report.OBSChanges, cloudstore.OBSChange{Label: ch.Label, Current: ch.Current, Desired: ch.Desired})
 		}
 	}
 	return report
+}
+
+func (d *Daemon) refreshFFmpegStatus() {
+	if d.cfg.CheckFFmpeg == nil {
+		return
+	}
+	ffOK, wgOK := d.cfg.CheckFFmpeg()
+	d.mu.Lock()
+	d.ffmpegAvailable = ffOK
+	d.wingetAvailable = wgOK
+	d.mu.Unlock()
+}
+
+func (d *Daemon) ffmpegStatusLoop(ctx context.Context) {
+	if d.cfg.CheckFFmpeg == nil {
+		return
+	}
+	ticker := time.NewTicker(ffmpegCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.refreshFFmpegStatus()
+		}
+	}
+}
+
+func (d *Daemon) executeLaunchOBS(ctx context.Context, cmd cloudstore.Command) {
+	fail := func(msg string) {
+		d.logger.Warn("launch_obs command failed", "cmd_id", cmd.ID, "err", msg)
+		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, msg, msg)
+	}
+	if d.cfg.LaunchOBS == nil {
+		fail("This cab cannot launch OBS Studio.")
+		return
+	}
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "Launching OBS Studio…", "")
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+	opCtx, cancel := context.WithTimeout(ctx, obsLifecycleTimeout)
+	defer cancel()
+	if err := d.cfg.LaunchOBS(opCtx); err != nil {
+		fail(err.Error())
+		return
+	}
+	d.logger.Info("Launched OBS Studio", "cmd_id", cmd.ID, "requested_by_sub", cmd.RequestedBySub)
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, "OBS Studio launched and connected.", "")
+}
+
+func (d *Daemon) executeRestartOBS(ctx context.Context, cmd cloudstore.Command) {
+	fail := func(msg string) {
+		d.logger.Warn("restart_obs command failed", "cmd_id", cmd.ID, "err", msg)
+		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, msg, msg)
+	}
+	if d.cfg.RestartOBS == nil {
+		fail("This cab cannot restart OBS Studio.")
+		return
+	}
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "Restarting OBS Studio…", "")
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+	opCtx, cancel := context.WithTimeout(ctx, obsLifecycleTimeout)
+	defer cancel()
+	if err := d.cfg.RestartOBS(opCtx); err != nil {
+		fail(err.Error())
+		return
+	}
+	d.logger.Info("Restarted OBS Studio", "cmd_id", cmd.ID, "requested_by_sub", cmd.RequestedBySub)
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, "OBS Studio restarted and connected.", "")
+}
+
+func (d *Daemon) executeInstallFFmpeg(ctx context.Context, cmd cloudstore.Command) {
+	fail := func(msg string) {
+		d.logger.Warn("install_ffmpeg command failed", "cmd_id", cmd.ID, "err", msg)
+		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, msg, msg)
+	}
+	if d.cfg.InstallFFmpeg == nil {
+		fail("This cab cannot install FFmpeg remotely.")
+		return
+	}
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "Installing FFmpeg with winget…", "")
+	d.controlMu.Lock()
+	defer d.controlMu.Unlock()
+	opCtx, cancel := context.WithTimeout(ctx, ffmpegInstallTimeout)
+	defer cancel()
+	ffBin, fpBin, err := d.cfg.InstallFFmpeg(opCtx)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	if d.dvr != nil {
+		d.dvr.SetFFmpegPaths(ffBin, fpBin)
+	}
+	d.refreshFFmpegStatus()
+	d.NotifyDVRChanged()
+	d.logger.Info("Installed FFmpeg remotely", "cmd_id", cmd.ID, "ffmpeg", ffBin, "ffprobe", fpBin, "requested_by_sub", cmd.RequestedBySub)
+	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, "FFmpeg is installed and ready.", "")
 }
 
 // deleteClips removes saved clips that the server no longer wants. A clip that is in use stays until

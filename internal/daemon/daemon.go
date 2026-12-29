@@ -56,6 +56,11 @@ const (
 	notRecordingSamplesToEndSong = 3
 	gameDetectSyncCooldown       = 15 * time.Second
 	restartCommandType           = "restart"
+	launchOBSCommandType         = "launch_obs"
+	restartOBSCommandType        = "restart_obs"
+	installFFmpegCommandType     = "install_ffmpeg"
+	ffmpegInstallTimeout         = 3 * time.Minute
+	ffmpegCheckInterval          = 60 * time.Second
 	restartDoneReportTimeout     = time.Second
 	splitUnsupportedErrMsg       = "OBS Automatic File Splitting is not enabled (apply the recommended settings on the arcade's admin page, or enable Advanced → Recording → MKV + Automatic File Splitting in OBS)"
 )
@@ -108,6 +113,12 @@ type Config struct {
 	// PrepareRestart does every step of a restart that can fail. The daemon keeps running
 	// unless it succeeds, after which finish is called once. Nil refuses restart commands.
 	PrepareRestart func() (finish func(), err error)
+	// LogPath exposes a single read-only rolling log file over the cab tunnel as logs/daemon.log.
+	LogPath       string
+	CheckFFmpeg   func() (ffmpegOK, wingetOK bool)
+	InstallFFmpeg func(ctx context.Context) (ffmpegBin, ffprobeBin string, err error)
+	LaunchOBS     func(ctx context.Context) error
+	RestartOBS    func(ctx context.Context) error
 }
 
 type localSprite struct {
@@ -180,6 +191,8 @@ type Daemon struct {
 	remote               remoteSettings
 	splitMinutes         int
 	keepRecording        bool
+	ffmpegAvailable      bool
+	wingetAvailable      bool
 	storage              *cloudstore.CabStorage // nil until first measured
 	updating             bool                   // set while a version update or restart is progress; no new work starts
 	nextUpdateAttempt    time.Time
@@ -279,6 +292,7 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		bgWorkTrigger:     make(chan struct{}, 1),
 	}
 	d.loadRemoteSettings()
+	d.refreshFFmpegStatus()
 	return d
 }
 
@@ -320,6 +334,7 @@ func (d *Daemon) Run(ctx context.Context) {
 	go d.autoSplitLoop(ctx)
 	go d.gameDetectionLoop(ctx)
 	go d.reconcileClipsLoop(ctx)
+	go d.ffmpegStatusLoop(ctx)
 
 	go func() {
 		ticker := time.NewTicker(defaultCachePruneInterval)
@@ -398,6 +413,15 @@ func (d *Daemon) newTunnelClient() *tunnel.Client {
 		roots[tunnel.RootClips] = tunnel.Root{Dir: d.dvr.ClipsDir}
 		roots[tunnel.RootSprites] = tunnel.Root{Dir: d.dvr.SpritesDir}
 		roots[tunnel.RootHLS] = tunnel.Root{Dir: d.dvr.HLSDir}
+	}
+	if logPath := strings.TrimSpace(d.cfg.LogPath); logPath != "" {
+		logDir := filepath.Dir(logPath)
+		logBase := filepath.Base(logPath)
+		roots[tunnel.RootLogs] = tunnel.Root{
+			Dir:     func() string { return logDir },
+			Allow:   func(name string) bool { return name == "daemon.log" },
+			Resolve: func(string) string { return logBase },
+		}
 	}
 	return tunnel.NewClient(tunnel.ClientConfig{
 		ServerURL: d.cfg.ServerURL,
@@ -817,6 +841,18 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 
 	if cmd.Type == configureOBSCommandType {
 		d.executeConfigureOBS(ctx, cmd)
+		return
+	}
+	if cmd.Type == launchOBSCommandType {
+		d.executeLaunchOBS(ctx, cmd)
+		return
+	}
+	if cmd.Type == restartOBSCommandType {
+		d.executeRestartOBS(ctx, cmd)
+		return
+	}
+	if cmd.Type == installFFmpegCommandType {
+		d.executeInstallFFmpeg(ctx, cmd)
 		return
 	}
 

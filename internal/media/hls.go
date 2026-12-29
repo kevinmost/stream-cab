@@ -807,7 +807,8 @@ func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowB
 	if dir == "" || len(chunks) == 0 {
 		return 0, false
 	}
-	ffmpegBin, err := exec.LookPath(h.dvr.ffmpegPath)
+	ffmpegPath, _ := h.dvr.ffmpegPaths()
+	ffmpegBin, err := exec.LookPath(ffmpegPath)
 	if err != nil {
 		return 0, false
 	}
@@ -1074,8 +1075,8 @@ func (h *HLSManager) resolveLiveStartAnchor(ctx context.Context, activePath stri
 		}
 	} else {
 		var probed float64
-		if h.dvr.ffprobePath != "" {
-			if ffprobeBin, lookErr := exec.LookPath(h.dvr.ffprobePath); lookErr == nil {
+		if _, ffprobePath := h.dvr.ffmpegPaths(); ffprobePath != "" {
+			if ffprobeBin, lookErr := exec.LookPath(ffprobePath); lookErr == nil {
 				pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				if dur, pErr := probeDuration(pCtx, ffprobeBin, activePath); pErr == nil && dur > 0 {
 					probed = dur
@@ -1141,7 +1142,8 @@ func (h *HLSManager) TailActiveFile(
 	if dir == "" {
 		return errors.New("HLS directory is not configured")
 	}
-	ffmpegBin, err := exec.LookPath(h.dvr.ffmpegPath)
+	ffmpegPath, _ := h.dvr.ffmpegPaths()
+	ffmpegBin, err := exec.LookPath(ffmpegPath)
 	if err != nil {
 		return fmt.Errorf("ffmpeg not available for live HLS: %w", err)
 	}
@@ -1357,10 +1359,11 @@ func (h *HLSManager) mergeSegmentsLocked(newSegs []HLSSegment) {
 }
 
 func (h *HLSManager) probeCodecs(ctx context.Context, path string) (videoCodec, audioCodec string) {
-	if h.dvr.ffprobePath == "" {
+	_, ffprobePath := h.dvr.ffmpegPaths()
+	if ffprobePath == "" {
 		return "", ""
 	}
-	ffprobeBin, err := exec.LookPath(h.dvr.ffprobePath)
+	ffprobeBin, err := exec.LookPath(ffprobePath)
 	if err != nil {
 		return "", ""
 	}
@@ -1568,7 +1571,8 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 	if !endTime.After(startTime) {
 		return DVRExtractResult{}, errors.New("end time must be after start time")
 	}
-	ffmpegBin, err := exec.LookPath(m.ffmpegPath)
+	ffmpegPath, _ := m.ffmpegPaths()
+	ffmpegBin, err := exec.LookPath(ffmpegPath)
 	if err != nil {
 		return DVRExtractResult{}, fmt.Errorf("ffmpeg not available for clip extraction: %w", err)
 	}

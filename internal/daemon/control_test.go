@@ -230,3 +230,55 @@ func TestConfigureOBSCommand(t *testing.T) {
 		t.Fatalf("%v %v", status, detail)
 	}
 }
+
+func TestLaunchRestartOBSAndInstallFFmpegCommands(t *testing.T) {
+	reports := make(chan map[string]any, 20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		reports <- body
+	}))
+	defer srv.Close()
+
+	dvr, _, _, _ := newTestDVR(t, "")
+	ffOK := false
+	d := New(Config{
+		ServerURL: srv.URL,
+		CabToken:  "tok",
+		DataDir:   t.TempDir(),
+		CheckFFmpeg: func() (bool, bool) {
+			return ffOK, true
+		},
+		InstallFFmpeg: func(context.Context) (string, string, error) {
+			ffOK = true
+			return "/bin/new-ffmpeg", "/bin/new-ffprobe", nil
+		},
+		LaunchOBS:  func(context.Context) error { return nil },
+		RestartOBS: func(context.Context) error { return errors.New("OBS is currently live streaming") },
+	}, newFakeOBS(obs.Status{State: obs.StateNotRunning, Detail: "closed", RestartRequired: true}), dvr, nil)
+
+	rep := d.cabReport(obs.Status{State: obs.StateWebSocketDisabled, OBSRunning: true, Detail: "ws off", RestartRequired: true})
+	if rep.OBSState != cloudstore.OBSStateWebSocketDisabled || !rep.OBSRunning || !rep.OBSRestartRequired || rep.FFmpegAvailable || !rep.WingetAvailable {
+		t.Fatalf("unexpected initial cabReport: %+v", rep)
+	}
+
+	runCmd := func(typ string) (any, any) {
+		d.executeCommand(context.Background(), cloudstore.Command{ID: "cmd-" + typ, Type: typ})
+		<-reports
+		last := <-reports
+		return last["status"], last["status_detail"]
+	}
+	if status, _ := runCmd(launchOBSCommandType); status != "done" {
+		t.Fatalf("launch_obs status = %v, want done", status)
+	}
+	if status, detail := runCmd(restartOBSCommandType); status != "failed" || detail != "OBS is currently live streaming" {
+		t.Fatalf("restart_obs = %v %v", status, detail)
+	}
+	if status, _ := runCmd(installFFmpegCommandType); status != "done" {
+		t.Fatalf("install_ffmpeg status = %v, want done", status)
+	}
+	rep = d.cabReport(obs.Status{State: obs.StateConnected, Connected: true})
+	if !rep.FFmpegAvailable || !rep.WingetAvailable {
+		t.Fatalf("expected FFmpegAvailable=true after install_ffmpeg, got %+v", rep)
+	}
+}

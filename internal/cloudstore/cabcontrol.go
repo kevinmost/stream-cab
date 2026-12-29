@@ -28,6 +28,12 @@ const (
 
 	// MaxClipDuration caps individual clip extraction length.
 	MaxClipDuration = 4 * time.Hour
+
+	OBSStateNotInstalled      = "not_installed"
+	OBSStateNotRunning        = "not_running"
+	OBSStateWebSocketDisabled = "websocket_disabled"
+	OBSStateAuthFailed        = "auth_failed"
+	OBSStateConnected         = "connected"
 )
 
 // OBSChange is one OBS setting that differs from what Stream Cab recommends.
@@ -76,10 +82,16 @@ func (s CabStorage) Fits(liveHours, clipDays int) bool {
 
 // CabReport is the part of a cab's status that only the admin page and the server's own rules use.
 type CabReport struct {
-	SplitMinutes  int         `json:"split_minutes" firestore:"split_minutes"`
-	KeepRecording bool        `json:"keep_recording" firestore:"keep_recording"`
-	OBSChanges    []OBSChange `json:"obs_changes,omitempty" firestore:"obs_changes,omitempty"`
-	Storage       *CabStorage `json:"storage,omitempty" firestore:"storage,omitempty"`
+	SplitMinutes       int         `json:"split_minutes" firestore:"split_minutes"`
+	KeepRecording      bool        `json:"keep_recording" firestore:"keep_recording"`
+	OBSChanges         []OBSChange `json:"obs_changes,omitempty" firestore:"obs_changes,omitempty"`
+	Storage            *CabStorage `json:"storage,omitempty" firestore:"storage,omitempty"`
+	OBSState           string      `json:"obs_state,omitempty" firestore:"obs_state,omitempty"`
+	OBSRunning         bool        `json:"obs_running,omitempty" firestore:"obs_running,omitempty"`
+	OBSDetail          string      `json:"obs_detail,omitempty" firestore:"obs_detail,omitempty"`
+	OBSRestartRequired bool        `json:"obs_restart_required,omitempty" firestore:"obs_restart_required,omitempty"`
+	FFmpegAvailable    bool        `json:"ffmpeg_available,omitempty" firestore:"ffmpeg_available,omitempty"`
+	WingetAvailable    bool        `json:"winget_available,omitempty" firestore:"winget_available,omitempty"`
 }
 
 func orDefault(v, fallback int) int {

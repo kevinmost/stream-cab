@@ -3,13 +3,13 @@
 .SYNOPSIS
   One-liner Windows installer for the outbound Stream Cab Daemon (stream-cab-daemon.exe).
   Downloads the GitHub Release binary, verifies SHA-256, installs ffmpeg if missing,
-  runs interactive DPAPI setup (sealing cab_token & obs_ws_password), and registers a
-  silent conhost.exe --headless startup Scheduled Task.
-  Future updates are automatically synchronized by your Cloud Run server to match its
+  pairs using a short-lived code from the Admin Web UI (sealing cab_token & OBS WebSocket
+  credentials to Windows DPAPI), and registers a silent conhost.exe --headless startup Task.
+  Future updates are automatically synchronized by your Stream Cab server to match its
   exact GitHub release tag (including rollbacks).
 
 .EXAMPLE
-  irm https://raw.githubusercontent.com/kevinmost/stream-cab/main/scripts/install-daemon.ps1 | iex
+  $env:STREAM_CAB_SERVER_URL = "https://stream.cab"; irm https://raw.githubusercontent.com/kevinmost/stream-cab/main/scripts/install-daemon.ps1 | iex
 
 .EXAMPLE
   # Optional: pin initial install to a specific GitHub release tag
@@ -21,9 +21,10 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Repo          = if ($env:STREAM_CAB_REPO)    { $env:STREAM_CAB_REPO }    else { "kevinmost/stream-cab" }
-$TargetVersion = if ($env:STREAM_CAB_VERSION) { $env:STREAM_CAB_VERSION.Trim() } else { "" }
-$InstallDir    = if ($env:STREAM_CAB_DIR)     { $env:STREAM_CAB_DIR }     else { "C:\stream-cab-daemon" }
+$Repo          = if ($env:STREAM_CAB_REPO)       { $env:STREAM_CAB_REPO }       else { "kevinmost/stream-cab" }
+$TargetVersion = if ($env:STREAM_CAB_VERSION)    { $env:STREAM_CAB_VERSION.Trim() } else { "" }
+$ServerUrl     = if ($env:STREAM_CAB_SERVER_URL) { $env:STREAM_CAB_SERVER_URL.Trim() } else { "" }
+$InstallDir    = if ($env:STREAM_CAB_DIR)        { $env:STREAM_CAB_DIR }        else { "C:\stream-cab-daemon" }
 $ExePath       = Join-Path $InstallDir "stream-cab-daemon.exe"
 $AssetName     = "stream-cab-daemon-windows-amd64.exe"
 $TaskName      = "StreamCab-Daemon"
@@ -95,6 +96,9 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
         $ErrorActionPreference = "Continue"
         try {
             winget install --id Gyan.FFmpeg --exact --silent --accept-package-agreements --accept-source-agreements
+            $MachinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+            $UserPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+            $env:PATH = (@($MachinePath, $UserPath, $env:PATH) | Where-Object { $_ }) -join ";"
         } finally {
             $ErrorActionPreference = $prevEAP
         }
@@ -103,12 +107,16 @@ if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
     }
 }
 
-# 4. Run interactive DPAPI setup wizard inside $InstallDir
+# 4. Pair with the server using a short-lived code from the Admin Web UI
 Push-Location $InstallDir
 try {
-    & $ExePath setup -no-restart
+    $PairArgs = @("pair", "-no-restart")
+    if ($ServerUrl) {
+        $PairArgs += @("-server-url", $ServerUrl)
+    }
+    & $ExePath @PairArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "stream-cab-daemon.exe setup exited with code $LASTEXITCODE"
+        throw "stream-cab-daemon.exe pair exited with code $LASTEXITCODE"
     }
 } finally {
     Pop-Location
@@ -142,7 +150,7 @@ Register-ScheduledTask `
     -Trigger $RunTrigger `
     -Principal $Principal `
     -Settings $RunSettings `
-    -Description "Stream Cab Daemon (outbound OBS MKV DVR sync, 5s sprite sheets, R2 clips + direct YouTube uploader)" `
+    -Description "Stream Cab Daemon (outbound OBS MKV DVR sync, live previews, clip extraction, and direct YouTube uploads)" `
     -Force | Out-Null
 
 Stop-Process -Name "stream-cab-daemon" -Force -ErrorAction SilentlyContinue
@@ -152,8 +160,7 @@ Write-Host ""
 Write-Host "Stream Cab Daemon installed and running silently!" -ForegroundColor Green
 Write-Host "  - Installed:   $ExePath ($($Release.tag_name))"
 Write-Host "  - Secrets:     $DataDir\daemon-secrets.dpapi (Windows DPAPI encrypted; no OAuth secrets on disk)"
-Write-Host "  - Logs:        $DataDir\daemon.log"
-Write-Host "  - Tail logs:   Get-Content `"$DataDir\daemon.log`" -Tail 50 -Wait"
-Write-Host "  - OBS setup:   Auto-configured during setup (re-run: `"$ExePath`" configure-obs)"
+Write-Host "  - Logs:        $DataDir\daemon.log (also viewable in the Admin Web UI)"
+Write-Host "  - OBS setup:   Managed automatically and in the Admin Web UI (fallback: `"$ExePath`" configure-obs)"
 Write-Host "  - Startup:     Scheduled Task '$TaskName' (headless, running now)"
 Write-Host "  - Updates:     Managed automatically by your Stream Cab server to match its exact release tag"

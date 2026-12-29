@@ -55,6 +55,7 @@ const (
 	InviteSuperAdmin    InviteKind = "super_admin"
 	InviteArcadeCreate  InviteKind = "arcade_create"
 	InviteArcadeCoAdmin InviteKind = "arcade_coadmin"
+	InviteCabPair       InviteKind = "cab_pair"
 )
 
 // InviteCode represents a single-use invite code for creating an arcade or joining as a co-admin.
@@ -225,6 +226,7 @@ type Cab struct {
 	OBSSources        []string `json:"obs_sources,omitempty" firestore:"obs_sources,omitempty"`
 	AutoSaveDisabled  bool     `json:"auto_save_disabled,omitempty" firestore:"auto_save_disabled,omitempty"`
 	LowBitratePreview bool     `json:"low_bitrate_preview,omitempty" firestore:"low_bitrate_preview,omitempty"`
+	SetupGameSkipped  bool     `json:"setup_game_skipped,omitempty" firestore:"setup_game_skipped,omitempty"`
 	// Zero or nil until an admin saves a value. Read them through LiveHours, ClipDays, ClipLimit,
 	// SplitLength and KeepsRecording.
 	LiveRetentionHours int   `json:"live_retention_hours,omitempty" firestore:"live_retention_hours,omitempty"`
@@ -264,6 +266,7 @@ type CabSettings struct {
 	OBSCaptureSource  *string
 	AutoSaveDisabled  *bool
 	LowBitratePreview *bool
+	SetupGameSkipped  *bool
 
 	LiveRetentionHours *int
 	ClipRetentionDays  *int

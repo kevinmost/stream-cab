@@ -148,7 +148,8 @@ func (m *DVRManager) EnsureWaveform(ctx context.Context, chunk DVRChunk) (Wavefo
 		return cached, nil
 	}
 
-	ffmpegBin, err := exec.LookPath(m.ffmpegPath)
+	ffmpegPath, _ := m.ffmpegPaths()
+	ffmpegBin, err := exec.LookPath(ffmpegPath)
 	if err != nil {
 		return WaveformResult{}, fmt.Errorf("ffmpeg not available for waveform: %w", err)
 	}
@@ -207,7 +208,8 @@ func (m *DVRManager) EnsureWaveform(ctx context.Context, chunk DVRChunk) (Wavefo
 // GenerateLiveWaveform extracts quantized audio waveform peaks from an actively growing
 // recording file without reading or writing a persistent chunk cache file.
 func (m *DVRManager) GenerateLiveWaveform(ctx context.Context, srcPath string) (WaveformResult, error) {
-	ffmpegBin, err := exec.LookPath(m.ffmpegPath)
+	ffmpegPath, _ := m.ffmpegPaths()
+	ffmpegBin, err := exec.LookPath(ffmpegPath)
 	if err != nil {
 		return WaveformResult{}, fmt.Errorf("ffmpeg not available for waveform: %w", err)
 	}

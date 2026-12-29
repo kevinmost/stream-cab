@@ -3,7 +3,14 @@ import type { ArcadeAPI } from "../../lib/api";
 import type { CommandStatus, TestDetectionResult } from "../../types";
 import { followCommand, type NoticeTone, useIsGone } from "./ui";
 
-export type Job = "detection" | "split" | "restart" | "configure";
+export type Job =
+  | "detection"
+  | "split"
+  | "restart"
+  | "configure"
+  | "launch_obs"
+  | "restart_obs"
+  | "install_ffmpeg";
 
 export interface JobState {
   running: boolean;
@@ -24,6 +31,7 @@ export function useCabJob(api: ArcadeAPI) {
     kind: Job,
     start: () => Promise<{ command: CommandStatus }>,
     timeoutMs: number,
+    onDone?: () => void | Promise<void>,
   ) => {
     setJob({ running: true, tone: "pending", message: "Asking the cab…" });
     let next: JobState;
@@ -34,6 +42,9 @@ export function useCabJob(api: ArcadeAPI) {
       );
       if (!end) return;
       next = finishedJob(kind, end);
+      if (end.status === "done" && onDone) {
+        await onDone();
+      }
     } catch (err) {
       if (isGone()) return;
       const message = err instanceof Error ? err.message : "The cab could not do that.";
@@ -73,6 +84,24 @@ function finishedJob(kind: Job, command: CommandStatus): JobState {
         running: false,
         tone: /restart OBS/i.test(command.status_detail ?? "") ? "warn" : "ok",
         message: command.status_detail || "OBS now uses the recommended settings.",
+      };
+    case "launch_obs":
+      return {
+        running: false,
+        tone: "ok",
+        message: command.status_detail || "OBS Studio launched and connected.",
+      };
+    case "restart_obs":
+      return {
+        running: false,
+        tone: "ok",
+        message: command.status_detail || "OBS Studio restarted and connected.",
+      };
+    case "install_ffmpeg":
+      return {
+        running: false,
+        tone: "ok",
+        message: command.status_detail || "FFmpeg is installed and ready.",
       };
     case "split":
       return {

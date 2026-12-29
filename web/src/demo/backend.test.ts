@@ -158,6 +158,11 @@ describe("replies match the real server", () => {
       admin.updateCabStorage("demo-cab-1", { live_retention_hours: 2, clip_retention_days: 7, max_clips_per_user: 10 }),
     updateCabRecording: ({ admin }) => admin.updateCabRecording("demo-cab-1", { split_minutes: 10 }),
     configureOBS: ({ admin }) => admin.configureOBS("demo-cab-2"),
+    launchOBS: ({ admin }) => admin.launchOBS("demo-cab-1"),
+    restartOBS: ({ admin }) => admin.restartOBS("demo-cab-1"),
+    installFFmpeg: ({ admin }) => admin.installFFmpeg("demo-cab-1"),
+    createCabPairingCode: ({ admin }) => admin.createCabPairingCode("demo-cab-1"),
+    getCabLogs: ({ admin }) => admin.getCabLogs("demo-cab-1"),
     testCabDetection: ({ admin }) => admin.testCabDetection("demo-cab-1"),
     restartCab: ({ admin }) => admin.restartCab("demo-cab-1"),
     setMemberGameTag: ({ admin }) => admin.setMemberGameTag("demo-member", footage.game_type, "a # 1"),
@@ -168,12 +173,14 @@ describe("replies match the real server", () => {
   };
   // The demo greys out YouTube, so these are never called.
   const youtube = ["disconnectYouTube", "uploadClip"];
+  // Synchronous URL builder (not a fetch call).
+  const nonFetch = ["cabLogsDownloadURL"];
 
   it("covers every API method", () => {
     const methods = Object.entries(createArcadeAPI("demo")).flatMap(([name, v]) =>
       typeof v === "function" ? [name] : [],
     );
-    expect([...Object.keys(calls), ...youtube].sort()).toEqual(methods.sort());
+    expect([...Object.keys(calls), ...youtube, ...nonFetch].sort()).toEqual(methods.sort());
   });
 
   it.each(Object.keys(calls))("%s", async (name) => {
@@ -359,6 +366,36 @@ describe("the demo arcade", () => {
     await expect(
       api.updateCabStorage("demo-cab-2", { live_retention_hours: 24, clip_retention_days: 30, max_clips_per_user: 50 }),
     ).rejects.toThrow("does not fit");
+  });
+
+  it("supports pairing codes, remote OBS/FFmpeg actions, and daemon logs", async () => {
+    const { api, backend } = visit("admin", memoryStorage());
+    const created = await api.createCab({ id: "extra-cab", name: "Extra" });
+    expect(created.pairing_code).toMatch(/^CB-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    const rePair = await api.createCabPairingCode("demo-cab-1");
+    expect(rePair.pairing_code).toMatch(/^CB-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    expect((await api.getAdminOverview()).cabs[0].online).toBe(true);
+
+    const rotated = await api.rotateCabToken("demo-cab-1");
+    expect(rotated.pairing_code).toMatch(/^CB-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    expect((await api.getAdminOverview()).cabs[0].online).toBe(false);
+    pass(25_000);
+    expect((await api.getAdminOverview()).cabs[0].online).toBe(true);
+
+    const { command: launchCmd } = await api.launchOBS("demo-cab-1");
+    expect(launchCmd.type).toBe("launch_obs");
+    const { command: restartCmd } = await api.restartOBS("demo-cab-1");
+    expect(restartCmd.type).toBe("restart_obs");
+    const { command: ffCmd } = await api.installFFmpeg("demo-cab-1");
+    expect(ffCmd.type).toBe("install_ffmpeg");
+
+    const allLogs = await api.getCabLogs("demo-cab-1");
+    expect(allLogs.lines.length).toBeGreaterThan(1);
+    const warnLogs = await api.getCabLogs("demo-cab-1", { level: "warn" });
+    expect(warnLogs.lines.every((l) => l.includes("level=WARN") || l.includes("level=ERROR"))).toBe(true);
+    const dl = await backend.fetch(api.cabLogsDownloadURL("demo-cab-1"));
+    expect(dl.headers.get("Content-Type")).toContain("text/plain");
+    expect(await dl.text()).toContain("Stream Cab daemon started");
   });
 
   it("restarts a cab", async () => {

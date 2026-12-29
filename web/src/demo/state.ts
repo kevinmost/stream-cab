@@ -3,6 +3,7 @@ import type {
   DVRChunkItem,
   GameProfile,
   HLSGenerationItem,
+  OBSState,
   PlayerAccess,
 } from "../types";
 import type { ClipPiece } from "./clips";
@@ -75,6 +76,7 @@ export interface StoredCab {
   source: string;
   autoSaveDisabled: boolean;
   lowBitratePreview: boolean;
+  setupGameSkipped?: boolean;
   liveHours: number;
   clipDays: number;
   maxClips: number;
@@ -82,6 +84,10 @@ export interface StoredCab {
   keepRecording: boolean;
   /** When OBS has its recommended settings. Absent if it still needs them. */
   obsFixedAt?: number;
+  obsState?: OBSState;
+  obsRestartRequired?: boolean;
+  ffmpegAvailable?: boolean;
+  wingetAvailable?: boolean;
   createdAt: number;
   updatedAt: number;
   lastSplitAt?: number;
@@ -109,7 +115,14 @@ export interface StoredClip {
 export interface StoredCommand {
   id: string;
   cabID: string;
-  type: "split_now" | "test_detection" | "restart" | "configure_obs";
+  type:
+    | "split_now"
+    | "test_detection"
+    | "restart"
+    | "configure_obs"
+    | "launch_obs"
+    | "restart_obs"
+    | "install_ffmpeg";
   sub: string;
   createdAt: number;
 }
@@ -195,6 +208,9 @@ export function newStore(footage: DemoFootage, now: number, timezone: string): D
     ...CAB_DEFAULTS,
     // The second cab has something to fix, to show how that works.
     ...(n === "2" ? {} : { obsFixedAt: joined }),
+    obsState: "connected",
+    ffmpegAvailable: true,
+    wingetAvailable: true,
     createdAt: joined,
     updatedAt: joined,
   });

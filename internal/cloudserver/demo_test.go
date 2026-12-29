@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,7 +18,9 @@ import (
 	"time"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/crypto"
 	"github.com/kevinmost/stream-cab/internal/demo"
+	"github.com/kevinmost/stream-cab/internal/tunnel"
 )
 
 // The demo answers API calls in the browser. These golden files let its tests check those answers
@@ -300,10 +303,11 @@ func TestDemoContractGolden(t *testing.T) {
 		{
 			ID: "full-cab", Name: "Full", GameType: game, OBSCaptureSource: "Game", OBSSources: []string{"Game"}, AutoSaveDisabled: true, LowBitratePreview: true,
 			OBSConnected: true, RecordingActive: true, SplitSupported: true, RecordingError: "disk full", OBSVersion: "31", DaemonVersion: "v1", LastSeenAt: now,
+			DaemonTokenHash: crypto.HashToken("demo-contract-token"),
 		},
-		{ID: "bare-cab", Name: "Bare"},
+		{ID: "bare-cab", Name: "Bare", DaemonTokenHash: "hash-bare-cab"},
 	} {
-		c.ArcadeSlug, c.DaemonTokenHash, c.CreatedAt, c.UpdatedAt = slug, "hash-"+c.ID, now, now
+		c.ArcadeSlug, c.CreatedAt, c.UpdatedAt = slug, now, now
 		must(h.store.UpsertCab(ctx, c))
 	}
 	must(h.store.UpdateCabHeartbeat(ctx, "full-cab", cloudstore.CabHeartbeat{
@@ -311,9 +315,45 @@ func TestDemoContractGolden(t *testing.T) {
 		OBSVersion: "31", DaemonVersion: "v1", OBSSources: []string{"Game"}, SeenAt: now,
 		Report: &cloudstore.CabReport{
 			SplitMinutes: 5, KeepRecording: true, Storage: &cloudstore.CabStorage{},
-			OBSChanges: []cloudstore.OBSChange{{Label: "Recording Format", Current: "mp4", Desired: "mkv"}},
+			OBSChanges:         []cloudstore.OBSChange{{Label: "Recording Format", Current: "mp4", Desired: "mkv"}},
+			OBSState:           cloudstore.OBSStateConnected,
+			OBSRunning:         true,
+			OBSDetail:          "Connected to OBS Studio.",
+			OBSRestartRequired: true,
+			FFmpegAvailable:    true,
+			WingetAvailable:    true,
 		},
 	}))
+	logDir := t.TempDir()
+	must(os.WriteFile(filepath.Join(logDir, "daemon.log"), []byte("time=1 level=INFO msg=\"started\"\ntime=2 level=WARN msg=\"sample\"\n"), 0o644))
+	tunnelCtx, cancelTunnel := context.WithCancel(context.Background())
+	tc := tunnel.NewClient(tunnel.ClientConfig{
+		ServerURL: h.server.URL,
+		Token:     "demo-contract-token",
+		Logger:    slog.New(slog.DiscardHandler),
+		Roots: map[string]tunnel.Root{
+			tunnel.RootLogs: {
+				Dir: func() string { return logDir },
+				Resolve: func(name string) string {
+					if name == "daemon.log" {
+						return "daemon.log"
+					}
+					return ""
+				},
+			},
+		},
+	})
+	cloudSrv := h.server.Config.Handler.(*Server)
+	go tc.Run(tunnelCtx)
+	t.Cleanup(func() {
+		cancelTunnel()
+		cloudSrv.CloseTunnels()
+	})
+	for deadline := time.Now().Add(5 * time.Second); !cloudSrv.tunnels.Connected("full-cab"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for full-cab tunnel to connect")
+		}
+	}
 	for _, m := range []string{sub, "sub-coadmin"} {
 		must(h.store.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{ArcadeSlug: slug, UserSub: m, DisplayName: m}))
 		setAccess(t, h.store, slug, m, fullAccess)
@@ -406,7 +446,7 @@ func TestDemoContractGolden(t *testing.T) {
 	call(owner, "removeArcadeAdmin", "DELETE", admin+"/admins/sub-player-a", "")
 	call(owner, "createCab", "POST", admin+"/cabs", `{"id":"new-cab","name":"New"}`)
 	call(owner, "updateCab", "PUT", adminCab, `{"name":"Full"}`)
-	call(owner, "updateCab", "PUT", admin+"/cabs/bare-cab", `{"name":"Bare"}`)
+	call(owner, "updateCab", "PUT", admin+"/cabs/bare-cab", `{"name":"Bare","setup_game_skipped":true}`)
 	command := call(owner, "testCabDetection", "POST", adminCab+"/test-detection", "")["command"].(map[string]any)
 	id := command["id"].(string)
 	call(owner, "getCommand", "GET", arcade+"/commands/"+id, "")
@@ -419,6 +459,11 @@ func TestDemoContractGolden(t *testing.T) {
 	call(owner, "updateCabStorage", "PUT", adminCab+"/storage", `{"live_retention_hours":6,"clip_retention_days":1,"max_clips_per_user":50}`)
 	call(owner, "updateCabRecording", "PUT", adminCab+"/recording", `{"keep_recording":true}`)
 	call(owner, "configureOBS", "POST", adminCab+"/configure-obs", "")
+	call(owner, "createCabPairingCode", "POST", adminCab+"/pairing-code", "")
+	call(owner, "launchOBS", "POST", adminCab+"/obs/launch", "")
+	call(owner, "restartOBS", "POST", adminCab+"/obs/restart", "")
+	call(owner, "installFFmpeg", "POST", adminCab+"/install-ffmpeg", "")
+	call(owner, "getCabLogs", "GET", adminCab+"/logs", "")
 	call(owner, "setMemberGameTag", "PUT", admin+"/game-tags", `{"user_sub":"sub-player-a","game_type":"piu_phoenix_2","tag":"NOVA#7410"}`)
 	call(owner, "updatePlayer", "PUT", admin+"/players/sub-player-a", `{"live_view_level":"full"}`)
 	call(owner, "updatePlayer", "PUT", admin+"/players/sub-player-b", `{"status":"approved"}`)

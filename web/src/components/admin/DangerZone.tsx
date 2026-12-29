@@ -28,8 +28,10 @@ interface Confirmation {
 export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: DangerZoneProps) {
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState<Confirmation | null>(null);
-  // Kept here, so that closing the card does not lose tokens that are shown only once.
-  const [newTokens, setNewTokens] = useState<Record<string, string>>({});
+  // Kept here, so that closing the card does not lose pairing codes that are shown only once.
+  const [pairCodes, setPairCodes] = useState<Record<string, { code: string; expiresAt?: string }>>(
+    {},
+  );
 
   if (cabs.length === 0 && !isOwner) return null;
 
@@ -39,16 +41,18 @@ export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: Dange
       name: cab.name,
       effects: [
         "The current token stops working right away, and the cab goes offline.",
-        "You get a new token, which is shown only once.",
-        "The cab stays offline until someone enters the new token on its PC.",
+        "You get a 15-minute single-use pairing code to reconnect the PC.",
         "While it is offline, nobody can use its live view or play its clips.",
       ],
-      confirmLabel: "Rotate token",
+      confirmLabel: "Revoke & get pairing code",
       busyLabel: "Rotating…",
       tone: "warn",
       change: async () => {
-        const { cab_token } = await api.rotateCabToken(cab.id);
-        setNewTokens((prev) => ({ ...prev, [cab.id]: cab_token ?? "" }));
+        const res = await api.rotateCabToken(cab.id);
+        setPairCodes((prev) => ({
+          ...prev,
+          [cab.id]: { code: res.pairing_code ?? res.cab_token ?? "", expiresAt: res.pairing_expires_at },
+        }));
       },
     });
 
@@ -127,15 +131,20 @@ export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: Dange
                   </button>
                 </div>
               </div>
-              {newTokens[cab.id] ? (
+              {pairCodes[cab.id] ? (
                 <div className="space-y-2">
                   <p className="text-xs leading-relaxed text-amber-200">
-                    New token for {cab.name}. Copy it now, because it is shown only once. On the
-                    cab&apos;s PC, run{" "}
-                    <code className="font-mono text-ink">stream-cab-daemon.exe setup</code> and
-                    enter it with the server URL {publicURL}.
+                    Token revoked for {cab.name}. On the cab&apos;s PC, run{" "}
+                    <code className="font-mono text-ink">
+                      stream-cab-daemon.exe pair -server-url {publicURL}
+                    </code>{" "}
+                    and enter this single-use pairing code
+                    {pairCodes[cab.id].expiresAt
+                      ? ` (valid until ${new Date(pairCodes[cab.id].expiresAt!).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })})`
+                      : " (valid for 15 minutes)"}
+                    :
                   </p>
-                  <CopyRow text={newTokens[cab.id]} />
+                  <CopyRow text={pairCodes[cab.id].code} />
                 </div>
               ) : null}
             </li>

@@ -599,3 +599,38 @@ func (s *syncBuffer) String() string {
 	defer s.mu.Unlock()
 	return s.b.String()
 }
+
+func TestRootLogsOnlyServesMappedLogFile(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "custom.log")
+	if err := os.WriteFile(logPath, []byte("hello log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "daemon-secrets.dpapi"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "daemon.json"), []byte(`{"x":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h := filesHandler(map[string]Root{
+		RootLogs: {
+			Dir:     func() string { return dir },
+			Allow:   func(name string) bool { return name == "daemon.log" },
+			Resolve: func(string) string { return filepath.Base(logPath) },
+		},
+	})
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/files/logs/daemon.log", nil))
+	if rr.Code != http.StatusOK || rr.Body.String() != "hello log\n" {
+		t.Fatalf("GET daemon.log = %d %q, want 200 %q", rr.Code, rr.Body.String(), "hello log\n")
+	}
+	for _, bad := range []string{"daemon-secrets.dpapi", "daemon.json", "custom.log", "..%2Fcustom.log"} {
+		rr = httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/files/logs/"+bad, nil))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", bad, rr.Code)
+		}
+	}
+}

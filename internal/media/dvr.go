@@ -112,6 +112,24 @@ func NewDVRManager(configuredDir string, retention time.Duration, clipsDir, spri
 	return m
 }
 
+// SetFFmpegPaths updates the ffmpeg and ffprobe executable paths safely at runtime.
+func (m *DVRManager) SetFFmpegPaths(ffmpeg, ffprobe string) {
+	m.mu.Lock()
+	if strings.TrimSpace(ffmpeg) != "" {
+		m.ffmpegPath = strings.TrimSpace(ffmpeg)
+	}
+	if strings.TrimSpace(ffprobe) != "" {
+		m.ffprobePath = strings.TrimSpace(ffprobe)
+	}
+	m.mu.Unlock()
+}
+
+func (m *DVRManager) ffmpegPaths() (string, string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.ffmpegPath, m.ffprobePath
+}
+
 // SetDetectedDir updates the OBS-reported recording directory (used when no explicit directory is configured).
 func (m *DVRManager) SetDetectedDir(dir string) {
 	dir = strings.TrimSpace(dir)
@@ -262,10 +280,11 @@ func (m *DVRManager) GuessActiveRecording(ctx context.Context) string {
 	if newestPath == "" || time.Since(newestMod) > 2*time.Minute {
 		return ""
 	}
-	if m.ffprobePath == "" {
+	_, ffprobePath := m.ffmpegPaths()
+	if ffprobePath == "" {
 		return ""
 	}
-	ffprobeBin, err := exec.LookPath(m.ffprobePath)
+	ffprobeBin, err := exec.LookPath(ffprobePath)
 	if err != nil {
 		return ""
 	}
@@ -354,8 +373,8 @@ func (m *DVRManager) ListChunks(ctx context.Context, activePath string) ([]DVRCh
 	})
 
 	var ffprobeBin string
-	if m.ffprobePath != "" {
-		ffprobeBin, _ = exec.LookPath(m.ffprobePath)
+	if _, ffprobePath := m.ffmpegPaths(); ffprobePath != "" {
+		ffprobeBin, _ = exec.LookPath(ffprobePath)
 	}
 	for i := range chunks {
 		if ffprobeBin != "" {
@@ -477,7 +496,8 @@ func (m *DVRManager) ExtractRange(ctx context.Context, activePath string, startT
 		return DVRExtractResult{}, errors.New("invalid clip ID")
 	}
 
-	ffmpegBin, err := exec.LookPath(m.ffmpegPath)
+	ffmpegPath, ffprobePath := m.ffmpegPaths()
+	ffmpegBin, err := exec.LookPath(ffmpegPath)
 	if err != nil {
 		return DVRExtractResult{}, fmt.Errorf("ffmpeg not available for clip extraction: %w", err)
 	}
@@ -566,8 +586,8 @@ func (m *DVRManager) ExtractRange(ctx context.Context, activePath string, startT
 	}
 
 	outDur := durationSec
-	if m.ffprobePath != "" {
-		if ffprobeBin, err := exec.LookPath(m.ffprobePath); err == nil {
+	if ffprobePath != "" {
+		if ffprobeBin, err := exec.LookPath(ffprobePath); err == nil {
 			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			if probed, probeErr := probeDuration(probeCtx, ffprobeBin, outPath); probeErr == nil {
 				outDur = probed

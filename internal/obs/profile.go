@@ -335,6 +335,11 @@ func (c *Client) applyProfileChanges(ctx context.Context, report DVRProfileRepor
 	}
 
 	res.RequiresOBSRestart = !strings.EqualFold(report.CurrentMode, "Advanced")
+	if res.RequiresOBSRestart {
+		c.updateStatus(func(s *Status) {
+			s.RestartRequired = true
+		})
+	}
 
 	if res.WasRecording || (!res.RequiresOBSRestart && opts.RestartRecording) {
 		if err := c.StartRecord(ctx); err != nil {

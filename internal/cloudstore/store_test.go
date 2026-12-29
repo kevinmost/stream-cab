@@ -396,6 +396,7 @@ func TestSQLiteUpdateCabSettings(t *testing.T) {
 		{"empty capture source", CabSettings{OBSCaptureSource: new("")}, func(c *Cab) { c.OBSCaptureSource = "" }},
 		{"auto save disabled false", CabSettings{AutoSaveDisabled: new(false)}, func(c *Cab) { c.AutoSaveDisabled = false }},
 		{"low bitrate preview false", CabSettings{LowBitratePreview: new(false)}, func(c *Cab) { c.LowBitratePreview = false }},
+		{"setup game skipped true", CabSettings{SetupGameSkipped: new(true)}, func(c *Cab) { c.SetupGameSkipped = true }},
 		{"nothing supplied", CabSettings{}, func(*Cab) {}},
 	}
 	for _, tt := range tests {
@@ -409,6 +410,64 @@ func TestSQLiteUpdateCabSettings(t *testing.T) {
 			tt.apply(&want)
 			assertCabChanged(t, st, want)
 		})
+	}
+}
+
+func TestSQLiteCabDiagnosticsAndPairingInvite(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+	cab := seedFullCab(t, st)
+	now := time.Now().UTC()
+	report := &CabReport{
+		SplitMinutes:       5,
+		KeepRecording:      true,
+		OBSState:           OBSStateWebSocketDisabled,
+		OBSRunning:         true,
+		OBSDetail:          "WebSocket is disabled",
+		OBSRestartRequired: true,
+		FFmpegAvailable:    true,
+		WingetAvailable:    true,
+	}
+	if err := st.UpdateCabHeartbeat(ctx, cab.ID, CabHeartbeat{Report: report, SeenAt: now}); err != nil {
+		t.Fatalf("UpdateCabHeartbeat: %v", err)
+	}
+	got, err := st.GetCab(ctx, cab.ID)
+	if err != nil {
+		t.Fatalf("GetCab: %v", err)
+	}
+	if !reflect.DeepEqual(got.Report, report) {
+		t.Fatalf("Report = %+v, want %+v", got.Report, report)
+	}
+	inv := InviteCode{
+		Code:       "CB-ABCD-EFGH",
+		Kind:       InviteCabPair,
+		ArcadeSlug: cab.ArcadeSlug,
+		Label:      cab.ID,
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(15 * time.Minute),
+	}
+	if err := st.CreateInviteCode(ctx, inv); err != nil {
+		t.Fatalf("CreateInviteCode: %v", err)
+	}
+	if _, err := st.RedeemInviteCode(ctx, "cb-abcd-efgh", "cab-pair:127.0.0.1", InviteCabPair, ""); err != nil {
+		t.Fatalf("RedeemInviteCode: %v", err)
+	}
+	if _, err := st.RedeemInviteCode(ctx, "CB-ABCD-EFGH", "cab-pair:127.0.0.1", InviteCabPair, ""); !errors.Is(err, ErrInviteInvalid) {
+		t.Fatalf("second RedeemInviteCode = %v, want ErrInviteInvalid", err)
+	}
+	expired := InviteCode{
+		Code:       "CB-EXPR-0001",
+		Kind:       InviteCabPair,
+		ArcadeSlug: cab.ArcadeSlug,
+		Label:      cab.ID,
+		CreatedAt:  now.Add(-time.Hour),
+		ExpiresAt:  now.Add(-time.Minute),
+	}
+	if err := st.CreateInviteCode(ctx, expired); err != nil {
+		t.Fatalf("CreateInviteCode expired: %v", err)
+	}
+	if _, err := st.RedeemInviteCode(ctx, expired.Code, "cab-pair:127.0.0.1", InviteCabPair, ""); !errors.Is(err, ErrInviteInvalid) {
+		t.Fatalf("expired RedeemInviteCode = %v, want ErrInviteInvalid", err)
 	}
 }
 

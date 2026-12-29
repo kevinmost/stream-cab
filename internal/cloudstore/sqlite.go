@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS cabs (
 	obs_sources_json TEXT NOT NULL DEFAULT '',
 	auto_save_disabled INTEGER NOT NULL DEFAULT 0,
 	low_bitrate_preview INTEGER NOT NULL DEFAULT 0,
+	setup_game_skipped INTEGER NOT NULL DEFAULT 0,
 	live_retention_hours INTEGER NOT NULL DEFAULT 0,
 	clip_retention_days INTEGER NOT NULL DEFAULT 0,
 	max_clips_per_user INTEGER NOT NULL DEFAULT 0,
@@ -252,6 +253,7 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE cabs ADD COLUMN obs_sources_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cabs ADD COLUMN auto_save_disabled INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN low_bitrate_preview INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE cabs ADD COLUMN setup_game_skipped INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN live_retention_hours INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN clip_retention_days INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN max_clips_per_user INTEGER NOT NULL DEFAULT 0`,
@@ -835,22 +837,23 @@ func (s *SQLiteStore) UpsertCab(ctx context.Context, c Cab) error {
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO cabs (
-	id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, low_bitrate_preview,
+	id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, low_bitrate_preview, setup_game_skipped,
 	live_retention_hours, clip_retention_days, max_clips_per_user, split_minutes, keep_recording, report_json, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
 	obs_version, daemon_version, last_seen_at, active_until, last_split_at, created_at, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	arcade_slug=excluded.arcade_slug, name=excluded.name,
 	game_type=excluded.game_type, obs_capture_source=excluded.obs_capture_source,
 	auto_save_disabled=excluded.auto_save_disabled, low_bitrate_preview=excluded.low_bitrate_preview,
+	setup_game_skipped=excluded.setup_game_skipped,
 	live_retention_hours=excluded.live_retention_hours, clip_retention_days=excluded.clip_retention_days,
 	max_clips_per_user=excluded.max_clips_per_user, split_minutes=excluded.split_minutes, keep_recording=excluded.keep_recording,
 	daemon_token_hash=excluded.daemon_token_hash,
 	updated_at=excluded.updated_at`,
-		c.ID, c.ArcadeSlug, c.Name, c.GameType, c.OBSCaptureSource, sourcesJSON, boolToInt(c.AutoSaveDisabled), boolToInt(c.LowBitratePreview),
+		c.ID, c.ArcadeSlug, c.Name, c.GameType, c.OBSCaptureSource, sourcesJSON, boolToInt(c.AutoSaveDisabled), boolToInt(c.LowBitratePreview), boolToInt(c.SetupGameSkipped),
 		c.LiveRetentionHours, c.ClipRetentionDays, c.MaxClipsPerUser, c.SplitMinutes, c.KeepRecording, marshalCabReport(c.Report), c.DaemonTokenHash,
 		boolToInt(c.OBSConnected), boolToInt(c.RecordingActive), boolToInt(c.SplitSupported), c.RecordingError,
 		c.DVRRetentionHours, c.DVRChunkCount, c.DVRSpanSec,
@@ -866,12 +869,13 @@ UPDATE cabs SET
 	name=COALESCE(?, name), game_type=COALESCE(?, game_type),
 	obs_capture_source=COALESCE(?, obs_capture_source),
 	auto_save_disabled=COALESCE(?, auto_save_disabled), low_bitrate_preview=COALESCE(?, low_bitrate_preview),
+	setup_game_skipped=COALESCE(?, setup_game_skipped),
 	live_retention_hours=COALESCE(?, live_retention_hours), clip_retention_days=COALESCE(?, clip_retention_days),
 	max_clips_per_user=COALESCE(?, max_clips_per_user), split_minutes=COALESCE(?, split_minutes),
 	keep_recording=COALESCE(?, keep_recording),
 	updated_at=?
 WHERE id=?`,
-		settings.Name, settings.GameType, settings.OBSCaptureSource, settings.AutoSaveDisabled, settings.LowBitratePreview,
+		settings.Name, settings.GameType, settings.OBSCaptureSource, settings.AutoSaveDisabled, settings.LowBitratePreview, settings.SetupGameSkipped,
 		settings.LiveRetentionHours, settings.ClipRetentionDays, settings.MaxClipsPerUser, settings.SplitMinutes, settings.KeepRecording,
 		unixNanoOrZero(time.Now().UTC()), cabID)
 	if err != nil {
@@ -903,7 +907,7 @@ func (s *SQLiteStore) SetCabTokenHash(ctx context.Context, cabID, hash string) e
 	return nil
 }
 
-const cabSelectCols = `id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, low_bitrate_preview,
+const cabSelectCols = `id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, low_bitrate_preview, setup_game_skipped,
 	live_retention_hours, clip_retention_days, max_clips_per_user, split_minutes, keep_recording, report_json, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
@@ -2187,15 +2191,15 @@ func marshalCabReport(r *CabReport) string {
 
 func scanSQLiteCab(sc rowScanner) (Cab, error) {
 	var (
-		c                                                  Cab
-		obsSourcesJSON                                     string
-		autoSaveDisabled, lowBitratePreview                int
-		reportJSON                                         string
-		obsConn, recAct, splitSup                          int
-		lastSeen, activeUntil, lastSplit, created, updated int64
+		c                                                    Cab
+		obsSourcesJSON                                       string
+		autoSaveDisabled, lowBitratePreview, setupGameSkip   int
+		reportJSON                                           string
+		obsConn, recAct, splitSup                            int
+		lastSeen, activeUntil, lastSplit, created, updated   int64
 	)
 	err := sc.Scan(
-		&c.ID, &c.ArcadeSlug, &c.Name, &c.GameType, &c.OBSCaptureSource, &obsSourcesJSON, &autoSaveDisabled, &lowBitratePreview,
+		&c.ID, &c.ArcadeSlug, &c.Name, &c.GameType, &c.OBSCaptureSource, &obsSourcesJSON, &autoSaveDisabled, &lowBitratePreview, &setupGameSkip,
 		&c.LiveRetentionHours, &c.ClipRetentionDays, &c.MaxClipsPerUser, &c.SplitMinutes, &c.KeepRecording, &reportJSON, &c.DaemonTokenHash,
 		&obsConn, &recAct, &splitSup, &c.RecordingError,
 		&c.DVRRetentionHours, &c.DVRChunkCount, &c.DVRSpanSec,
@@ -2215,6 +2219,7 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 	}
 	c.AutoSaveDisabled = autoSaveDisabled != 0
 	c.LowBitratePreview = lowBitratePreview != 0
+	c.SetupGameSkipped = setupGameSkip != 0
 	c.OBSConnected = obsConn != 0
 	c.RecordingActive = recAct != 0
 	c.SplitSupported = splitSup != 0

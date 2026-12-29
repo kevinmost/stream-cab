@@ -146,7 +146,8 @@ func (m *DVRManager) renderStoryboard(ctx context.Context, safeID, srcPath strin
 	}
 	frames, cols, rows := ComputeStoryboardGrid(dur)
 
-	ffmpegBin, err := exec.LookPath(m.ffmpegPath)
+	ffmpegPath, _ := m.ffmpegPaths()
+	ffmpegBin, err := exec.LookPath(ffmpegPath)
 	if err != nil {
 		return StoryboardResult{}, fmt.Errorf("ffmpeg not available for storyboards: %w", err)
 	}

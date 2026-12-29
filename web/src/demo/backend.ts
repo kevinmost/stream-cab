@@ -8,6 +8,7 @@ import type {
   ArcadeMode,
   CabStorage,
   LiveViewLevel,
+  OBSState,
   PlayerAccess,
   PlayTimeline,
   PlayTimelineSpan,
@@ -66,6 +67,7 @@ function normalizeAccess(a: PlayerAccess): PlayerAccess {
 }
 const DAY_MS = 24 * 60 * 60_000;
 const INVITE_LIFETIME_MS = 14 * 24 * 60 * 60_000;
+const PAIR_CODE_LIFETIME_MS = 15 * 60_000;
 const GB = 1024 ** 3;
 const ZERO_TIME = "0001-01-01T00:00:00Z";
 const YOUTUBE_ERROR = "Available in non-demo mode";
@@ -100,7 +102,7 @@ interface Context {
   sub: string;
 }
 
-type Reply = { status?: number; body: unknown };
+type Reply = { status?: number; body: unknown; text?: string; filename?: string };
 type Body = Record<string, unknown>;
 
 const iso = (ms: number | undefined) => (ms ? new Date(ms).toISOString() : ZERO_TIME);
@@ -120,6 +122,7 @@ function randomCode(length: number): string {
 }
 
 const fakeToken = () => `demo-token-does-not-work-${randomCode(12).toLowerCase()}`;
+const pairingCode = () => `CB-${randomCode(4)}-${randomCode(4)}`;
 
 /** Like NormalizeGameTag in internal/gamedetect, minus the corrections for misread text. */
 export function normalizeTag(raw: string | undefined): string {
@@ -239,6 +242,15 @@ export class DemoBackend {
         },
       };
     }
+    if (reply.text !== undefined) {
+      return new Response(reply.text, {
+        status: reply.status ?? 200,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          ...(reply.filename ? { "Content-Disposition": `attachment; filename="${reply.filename}"` } : {}),
+        },
+      });
+    }
     return new Response(JSON.stringify(reply.body), {
       status: reply.status ?? 200,
       headers: { "Content-Type": "application/json" },
@@ -291,16 +303,23 @@ export class DemoBackend {
       }
     }
     // Nothing below waits before the store is saved, so calls cannot overwrite each other's changes.
+    const url = new URL(path, this.opts.baseURL);
     let reply: Reply | Promise<Reply>;
     try {
-      reply = this.route(ctx, method, path, body);
+      reply = this.route(ctx, method, url.pathname, body, url.searchParams);
     } finally {
       this.opts.storage.save(store);
     }
     return reply;
   }
 
-  private route(ctx: Context, method: string, path: string, body: Body): Reply | Promise<Reply> {
+  private route(
+    ctx: Context,
+    method: string,
+    path: string,
+    body: Body,
+    query: URLSearchParams,
+  ): Reply | Promise<Reply> {
     const { store, sub } = ctx;
     if (method === "POST" && path === "/auth/logout") {
       store.signedOut[sub] = true;
@@ -309,7 +328,7 @@ export class DemoBackend {
     const base = `/api/arcades/${encodeURIComponent(this.opts.slug)}/`;
     if (!path.startsWith(base)) throw new HTTPError(404, "Not found.");
     const parts = path.slice(base.length).split("/").map(decodeURIComponent);
-    const [p0, p1, p2, p3] = parts;
+    const [p0, p1, p2] = parts;
     const route = `${method} ${parts.length}:${p0}`;
 
     if (route === "GET 1:me") return { body: this.me(ctx) };
@@ -398,28 +417,57 @@ export class DemoBackend {
       if (p1 === "cabs") {
         const cab = store.cabs.find((c) => c.id === p2);
         if (!cab) throw new HTTPError(404, "Cab not found.");
-        switch (`${method} ${parts.length - 3}:${p3 ?? ""}`) {
-          case "PUT 0:":
+        switch (`${method} ${parts.slice(3).join("/")}`) {
+          case "PUT ":
             return this.updateCab(ctx, cab, body);
-          case "DELETE 0:":
+          case "DELETE ":
             store.cabs = store.cabs.filter((c) => c !== cab);
             return { body: { ok: true } };
-          case "PUT 1:storage":
+          case "PUT storage":
             return this.updateCabStorage(ctx, cab, body);
-          case "PUT 1:recording":
+          case "PUT recording":
             return this.updateCabRecording(ctx, cab, body);
-          case "POST 1:configure-obs":
+          case "POST configure-obs":
             this.requireOnline(cab, ctx.now);
             cab.obsFixedAt ??= ctx.now + COMMAND_DONE_MS;
             return this.queue(ctx, cab, "configure_obs");
-          case "POST 1:test-detection":
+          case "POST obs/launch":
+            this.requireOnline(cab, ctx.now);
+            cab.obsState = "connected";
+            return this.queue(ctx, cab, "launch_obs");
+          case "POST obs/restart":
+            this.requireOnline(cab, ctx.now);
+            cab.obsState = "connected";
+            delete cab.obsRestartRequired;
+            return this.queue(ctx, cab, "restart_obs");
+          case "POST install-ffmpeg":
+            this.requireOnline(cab, ctx.now);
+            cab.ffmpegAvailable = true;
+            return this.queue(ctx, cab, "install_ffmpeg");
+          case "POST pairing-code":
+            return {
+              status: 201,
+              body: {
+                pairing_code: pairingCode(),
+                expires_at: iso(ctx.now + PAIR_CODE_LIFETIME_MS),
+              },
+            };
+          case "GET logs":
+            return this.cabLogs(ctx, cab, query);
+          case "POST test-detection":
             return this.testDetection(ctx, cab);
-          case "POST 1:restart":
+          case "POST restart":
             return this.restart(ctx, cab);
-          case "POST 1:rotate-token":
-            // The cab needs the new token. Somebody typed it in on the imaginary PC.
+          case "POST rotate-token":
+            // The cab needs the new token or pairing code. Somebody typed it in on the imaginary PC.
             this.goOffline(cab, ctx.now, ROTATE_OFFLINE_MS);
-            return { body: { cab_token: fakeToken() } };
+            return {
+              body: {
+                cab_token: fakeToken(),
+                pairing_code: pairingCode(),
+                pairing_expires_at: iso(ctx.now + PAIR_CODE_LIFETIME_MS),
+              },
+            };
         }
       }
     }
@@ -589,6 +637,7 @@ export class DemoBackend {
       ...(feed ? { obs_sources: ["Game Capture", "Player Camera", "Overlay"] } : {}),
       ...(cab.autoSaveDisabled ? { auto_save_disabled: true } : {}),
       ...(cab.lowBitratePreview ? { low_bitrate_preview: true } : {}),
+      ...(cab.setupGameSkipped ? { setup_game_skipped: true } : {}),
       obs_connected: Boolean(feed),
       recording_active: Boolean(feed) && cab.keepRecording,
       split_supported: Boolean(feed),
@@ -622,8 +671,27 @@ export class DemoBackend {
 
   private cabControls({ now }: Context, cab: StoredCab) {
     const fixed = !cab.feed || (cab.obsFixedAt !== undefined && now >= cab.obsFixedAt);
+    const diagnosticsReported = Boolean(cab.feed);
+    const obsState: OBSState | undefined = diagnosticsReported
+      ? (cab.obsState ?? "connected")
+      : undefined;
+    const obsRunning =
+      diagnosticsReported && obsState !== "not_installed" && obsState !== "not_running";
+    const obsDetail =
+      obsState === "connected"
+        ? "Connected to OBS Studio."
+        : obsState === "not_running"
+          ? "OBS Studio is not running."
+          : undefined;
     return {
-      controllable: Boolean(cab.feed),
+      controllable: diagnosticsReported,
+      diagnostics_reported: diagnosticsReported,
+      ...(obsState ? { obs_state: obsState } : {}),
+      ...(obsRunning ? { obs_running: true } : {}),
+      ...(obsDetail ? { obs_detail: obsDetail } : {}),
+      ...(diagnosticsReported && cab.obsRestartRequired ? { obs_restart_required: true } : {}),
+      ffmpeg_available: diagnosticsReported ? (cab.ffmpegAvailable ?? true) : false,
+      winget_available: diagnosticsReported ? (cab.wingetAvailable ?? true) : false,
       live_retention_hours: cab.liveHours,
       split_minutes: cab.splitMinutes,
       keep_recording: cab.keepRecording,
@@ -632,6 +700,33 @@ export class DemoBackend {
         : [{ label: "Recording Format", current: "hybrid_mp4", desired: "mkv" }],
       ...(cab.feed ? { storage: this.storage() } : {}),
     };
+  }
+
+  private cabLogs(ctx: Context, cab: StoredCab, query: URLSearchParams): Reply {
+    this.requireOnline(cab, ctx.now);
+    const sample = [
+      `time=${iso(ctx.now - 120_000)} level=INFO msg="Stream Cab daemon started" cab=${cab.id} version=${ctx.footage.server_version}`,
+      `time=${iso(ctx.now - 90_000)} level=INFO msg="Connected to OBS WebSocket" state=connected`,
+      `time=${iso(ctx.now - 45_000)} level=WARN msg="Demo log line: sample warning for preview"`,
+      `time=${iso(ctx.now - 10_000)} level=INFO msg="Cab tunnel connected"`,
+    ];
+    if (query.get("download") === "1") {
+      return {
+        body: null,
+        text: `${sample.join("\n")}\n`,
+        filename: `${cab.id}-daemon.log`,
+      };
+    }
+    const warnOnly = (query.get("level") ?? "").toLowerCase() === "warn";
+    let lines = warnOnly
+      ? sample.filter((l) => l.includes("level=WARN") || l.includes("level=ERROR"))
+      : sample;
+    const rawLimit = Number(query.get("lines"));
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(1000, Math.floor(rawLimit)) : 250;
+    const truncated = lines.length > limit;
+    if (truncated) lines = lines.slice(-limit);
+    const totalBytes = sample.join("\n").length + 1;
+    return { body: { lines, truncated, total_bytes: totalBytes } };
   }
 
   /** The disk of an imaginary PC. */
@@ -1037,8 +1132,32 @@ export class DemoBackend {
         "Changing OBS settings…",
         "OBS now uses the recommended settings.",
       ],
+      launch_obs: [
+        "Waiting for cab daemon to launch OBS Studio…",
+        "Launching OBS Studio…",
+        "OBS Studio launched.",
+      ],
+      restart_obs: [
+        "Waiting for cab daemon to restart OBS Studio…",
+        "Closing and relaunching OBS Studio…",
+        "OBS Studio restarted.",
+      ],
+      install_ffmpeg: [
+        "Waiting for cab daemon to install FFmpeg…",
+        "Installing FFmpeg via winget…",
+        "FFmpeg installed and ready.",
+      ],
     }[cmd.type];
     const stage = age < COMMAND_RUNNING_MS ? 0 : age < COMMAND_DONE_MS ? 1 : 2;
+    const ttl =
+      cmd.type === "install_ffmpeg"
+        ? 210_000
+        : cmd.type === "split_now" ||
+            cmd.type === "configure_obs" ||
+            cmd.type === "launch_obs" ||
+            cmd.type === "restart_obs"
+          ? 60_000
+          : 45_000;
     return {
       id: cmd.id,
       arcade_slug: this.opts.slug,
@@ -1048,7 +1167,7 @@ export class DemoBackend {
       status_detail: details[stage],
       created_at: iso(cmd.createdAt),
       updated_at: iso(cmd.createdAt + [0, COMMAND_RUNNING_MS, COMMAND_DONE_MS][stage]),
-      expires_at: iso(cmd.createdAt + (cmd.type === "split_now" || cmd.type === "configure_obs" ? 60_000 : 45_000)),
+      expires_at: iso(cmd.createdAt + ttl),
     };
   }
 
@@ -1285,7 +1404,15 @@ export class DemoBackend {
       updatedAt: now,
     };
     store.cabs.push(cab);
-    return { status: 201, body: { cab: this.cabRecord(ctx, cab), cab_token: fakeToken() } };
+    return {
+      status: 201,
+      body: {
+        cab: this.cabRecord(ctx, cab),
+        cab_token: fakeToken(),
+        pairing_code: pairingCode(),
+        pairing_expires_at: iso(now + PAIR_CODE_LIFETIME_MS),
+      },
+    };
   }
 
   private updateCabStorage(ctx: Context, cab: StoredCab, body: Body): Reply {
@@ -1328,7 +1455,13 @@ export class DemoBackend {
       throw new HTTPError(400, "OBS capture source name must be 128 characters or fewer.");
     }
     if (name) cab.name = name;
-    if (typeof body.game_type === "string") cab.gameType = game;
+    if (typeof body.game_type === "string") {
+      cab.gameType = game;
+      if (game !== "" && typeof body.setup_game_skipped !== "boolean") {
+        cab.setupGameSkipped = false;
+      }
+    }
+    if (typeof body.setup_game_skipped === "boolean") cab.setupGameSkipped = body.setup_game_skipped;
     if (typeof body.obs_capture_source === "string") cab.source = source;
     if (typeof body.auto_save_disabled === "boolean") cab.autoSaveDisabled = body.auto_save_disabled;
     if (typeof body.low_bitrate_preview === "boolean") cab.lowBitratePreview = body.low_bitrate_preview;
