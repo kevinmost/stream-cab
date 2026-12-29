@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/auth"
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/media"
 )
 
 type adminTestHarness struct {
@@ -620,6 +622,81 @@ func TestOAuthSetupPendingMode(t *testing.T) {
 	_ = loginResp.Body.Close()
 	if loginResp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("/auth/google/login = %d, want 503", loginResp.StatusCode)
+	}
+}
+
+func TestHealthzDiskOK(t *testing.T) {
+	const GiB = int64(1 << 30)
+	cases := []struct {
+		name         string
+		diskCheckDir string
+		cacheDir     string
+		du           media.DiskUsage
+		err          error
+		wantDiskOK   bool
+	}{
+		{
+			name:         "healthy_27_of_37_gib",
+			diskCheckDir: "/data",
+			du:           media.DiskUsage{FreeBytes: 27 * GiB, TotalBytes: 37 * GiB},
+			wantDiskOK:   true,
+		},
+		{
+			name:         "low_percent_under_10_gib",
+			diskCheckDir: "/data",
+			du:           media.DiskUsage{FreeBytes: 5 * GiB, TotalBytes: 37 * GiB},
+			wantDiskOK:   false,
+		},
+		{
+			name:         "below_2_gib_floor",
+			diskCheckDir: "/data",
+			du:           media.DiskUsage{FreeBytes: 1 * GiB, TotalBytes: 10 * GiB},
+			wantDiskOK:   false,
+		},
+		{
+			name:         "large_free_override_50_of_1024_gib",
+			diskCheckDir: "/data",
+			du:           media.DiskUsage{FreeBytes: 50 * GiB, TotalBytes: 1024 * GiB},
+			wantDiskOK:   true,
+		},
+		{
+			name:         "statfs_error",
+			diskCheckDir: "/data",
+			err:          errors.New("statfs denied"),
+			wantDiskOK:   false,
+		},
+		{
+			name:       "no_dirs_configured",
+			wantDiskOK: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAdminTestHarness(t, func(cfg *Config) {
+				cfg.DiskCheckDir = tc.diskCheckDir
+				cfg.CacheDir = tc.cacheDir
+				cfg.DiskUsageFn = func(dir string) (media.DiskUsage, error) {
+					return tc.du, tc.err
+				}
+			})
+			resp, err := h.server.Client().Get(h.server.URL + "/healthz")
+			if err != nil {
+				t.Fatalf("GET /healthz: %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			var body map[string]any
+			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+				t.Fatalf("decode /healthz: %v", err)
+			}
+			got, ok := body["disk_ok"].(bool)
+			if !ok || got != tc.wantDiskOK {
+				t.Fatalf("disk_ok = %v (%T), want %v (body=%+v)", body["disk_ok"], body["disk_ok"], tc.wantDiskOK, body)
+			}
+		})
 	}
 }
 

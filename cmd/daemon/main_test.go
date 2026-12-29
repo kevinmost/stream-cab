@@ -25,3 +25,16 @@ func TestValidateServerURL(t *testing.T) {
 		}
 	}
 }
+
+func TestNewReleaseUpdaterRequiresSignature(t *testing.T) {
+	u := newReleaseUpdater("kevinmost/stream-cab", "v0.6.48", "", nil)
+	if !u.RequireSignature {
+		t.Fatal("expected RequireSignature = true")
+	}
+	if u.AssetPrefix != "stream-cab-daemon" {
+		t.Fatalf("AssetPrefix = %q, want stream-cab-daemon", u.AssetPrefix)
+	}
+	if u.Repo != "kevinmost/stream-cab" {
+		t.Fatalf("Repo = %q, want kevinmost/stream-cab", u.Repo)
+	}
+}

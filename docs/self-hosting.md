@@ -335,6 +335,7 @@ For Firestore deployments, the server periodically purges expired rows on startu
 - **Firestore delete protection (GCP Console):** Enable deletion protection (`gcloud firestore databases update --database='(default)' --delete-protection --project=PROJECT_ID`).
 - **Billing budget alert (GCP Console):** Set a monthly Cloud Billing budget alert (e.g., $10/$25/$50 thresholds with email notifications) so runaway Firestore or bandwidth usage surfaces quickly.
 - **External uptime check (GCP Cloud Monitoring or third-party):** Monitor `GET https://example.com/healthz` every 5 minutes and alert on non-200 responses.
+- **VPS disk-space alert (GCP Cloud Monitoring or third-party):** Monitor `GET https://example.com/healthz` for `"disk_ok":true` (turns `false` when the filesystem holding `DATA_DIR` drops below 15% free under 10 GiB or below 2 GiB free; HTTP status stays `200` so deploys and uptime checks are unaffected).
 
 ### VPS Google Key
 

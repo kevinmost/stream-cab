@@ -124,6 +124,7 @@ func main() {
 		ContactEmail:  contactEmail,
 		CacheDir:      cacheDir,
 		CacheMaxBytes: cacheMaxBytes,
+		DiskCheckDir:  dataDir,
 	})
 
 	if _, _, err := srv.EnsureBootstrapSuperAdminInvite(ctx); err != nil {

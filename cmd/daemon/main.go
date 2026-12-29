@@ -405,13 +405,7 @@ func main() {
 	}
 	if !*disableAutoSync {
 		daemonCfg.ApplyUpdate = func(updateCtx context.Context, repo, targetTag string) error {
-			u := &updater.Updater{
-				Repo:           repo,
-				CurrentVersion: version,
-				AssetPrefix:    "stream-cab-daemon",
-				GitHubToken:    os.Getenv("GITHUB_TOKEN"),
-				Logger:         logger,
-			}
+			u := newReleaseUpdater(repo, version, os.Getenv("GITHUB_TOKEN"), logger)
 			res, err := u.UpdateToTag(updateCtx, targetTag)
 			if err != nil {
 				return err
@@ -841,6 +835,17 @@ func runDaemonSetup(args []string) error {
 	return nil
 }
 
+func newReleaseUpdater(repo, currentVersion, githubToken string, logger *slog.Logger) *updater.Updater {
+	return &updater.Updater{
+		Repo:             repo,
+		CurrentVersion:   currentVersion,
+		AssetPrefix:      "stream-cab-daemon",
+		GitHubToken:      githubToken,
+		RequireSignature: true,
+		Logger:           logger,
+	}
+}
+
 func runDaemonSelfUpdate(args []string) error {
 	fs := flag.NewFlagSet("self-update", flag.ContinueOnError)
 	repo := fs.String("repo", "kevinmost/stream-cab", "GitHub owner/repo")
@@ -850,12 +855,7 @@ func runDaemonSelfUpdate(args []string) error {
 		return err
 	}
 
-	u := &updater.Updater{
-		Repo:           *repo,
-		CurrentVersion: version,
-		AssetPrefix:    "stream-cab-daemon",
-		GitHubToken:    os.Getenv("GITHUB_TOKEN"),
-	}
+	u := newReleaseUpdater(*repo, version, os.Getenv("GITHUB_TOKEN"), nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 

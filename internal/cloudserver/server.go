@@ -33,6 +33,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/crypto"
 	"github.com/kevinmost/stream-cab/internal/demo"
 	"github.com/kevinmost/stream-cab/internal/gamedetect"
+	"github.com/kevinmost/stream-cab/internal/media"
 	"github.com/kevinmost/stream-cab/internal/tunnel"
 	"github.com/kevinmost/stream-cab/internal/updater"
 	"github.com/kevinmost/stream-cab/internal/webui"
@@ -58,6 +59,10 @@ const (
 	maxTimelineHLSSegments = 24000 // 24 hours of 4-second segments, and some to spare
 	timelineCacheTTL       = 2 * time.Second
 	inviteCodeAlphabet     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+	healthzDiskMinFreeBytes      = int64(2 << 30)  // 2 GiB absolute floor
+	healthzDiskMinFreePercent    = 15.0            // warn at >= 85% full...
+	healthzDiskLargeFreeOverride = int64(10 << 30) // ...unless >= 10 GiB is still free
 )
 
 var (
@@ -81,8 +86,10 @@ type Config struct {
 	CanaryCabID   string
 	TunnelRecheck time.Duration // how often a live cab tunnel's token is re-validated
 	ContactEmail  string
-	CacheDir      string // directory for bounded VPS LRU media cache (empty disables disk caching)
-	CacheMaxBytes int64  // max bytes for VPS LRU media cache (defaults to DefaultCacheMaxBytes)
+	CacheDir      string                                    // directory for bounded VPS LRU media cache (empty disables disk caching)
+	CacheMaxBytes int64                                     // max bytes for VPS LRU media cache (defaults to DefaultCacheMaxBytes)
+	DiskCheckDir  string                                    // directory whose filesystem free space is checked by /healthz
+	DiskUsageFn   func(dir string) (media.DiskUsage, error) // defaults to media.DiskUsageOf
 }
 
 type cachedTimeline struct {
@@ -171,6 +178,9 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 	if cfg.CacheMaxBytes <= 0 {
 		cfg.CacheMaxBytes = DefaultCacheMaxBytes
 	}
+	if cfg.DiskUsageFn == nil {
+		cfg.DiskUsageFn = media.DiskUsageOf
+	}
 	cfg.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
 	cfg.ContactEmail = strings.TrimSpace(cfg.ContactEmail)
 	if len(cfg.SigningSecret) == 0 {
@@ -224,6 +234,35 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 	csrf.AddInsecureBypassPattern("/daemon/")
 	s.handler = csrf.Handler(s.mux)
 	return s
+}
+
+func isDiskHealthy(du media.DiskUsage) bool {
+	if du.FreeBytes < healthzDiskMinFreeBytes {
+		return false
+	}
+	if du.TotalBytes > 0 && du.FreeBytes < healthzDiskLargeFreeOverride {
+		freePct := (float64(du.FreeBytes) / float64(du.TotalBytes)) * 100
+		if freePct < healthzDiskMinFreePercent {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) diskOK() bool {
+	dir := strings.TrimSpace(s.cfg.DiskCheckDir)
+	if dir == "" {
+		dir = strings.TrimSpace(s.cfg.CacheDir)
+	}
+	if dir == "" {
+		return true
+	}
+	du, err := s.cfg.DiskUsageFn(dir)
+	if err != nil {
+		s.cfg.Logger.Warn("Healthz disk space check failed", "dir", dir, "err", err)
+		return false
+	}
+	return isDiskHealthy(du)
 }
 
 func (s *Server) lockPlayerClipLimit(cabID, userSub string) func() {
@@ -414,6 +453,7 @@ func (s *Server) registerRoutes() {
 			"ok":               true,
 			"version":          s.cfg.ServerVersion,
 			"oauth_configured": s.oauthConfigured(),
+			"disk_ok":          s.diskOK(),
 		})
 	})
 
