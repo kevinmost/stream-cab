@@ -1,11 +1,23 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+
+function preserveDistGitkeep() {
+  return {
+    name: "preserve-dist-gitkeep",
+    closeBundle() {
+      const distDir = resolve(__dirname, "../internal/webui/dist");
+      mkdirSync(distDir, { recursive: true });
+      writeFileSync(resolve(distDir, ".gitkeep"), "");
+    },
+  };
+}
 
 export default defineConfig({
   base: "/static/",
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), preserveDistGitkeep()],
   build: {
     outDir: "../internal/webui/dist",
     emptyOutDir: true,
