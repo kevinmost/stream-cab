@@ -22,7 +22,6 @@ jobs:
       server_sha256: ${{ steps.server.outputs.sha256 }}
     permissions:
       contents: write
-      packages: write
     steps:
       - uses: actions/checkout@v7
 
@@ -55,7 +54,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
-          REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
@@ -67,9 +65,7 @@ jobs:
             echo "Invalid release tag: ${TAG} (expected vX.Y.Z)" >&2
             exit 1
           fi
-          REPO_LOWER="$(printf '%s' "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
 
       - name: Vet and test
         run: |
@@ -126,38 +122,6 @@ jobs:
           path: build/stream-cab-server-linux-amd64
           if-no-files-found: error
           retention-days: 1
-
-      - name: Log in to GitHub Container Registry
-        run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-
-      - name: Build and push Cloud Run container image to GHCR
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          IMAGE: ${{ steps.meta.outputs.image }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          docker build \
-            --platform linux/amd64 \
-            --build-arg "VERSION=${TAG}" \
-            --label "org.opencontainers.image.source=https://github.com/${REPOSITORY}" \
-            -t "${IMAGE}:${TAG}" \
-            -t "${IMAGE}:latest" \
-            .
-          push_with_retry() {
-            local img="$1"
-            for attempt in 1 2 3; do
-              if docker push "${img}"; then
-                return 0
-              fi
-              if [ "${attempt}" -lt 3 ]; then
-                echo "Push failed for ${img} (attempt ${attempt}/3), retrying in 5s..."
-                sleep 5
-              fi
-            done
-            return 1
-          }
-          push_with_retry "${IMAGE}:${TAG}"
-          push_with_retry "${IMAGE}:latest"
 
       - name: Publish GitHub Release
         env:
