@@ -12,6 +12,7 @@ StateDirectory=stream-cab
 StateDirectoryMode=0700
 WorkingDirectory=%S/stream-cab
 
+Environment=LISTEN_ADDR=127.0.0.1
 Environment=PORT=8080
 Environment=DATA_DIR=%S/stream-cab
 Environment=GOOGLE_APPLICATION_CREDENTIALS=%d/gcp.json

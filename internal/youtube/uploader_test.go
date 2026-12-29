@@ -131,3 +131,56 @@ func TestFriendlyYouTubeErrorMapping(t *testing.T) {
 		t.Fatal("expected FriendlyMsg for videoTooLong")
 	}
 }
+
+func TestUploadCompletesOnResumeProbe200AfterDroppedFinalChunk(t *testing.T) {
+	data := bytes.Repeat([]byte("FINAL-CHUNK!"), 1024)
+	videoPath := filepath.Join(t.TempDir(), "final.mkv")
+	if err := os.WriteFile(videoPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var putAttempts atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/upload" {
+			w.Header().Set("Location", srv.URL+"/session/final")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Method == http.MethodPut && r.URL.Path == "/session/final" {
+			if bytes.HasPrefix([]byte(r.Header.Get("Content-Range")), []byte("bytes */")) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":"yt_dedup_42"}`))
+				return
+			}
+			// Simulate YouTube accepting the upload but dropping/503-ing the response.
+			putAttempts.Add(1)
+			http.Error(w, "dropped response", http.StatusBadGateway)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	uploader := &Uploader{
+		HTTPClient:    srv.Client(),
+		UploadInitURL: srv.URL + "/upload",
+		ChunkSize:     128 * 1024,
+	}
+	videoID, err := uploader.Upload(context.Background(), UploadRequest{
+		AccessToken: "tok-123",
+		FilePath:    videoPath,
+		Title:       "Final Chunk Dedup",
+		Privacy:     "unlisted",
+	})
+	if err != nil {
+		t.Fatalf("Upload failed: %v", err)
+	}
+	if videoID != "yt_dedup_42" {
+		t.Fatalf("videoID = %q, want yt_dedup_42", videoID)
+	}
+	if putAttempts.Load() != 1 {
+		t.Fatalf("expected 1 chunk PUT attempt before dedup probe succeeded, got %d", putAttempts.Load())
+	}
+}

@@ -32,8 +32,9 @@ type countingStore struct {
 	getCabTimeline         int
 	listClipsByUserArcade  int
 	listJobsByUserArcade   int
-	listPendingClipsByCab  int
-	listPendingJobsByCab   int
+	listPendingClipsByCab       int
+	requeueStaleExtractingClips int
+	listPendingJobsByCab        int
 	listPendingCmdsByCab   int
 	listSuperAdminSubs     int
 	undecryptedListProfile bool
@@ -158,6 +159,13 @@ func (s *countingStore) ListPendingClipsByCab(ctx context.Context, cabID string,
 	s.listPendingClipsByCab++
 	s.mu.Unlock()
 	return s.Store.ListPendingClipsByCab(ctx, cabID, limit)
+}
+
+func (s *countingStore) RequeueStaleExtractingClips(ctx context.Context, cabID string, staleBefore, now time.Time) (int, error) {
+	s.mu.Lock()
+	s.requeueStaleExtractingClips++
+	s.mu.Unlock()
+	return s.Store.RequeueStaleExtractingClips(ctx, cabID, staleBefore, now)
 }
 
 func (s *countingStore) ListPendingJobsByCab(ctx context.Context, cabID string, limit int) ([]Job, error) {
@@ -666,4 +674,71 @@ func TestCachedStoreConcurrentRace(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestCachedStoreNegativeArcadeCacheAndRequeueThrottle(t *testing.T) {
+	ctx := context.Background()
+	cs, spy, sqlite, nowPtr := newTestCachedStore(t)
+	t0 := nowPtr.Load().UTC()
+
+	// Negative cache absorbs repeated missing arcade lookups for 15s.
+	for range 3 {
+		if _, err := cs.GetArcade(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+	}
+	if spy.getArcade != 1 {
+		t.Fatalf("expected 1 inner GetArcade for negative cache, got %d", spy.getArcade)
+	}
+	// CreateArcade invalidates the negative cache entry.
+	if err := cs.CreateArcade(ctx, Arcade{Slug: "nope", Name: "Now Exists", OwnerSub: "owner-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := cs.GetArcade(ctx, "nope"); err != nil || a.Name != "Now Exists" {
+		t.Fatalf("GetArcade after create = (%+v, %v)", a, err)
+	}
+	// UpdateArcade invalidates cached arcade.
+	if _, err := cs.UpdateArcade(ctx, "nope", func(a *Arcade) error {
+		a.Name = "Renamed"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := cs.GetArcade(ctx, "nope"); err != nil || a.Name != "Renamed" {
+		t.Fatalf("GetArcade after UpdateArcade = (%+v, %v)", a, err)
+	}
+
+	// RequeueStaleExtractingClips is throttled to once per 5 minutes and invalidates clip caches when n > 0.
+	if err := cs.CreateClip(ctx, Clip{ID: "c1", ArcadeSlug: "nope", CabID: "cab-1", UserSub: "u1", Status: ClipStatusExtracting, CreatedAt: t0.Add(-time.Hour), ExpiresAt: t0.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlite.db.ExecContext(ctx, `UPDATE clips SET updated_at = ? WHERE id = ?`, unixNanoOrZero(t0.Add(-30*time.Minute)), "c1"); err != nil {
+		t.Fatal(err)
+	}
+	// Warm pending clips cache.
+	if list, err := cs.ListPendingClipsByCab(ctx, "cab-1", 5); err != nil || len(list) != 0 {
+		t.Fatalf("warm pending clips = (%d, %v)", len(list), err)
+	}
+	n, err := cs.RequeueStaleExtractingClips(ctx, "cab-1", t0.Add(-15*time.Minute), t0)
+	if err != nil || n != 1 {
+		t.Fatalf("first requeue = (%d, %v), want (1, nil)", n, err)
+	}
+	if list, err := cs.ListPendingClipsByCab(ctx, "cab-1", 5); err != nil || len(list) != 1 {
+		t.Fatalf("pending clips after requeue = (%d, %v), want 1", len(list), err)
+	}
+	// Second call within 5m is throttled.
+	if _, err := cs.RequeueStaleExtractingClips(ctx, "cab-1", t0.Add(-15*time.Minute), t0); err != nil {
+		t.Fatal(err)
+	}
+	if spy.requeueStaleExtractingClips != 1 {
+		t.Fatalf("expected 1 inner requeue call, got %d", spy.requeueStaleExtractingClips)
+	}
+	t1 := t0.Add(6 * time.Minute)
+	nowPtr.Store(&t1)
+	if _, err := cs.RequeueStaleExtractingClips(ctx, "cab-1", t1.Add(-15*time.Minute), t1); err != nil {
+		t.Fatal(err)
+	}
+	if spy.requeueStaleExtractingClips != 2 {
+		t.Fatalf("expected 2 inner requeue calls after 6m, got %d", spy.requeueStaleExtractingClips)
+	}
 }

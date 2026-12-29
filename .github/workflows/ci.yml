@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
@@ -20,7 +23,7 @@ jobs:
           node-version: "22"
 
       - name: Install pnpm
-        run: npm install -g pnpm@12
+        run: npm install -g pnpm@12.30.1
 
       - name: Install web dependencies
         run: pnpm --dir web install --frozen-lockfile
@@ -41,6 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -n deploy/*.sh deploy/vps/*.sh
+          bash deploy/vps/test-deploy.sh
           python3 -c 'import tomllib; tomllib.load(open("mise.toml","rb")); tomllib.load(open("fnox.toml","rb"))'
 
       - name: Vet (Linux & Windows)
@@ -70,7 +74,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Test Windows daemon restart
+      - name: Test Windows daemon packages
         env:
           STREAM_CAB_RUN_WINDOWS_RESTART_E2E: "1"
-        run: go test -v -count=1 ./cmd/daemon
+        run: go test -v -count=1 ./cmd/daemon ./internal/daemon ./internal/updater ./internal/media ./internal/gamedetect ./internal/secrets

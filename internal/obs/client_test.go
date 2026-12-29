@@ -1124,3 +1124,19 @@ func TestOBSClientPeriodicCheckStartsRecordingIfMissedEvent(t *testing.T) {
 		t.Fatalf("expected periodic check to close previous chunk %q, got %v", chunk1, closed)
 	}
 }
+
+func TestCloneStatusCopiesProfileChanges(t *testing.T) {
+	orig := Status{
+		ProfileChanges: []ProfileChange{{Label: "RecFormat", Desired: "mkv"}},
+		InputSources:   []string{"Game Capture"},
+	}
+	cp := cloneStatus(orig)
+	cp.ProfileChanges[0].Desired = "mp4"
+	cp.InputSources[0] = "Other"
+	if orig.ProfileChanges[0].Desired != "mkv" {
+		t.Fatalf("mutating clone affected original ProfileChanges: %+v", orig.ProfileChanges)
+	}
+	if orig.InputSources[0] != "Game Capture" {
+		t.Fatalf("mutating clone affected original InputSources: %+v", orig.InputSources)
+	}
+}

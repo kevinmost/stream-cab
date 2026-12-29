@@ -54,6 +54,7 @@ CADDY_SOURCE="/etc/apt/sources.list.d/caddy-stable.list"
 CADDY_REPO="https://dl.cloudsmith.io/public/caddy/stable"
 UPGRADES_CONF="/etc/apt/apt.conf.d/52stream-cab-caddy"
 JOURNALD_CONF="/etc/systemd/journald.conf.d/stream-cab.conf"
+CADDY_DROPIN="/etc/systemd/system/caddy.service.d/stream-cab-hardening.conf"
 KEEP_RELEASES=3
 HEALTH_TIMEOUT=120
 
@@ -580,6 +581,37 @@ SystemMaxUse=500M"
   systemctl restart systemd-journald || true
 }
 
+configure_caddy_hardening() {
+  local want="[Service]
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE"
+  if [[ -f "${CADDY_DROPIN}" ]] && [[ "$(<"${CADDY_DROPIN}")" == "${want}" ]]; then
+    return 0
+  fi
+  install -d -m 0755 "$(dirname "${CADDY_DROPIN}")"
+  printf '%s\n' "${want}" >"${CADDY_DROPIN}"
+  chmod 0644 "${CADDY_DROPIN}"
+  systemctl daemon-reload || true
+  if systemctl is-active --quiet caddy; then
+    systemctl restart caddy || true
+  fi
+}
+
 prepare_release() {
   local name
   install -d -m 0755 "${OPT_DIR}" "${RELEASES}"
@@ -693,6 +725,7 @@ run_install() {
   rm -rf "${STATE_DIR}"/backup-*
   install_caddy
   configure_journald
+  configure_caddy_hardening
   prepare_release
 
   backup_live

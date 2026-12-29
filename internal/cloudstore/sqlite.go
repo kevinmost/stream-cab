@@ -576,6 +576,44 @@ ON CONFLICT(slug) DO UPDATE SET
 	return err
 }
 
+func (s *SQLiteStore) UpdateArcade(ctx context.Context, slug string, update func(*Arcade) error) (Arcade, error) {
+	key := strings.ToLower(strings.TrimSpace(slug))
+	if key == "" {
+		return Arcade{}, ErrNotFound
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Arcade{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	a, err := scanSQLiteArcade(tx.QueryRowContext(ctx, `
+SELECT slug, name, owner_sub, admin_subs_json, timezone, title_prefix, created_at, updated_at
+FROM arcades WHERE slug = ?`, key))
+	if err != nil {
+		return Arcade{}, err
+	}
+	if err := update(&a); err != nil {
+		return Arcade{}, err
+	}
+	a.Slug = key
+	a.OwnerSub = strings.TrimSpace(a.OwnerSub)
+	a.AdminSubs = NormalizeIDs(a.AdminSubs)
+	now := time.Now().UTC()
+	a.UpdatedAt = now
+	adminsJSON, _ := json.Marshal(a.AdminSubs)
+	if _, err := tx.ExecContext(ctx, `
+UPDATE arcades SET name=?, owner_sub=?, admin_subs_json=?, timezone=?, title_prefix=?, updated_at=?
+WHERE slug=?`,
+		a.Name, a.OwnerSub, string(adminsJSON), a.Timezone, a.TitlePrefix, unixNanoOrZero(now), key); err != nil {
+		return Arcade{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Arcade{}, err
+	}
+	return a, nil
+}
+
 func (s *SQLiteStore) GetArcade(ctx context.Context, slug string) (Arcade, error) {
 	key := strings.ToLower(strings.TrimSpace(slug))
 	if key == "" {
@@ -1901,6 +1939,26 @@ SELECT `+clipSelectCols+` FROM clips WHERE cab_id = ? AND status = ? ORDER BY au
 	return out, rows.Err()
 }
 
+func (s *SQLiteStore) RequeueStaleExtractingClips(ctx context.Context, cabID string, staleBefore, now time.Time) (int, error) {
+	cabID = strings.TrimSpace(cabID)
+	if cabID == "" {
+		return 0, nil
+	}
+	res, err := s.db.ExecContext(ctx, `
+UPDATE clips SET status = ?, status_detail = ?, updated_at = ?
+WHERE cab_id = ? AND status = ? AND updated_at > 0 AND updated_at < ?`,
+		string(ClipStatusQueued), "Re-queued after interruption", unixNanoOrZero(now.UTC()),
+		cabID, string(ClipStatusExtracting), unixNanoOrZero(staleBefore.UTC()))
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
 // --- Auto-save claims ---
 
 func (s *SQLiteStore) RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error) {
@@ -2007,6 +2065,28 @@ func (s *SQLiteStore) ListPendingJobsByCab(ctx context.Context, cabID string, li
 	rows, err := s.db.QueryContext(ctx, `
 SELECT `+jobSelectCols+` FROM jobs WHERE cab_id = ? AND status = ? ORDER BY created_at ASC LIMIT ?`,
 		cabID, string(JobStatusQueued), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Job
+	for rows.Next() {
+		j, err := scanSQLiteJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListActiveJobsByCab(ctx context.Context, cabID string, limit int) ([]Job, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT `+jobSelectCols+` FROM jobs WHERE cab_id = ? AND status IN (?, ?) ORDER BY created_at ASC LIMIT ?`,
+		cabID, string(JobStatusQueued), string(JobStatusUploading), limit)
 	if err != nil {
 		return nil, err
 	}

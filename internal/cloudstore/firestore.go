@@ -451,6 +451,48 @@ func (s *FirestoreStore) UpsertArcade(ctx context.Context, a Arcade) error {
 	return err
 }
 
+func (s *FirestoreStore) UpdateArcade(ctx context.Context, slug string, update func(*Arcade) error) (Arcade, error) {
+	key := strings.ToLower(strings.TrimSpace(slug))
+	if key == "" {
+		return Arcade{}, ErrNotFound
+	}
+	ref := s.client.Collection("arcades").Doc(key)
+	var updated Arcade
+	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		snap, err := tx.Get(ref)
+		if isNotFoundErr(err) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		var a Arcade
+		if err := snap.DataTo(&a); err != nil {
+			return err
+		}
+		a = normalizeArcade(a, snap.Ref.ID)
+		if err := update(&a); err != nil {
+			return err
+		}
+		a.Slug = key
+		a.OwnerSub = strings.TrimSpace(a.OwnerSub)
+		a.AdminSubs = NormalizeIDs(a.AdminSubs)
+		if !a.CreatedAt.IsZero() {
+			a.CreatedAt = a.CreatedAt.UTC()
+		}
+		a.UpdatedAt = time.Now().UTC()
+		if err := tx.Set(ref, a); err != nil {
+			return err
+		}
+		updated = a
+		return nil
+	})
+	if err != nil {
+		return Arcade{}, err
+	}
+	return updated, nil
+}
+
 func (s *FirestoreStore) GetArcade(ctx context.Context, slug string) (Arcade, error) {
 	key := strings.ToLower(strings.TrimSpace(slug))
 	if key == "" {
@@ -1575,6 +1617,30 @@ func (s *FirestoreStore) GetCabTimeline(ctx context.Context, cabID string) (CabT
 			tl.Chunks[i].EndTime = tl.Chunks[i].EndTime.UTC()
 		}
 	}
+	for i := range tl.HLSGenerations {
+		if !tl.HLSGenerations[i].StartTime.IsZero() {
+			tl.HLSGenerations[i].StartTime = tl.HLSGenerations[i].StartTime.UTC()
+		}
+	}
+	for i := range tl.Annotations {
+		if !tl.Annotations[i].StartTime.IsZero() {
+			tl.Annotations[i].StartTime = tl.Annotations[i].StartTime.UTC()
+		}
+		if !tl.Annotations[i].EndTime.IsZero() {
+			tl.Annotations[i].EndTime = tl.Annotations[i].EndTime.UTC()
+		}
+	}
+	for i := range tl.Songs {
+		if !tl.Songs[i].StartTime.IsZero() {
+			tl.Songs[i].StartTime = tl.Songs[i].StartTime.UTC()
+		}
+		if !tl.Songs[i].EndTime.IsZero() {
+			tl.Songs[i].EndTime = tl.Songs[i].EndTime.UTC()
+		}
+		if !tl.Songs[i].ResultAt.IsZero() {
+			tl.Songs[i].ResultAt = tl.Songs[i].ResultAt.UTC()
+		}
+	}
 	if !tl.UpdatedAt.IsZero() {
 		tl.UpdatedAt = tl.UpdatedAt.UTC()
 	}
@@ -1597,9 +1663,19 @@ func (s *FirestoreStore) CreateClip(ctx context.Context, c Clip) error {
 }
 
 func (s *FirestoreStore) UpdateClip(ctx context.Context, c Clip) error {
-	c.UpdatedAt = time.Now().UTC()
-	_, err := s.client.Collection("clips").Doc(c.ID).Set(ctx, toFSClip(c))
-	return err
+	if strings.TrimSpace(c.ID) == "" {
+		return ErrNotFound
+	}
+	ref := s.client.Collection("clips").Doc(c.ID)
+	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		if _, err := tx.Get(ref); isNotFoundErr(err) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		c.UpdatedAt = time.Now().UTC()
+		return tx.Set(ref, toFSClip(c))
+	})
 }
 
 func (s *FirestoreStore) GetClip(ctx context.Context, clipID string) (Clip, error) {
@@ -1707,6 +1783,72 @@ func (s *FirestoreStore) ListPendingClipsByCab(ctx context.Context, cabID string
 	return out, nil
 }
 
+func (s *FirestoreStore) RequeueStaleExtractingClips(ctx context.Context, cabID string, staleBefore, now time.Time) (int, error) {
+	cabID = strings.TrimSpace(cabID)
+	if cabID == "" {
+		return 0, nil
+	}
+	cutoff := staleBefore.UTC()
+	nowUTC := now.UTC()
+	key := cabID + ":" + string(ClipStatusExtracting)
+	it := s.client.Collection("clips").Where("cab_status_key", "==", key).Documents(ctx)
+	var refs []*firestore.DocumentRef
+	for {
+		snap, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			it.Stop()
+			return 0, err
+		}
+		var doc fsClipDoc
+		if err := snap.DataTo(&doc); err != nil {
+			continue
+		}
+		if !doc.UpdatedAt.IsZero() && doc.UpdatedAt.Before(cutoff) {
+			refs = append(refs, snap.Ref)
+		}
+	}
+	it.Stop()
+
+	requeued := 0
+	for _, ref := range refs {
+		didRequeue := false
+		err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+			didRequeue = false
+			snap, err := tx.Get(ref)
+			if isNotFoundErr(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			var doc fsClipDoc
+			if err := snap.DataTo(&doc); err != nil {
+				return err
+			}
+			if ClipStatus(doc.Status) != ClipStatusExtracting || doc.UpdatedAt.IsZero() || !doc.UpdatedAt.Before(cutoff) {
+				return nil
+			}
+			didRequeue = true
+			return tx.Update(ref, []firestore.Update{
+				{Path: "status", Value: string(ClipStatusQueued)},
+				{Path: "cab_status_key", Value: cabID + ":" + string(ClipStatusQueued)},
+				{Path: "status_detail", Value: "Re-queued after interruption"},
+				{Path: "updated_at", Value: nowUTC},
+			})
+		})
+		if err != nil {
+			return requeued, err
+		}
+		if didRequeue {
+			requeued++
+		}
+	}
+	return requeued, nil
+}
+
 // --- Auto-save claims ---
 
 type fsAutoSaveClaimDoc struct {
@@ -1722,14 +1864,33 @@ func (s *FirestoreStore) RecordAutoSaveClaim(ctx context.Context, claimID string
 	if !expiresAt.IsZero() {
 		exp = expiresAt.UTC()
 	}
-	_, err := s.client.Collection("auto_save_claims").Doc(claimID).Create(ctx, fsAutoSaveClaimDoc{ExpiresAt: exp})
-	if isAlreadyExistsErr(err) {
-		return false, nil
-	}
+	now := time.Now().UTC()
+	ref := s.client.Collection("auto_save_claims").Doc(claimID)
+	var claimed bool
+	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		claimed = false
+		snap, err := tx.Get(ref)
+		if isNotFoundErr(err) {
+			claimed = true
+			return tx.Set(ref, fsAutoSaveClaimDoc{ExpiresAt: exp})
+		}
+		if err != nil {
+			return err
+		}
+		var doc fsAutoSaveClaimDoc
+		if err := snap.DataTo(&doc); err != nil {
+			return err
+		}
+		if !doc.ExpiresAt.IsZero() && doc.ExpiresAt.Before(now) {
+			claimed = true
+			return tx.Set(ref, fsAutoSaveClaimDoc{ExpiresAt: exp})
+		}
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}
-	return true, nil
+	return claimed, nil
 }
 
 func (s *FirestoreStore) DeleteAutoSaveClaim(ctx context.Context, claimID string) error {
@@ -1757,9 +1918,19 @@ func (s *FirestoreStore) CreateJob(ctx context.Context, j Job) error {
 }
 
 func (s *FirestoreStore) UpdateJob(ctx context.Context, j Job) error {
-	j.UpdatedAt = time.Now().UTC()
-	_, err := s.client.Collection("jobs").Doc(j.ID).Set(ctx, toFSJob(j))
-	return err
+	if strings.TrimSpace(j.ID) == "" {
+		return ErrNotFound
+	}
+	ref := s.client.Collection("jobs").Doc(j.ID)
+	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		if _, err := tx.Get(ref); isNotFoundErr(err) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		j.UpdatedAt = time.Now().UTC()
+		return tx.Set(ref, toFSJob(j))
+	})
 }
 
 func (s *FirestoreStore) GetJob(ctx context.Context, jobID string) (Job, error) {
@@ -1812,31 +1983,45 @@ func (s *FirestoreStore) ListJobsByUserAndArcade(ctx context.Context, userSub, a
 	return out, nil
 }
 
-func (s *FirestoreStore) ListPendingJobsByCab(ctx context.Context, cabID string, limit int) ([]Job, error) {
+func (s *FirestoreStore) listJobsByCabAndStatuses(ctx context.Context, cabID string, statuses []JobStatus, limit int) ([]Job, error) {
 	if limit <= 0 {
 		limit = 5
 	}
-	key := cabID + ":" + string(JobStatusQueued)
-	it := s.client.Collection("jobs").Where("cab_status_key", "==", key).Limit(limit).Documents(ctx)
-	defer it.Stop()
-
 	var out []Job
-	for {
-		snap, err := it.Next()
-		if errors.Is(err, iterator.Done) {
-			break
+	for _, st := range statuses {
+		key := cabID + ":" + string(st)
+		it := s.client.Collection("jobs").Where("cab_status_key", "==", key).Documents(ctx)
+		for {
+			snap, err := it.Next()
+			if errors.Is(err, iterator.Done) {
+				break
+			}
+			if err != nil {
+				it.Stop()
+				return nil, err
+			}
+			var doc fsJobDoc
+			if err := snap.DataTo(&doc); err != nil {
+				it.Stop()
+				return nil, err
+			}
+			out = append(out, fromFSJob(doc))
 		}
-		if err != nil {
-			return nil, err
-		}
-		var doc fsJobDoc
-		if err := snap.DataTo(&doc); err != nil {
-			return nil, err
-		}
-		out = append(out, fromFSJob(doc))
+		it.Stop()
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
 	return out, nil
+}
+
+func (s *FirestoreStore) ListPendingJobsByCab(ctx context.Context, cabID string, limit int) ([]Job, error) {
+	return s.listJobsByCabAndStatuses(ctx, cabID, []JobStatus{JobStatusQueued}, limit)
+}
+
+func (s *FirestoreStore) ListActiveJobsByCab(ctx context.Context, cabID string, limit int) ([]Job, error) {
+	return s.listJobsByCabAndStatuses(ctx, cabID, []JobStatus{JobStatusQueued, JobStatusUploading}, limit)
 }
 
 // --- Commands ---
@@ -1870,14 +2055,24 @@ func (s *FirestoreStore) GetCommand(ctx context.Context, cmdID string) (Command,
 }
 
 func (s *FirestoreStore) UpdateCommand(ctx context.Context, cmd Command) error {
-	cmd.UpdatedAt = time.Now().UTC()
-	_, err := s.client.Collection("commands").Doc(cmd.ID).Set(ctx, toFSCommand(cmd))
-	return err
+	if strings.TrimSpace(cmd.ID) == "" {
+		return ErrNotFound
+	}
+	ref := s.client.Collection("commands").Doc(cmd.ID)
+	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		if _, err := tx.Get(ref); isNotFoundErr(err) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		cmd.UpdatedAt = time.Now().UTC()
+		return tx.Set(ref, toFSCommand(cmd))
+	})
 }
 
 func (s *FirestoreStore) ListPendingCommandsByCab(ctx context.Context, cabID string, now time.Time) ([]Command, error) {
 	key := cabID + ":" + string(CommandPending)
-	it := s.client.Collection("commands").Where("cab_status_key", "==", key).Limit(10).Documents(ctx)
+	it := s.client.Collection("commands").Where("cab_status_key", "==", key).Documents(ctx)
 	defer it.Stop()
 
 	var out []Command
@@ -1904,6 +2099,9 @@ func (s *FirestoreStore) ListPendingCommandsByCab(ctx context.Context, cabID str
 		out = append(out, cmd)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	if len(out) > 10 {
+		out = out[:10]
+	}
 	return out, nil
 }
 

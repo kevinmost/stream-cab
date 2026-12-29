@@ -67,6 +67,9 @@ func statusEqual(a, b Status) bool {
 }
 
 func cloneStatus(s Status) Status {
+	if s.ProfileChanges != nil {
+		s.ProfileChanges = append([]ProfileChange(nil), s.ProfileChanges...)
+	}
 	if s.InputSources != nil {
 		s.InputSources = append([]string(nil), s.InputSources...)
 	}
@@ -391,7 +394,7 @@ func (c *Client) detachConn(conn *websocket.Conn) {
 	_ = conn.Close()
 }
 
-func (c *Client) readLoop(conn *websocket.Conn) error {
+func (c *Client) readLoop(ctx context.Context, conn *websocket.Conn) error {
 	for {
 		var msg wsEnvelope
 		if err := conn.ReadJSON(&msg); err != nil {
@@ -414,7 +417,7 @@ func (c *Client) readLoop(conn *websocket.Conn) error {
 		case opEvent:
 			var ev eventData
 			if err := json.Unmarshal(msg.D, &ev); err == nil {
-				c.handleEvent(ev)
+				c.handleEvent(ctx, ev)
 			}
 		}
 	}
@@ -428,6 +431,7 @@ func ConnectOnce(ctx context.Context, wsURL, password string, logger *slog.Logge
 	if err != nil {
 		return nil, nil, err
 	}
+	connCtx, connCancel := context.WithCancel(ctx)
 
 	client.mu.Lock()
 	client.conn = conn
@@ -438,13 +442,15 @@ func ConnectOnce(ctx context.Context, wsURL, password string, logger *slog.Logge
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
+		defer connCancel()
 		defer client.detachConn(conn)
-		_ = client.readLoop(conn)
+		_ = client.readLoop(connCtx, conn)
 	}()
 
 	var closeOnce sync.Once
 	closeFn := func() {
 		closeOnce.Do(func() {
+			connCancel()
 			client.detachConn(conn)
 			<-readerDone
 		})
@@ -484,7 +490,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	// Query initial state and run recording watchdog for the lifetime of this connection.
 	go c.runConnectedTasks(connCtx)
 
-	return c.readLoop(conn)
+	return c.readLoop(connCtx, conn)
 }
 
 func (c *Client) runConnectedTasks(ctx context.Context) {
@@ -838,12 +844,12 @@ func (c *Client) setRecordDirectory(dir string) {
 	}
 }
 
-func (c *Client) handleEvent(ev eventData) {
+func (c *Client) handleEvent(connCtx context.Context, ev eventData) {
 	switch ev.EventType {
 	case "CurrentProfileChanged":
 		c.logger.Info("OBS CurrentProfileChanged; re-checking DVR profile settings")
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(connCtx, 5*time.Second)
 			defer cancel()
 			c.refreshRecordDirectory(ctx)
 			c.refreshProfileConfig(ctx)
@@ -852,7 +858,7 @@ func (c *Client) handleEvent(ev eventData) {
 
 	case "InputCreated", "InputRemoved", "InputNameChanged":
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(connCtx, 5*time.Second)
 			defer cancel()
 			c.refreshInputSources(ctx)
 		}()
@@ -917,7 +923,7 @@ func (c *Client) handleEvent(ev eventData) {
 		}
 		if becameRecording {
 			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(connCtx, 5*time.Second)
 				defer cancel()
 				c.refreshProfileConfig(ctx)
 			}()

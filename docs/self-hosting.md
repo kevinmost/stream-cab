@@ -172,6 +172,7 @@ To remove the 100-user cap, hide the warning screen, and support YouTube Brand A
 | `CACHE_MAX_BYTES` | No | `4294967296` (4 GiB) | Max disk size in bytes for the VPS LRU media relay cache. |
 | `GITHUB_REPO` | No | `kevinmost/stream-cab` | GitHub repository (`owner/repo`) used for daemon installer links and release tag lookup. |
 | `DATA_DIR` | Local / VPS | `./data-server` | Directory for SQLite DB (local) and the bounded LRU media cache (`<DATA_DIR>/cache`). |
+| `LISTEN_ADDR` | No | `""` (all interfaces) | Bind address for the HTTP server (the VPS systemd unit sets `127.0.0.1` so only Caddy can reach it). |
 | `PORT` | No | `8080` | HTTP listen port. |
 | `COOKIE_SECURE` | No | `true` when `PUBLIC_BASE_URL` is `https://` | Override `Secure` attribute on session/OAuth cookies. |
 | `DAEMON_IDLE_POLL_SEC` | No | `15` | Daemon heartbeat interval when no viewer or active work is queued. |
@@ -198,7 +199,7 @@ mise run dev               # run cmd/server locally with SQLite + fnox secrets
 
 - Ubuntu on x86_64 with systemd. The end-to-end install test targets Ubuntu 26.04; other releases are untested.
 - SSH key login for `root` that works without a prompt. Connect once by hand with `ssh root@203.0.113.10` and verify the host key fingerprint (for example, against your provider's console) so it is in `known_hosts`.
-- A firewall allowing inbound TCP **22, 80 and 443 only**. The app listens on every interface on port 8080, so the firewall **must block 8080**. No script configures or checks this.
+- A firewall allowing inbound TCP **22, 80 and 443 only**. The VPS systemd unit binds `LISTEN_ADDR=127.0.0.1` on port 8080; keep port 8080 blocked at the firewall as defense in depth.
 - A public DNS name in `HUB_BASE_URL` (`https://example.com`, lowercase, no port or path) and `HUB_CONTACT_EMAIL`.
 - The Google Cloud setup from sections 4 and 5 (OAuth client, Firestore, Secret Manager `stream-cab-encryption-key`) and `mise run gcloud:auth`.
 
@@ -323,9 +324,17 @@ systemctl list-units "stream-cab-install-*"       # is an install running?
 
 The [first-super-admin code](#bootstrapping-your-first-super-admin) is logged only while the database has no super-admin, so a database already in use with Cloud Run normally prints none. To look for it, run `journalctl -u stream-cab | grep bootstrap_invite_code`.
 
-The VPS installer caps systemd journal retention at 14 days and 500 MB via `/etc/systemd/journald.conf.d/stream-cab.conf`.
+The VPS installer caps systemd journal retention at 14 days and 500 MB via `/etc/systemd/journald.conf.d/stream-cab.conf`, and installs a Caddy systemd hardening drop-in at `/etc/systemd/system/caddy.service.d/stream-cab-hardening.conf`.
 
 For Firestore deployments, the server periodically purges expired rows on startup (+5 minutes) and every 6 hours. You can optionally enable native Firestore TTL policies on the `expires_at` field of `sessions`, `clips`, `commands`, `auto_save_claims`, and `invite_codes` (unredeemed invites only — note that Firestore TTL deletes *any* document with a past `expires_at`, so skip `invite_codes` if you want to keep redeemed invite audit history).
+
+### Production Hardening & Backups
+
+- **SSH hardening (VPS):** Disable X11 forwarding in `/etc/ssh/sshd_config.d/99-stream-cab.conf` (`X11Forwarding no`) and reload `sshd` (`systemctl reload ssh`).
+- **Firestore backups & PITR (GCP Console):** Enable Point-in-Time Recovery (PITR) and scheduled daily exports to a private Cloud Storage bucket (`gcloud firestore databases update --database='(default)' --enable-pitr --project=PROJECT_ID`).
+- **Firestore delete protection (GCP Console):** Enable deletion protection (`gcloud firestore databases update --database='(default)' --delete-protection --project=PROJECT_ID`).
+- **Billing budget alert (GCP Console):** Set a monthly Cloud Billing budget alert (e.g., $10/$25/$50 thresholds with email notifications) so runaway Firestore or bandwidth usage surfaces quickly.
+- **External uptime check (GCP Cloud Monitoring or third-party):** Monitor `GET https://example.com/healthz` every 5 minutes and alert on non-200 responses.
 
 ### VPS Google Key
 

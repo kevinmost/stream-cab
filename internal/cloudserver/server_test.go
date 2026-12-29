@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2938,5 +2939,140 @@ func TestPhase5PrivacyAccessAndLimits(t *testing.T) {
 	_ = meAfterResp.Body.Close()
 	if meAfter.Authenticated {
 		t.Fatal("expected unauthenticated after DELETE /api/account")
+	}
+}
+
+func TestPhase6CSRFHeartbeatSanitizeReconcileAndRateLimits(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+
+	// 1. CSRF blocks cross-origin state-changing requests on non-daemon routes, allows /daemon/.
+	crossReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/platform/redeem-invite", strings.NewReader(`{}`))
+	crossReq.Header.Set("Origin", "https://evil.example")
+	crossReq.Header.Set("Content-Type", "application/json")
+	crossResp, err := env.aliceCl.Do(crossReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = crossResp.Body.Close()
+	if crossResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin POST /api = %d, want 403", crossResp.StatusCode)
+	}
+
+	hbCrossReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/daemon/v1/heartbeat", strings.NewReader(`{"obs_connected":true}`))
+	hbCrossReq.Header.Set("Origin", "https://evil.example")
+	hbCrossReq.Header.Set("Authorization", "Bearer "+env.cabToken)
+	hbCrossResp, err := http.DefaultClient.Do(hbCrossReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = hbCrossResp.Body.Close()
+	if hbCrossResp.StatusCode != http.StatusOK {
+		t.Fatalf("cross-origin POST /daemon/v1/heartbeat = %d, want 200", hbCrossResp.StatusCode)
+	}
+
+	// 2. Malformed heartbeat returns 400 and preserves existing cab state.
+	beforeCab, err := env.store.GetCab(ctx, env.cab.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badHBReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/daemon/v1/heartbeat", strings.NewReader(`{not-json`))
+	badHBReq.Header.Set("Authorization", "Bearer "+env.cabToken)
+	badHBResp, err := http.DefaultClient.Do(badHBReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badHBResp.Body.Close()
+	if badHBResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed heartbeat = %d, want 400", badHBResp.StatusCode)
+	}
+	afterCab, _ := env.store.GetCab(ctx, env.cab.ID)
+	if afterCab.OBSConnected != beforeCab.OBSConnected {
+		t.Fatalf("malformed heartbeat mutated OBSConnected: %v -> %v", beforeCab.OBSConnected, afterCab.OBSConnected)
+	}
+
+	// 3. test_detection ResultJSON sanitizes unsafe image data URLs.
+	now := time.Now().UTC()
+	if err := env.store.CreateCommand(ctx, cloudstore.Command{
+		ID:         "cmd-det",
+		ArcadeSlug: env.arcade.Slug,
+		CabID:      env.cab.ID,
+		Type:       "test_detection",
+		Status:     cloudstore.CommandPending,
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	detPayload := `{"status":"done","result_json":"{\"frame_data_url\":\"data:image/svg+xml;base64,PHN2Zz4=\",\"regions\":[{\"key\":\"a\",\"image_data_url\":\"data:image/png;base64,QUJD\"},{\"key\":\"b\",\"image_data_url\":\"javascript:alert(1)\"}]}"}`
+	detReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/daemon/v1/commands/cmd-det/result", strings.NewReader(detPayload))
+	detReq.Header.Set("Authorization", "Bearer "+env.cabToken)
+	detResp, err := http.DefaultClient.Do(detReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = detResp.Body.Close()
+	if detResp.StatusCode != http.StatusOK {
+		t.Fatalf("command result = %d, want 200", detResp.StatusCode)
+	}
+	gotCmd, err := env.store.GetCommand(ctx, "cmd-det")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(gotCmd.ResultJSON, "svg+xml") || strings.Contains(gotCmd.ResultJSON, "javascript:") {
+		t.Fatalf("unsafe data URL survived sanitization: %s", gotCmd.ResultJSON)
+	}
+	if !strings.Contains(gotCmd.ResultJSON, "data:image/png;base64,QUJD") {
+		t.Fatalf("safe PNG data URL stripped: %s", gotCmd.ResultJSON)
+	}
+
+	// 4. Reconcile keeps clips referenced by uploading (not only queued) jobs.
+	if err := env.store.CreateJob(ctx, cloudstore.Job{
+		ID:         "job-uploading",
+		ArcadeSlug: env.arcade.Slug,
+		CabID:      env.cab.ID,
+		ClipID:     "clipuploading1",
+		UserSub:    "sub-alice",
+		Title:      "Uploading",
+		Status:     cloudstore.JobStatusUploading,
+		CreatedAt:  now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/daemon/v1/clips/reconcile", strings.NewReader(`{"clip_ids":["clipuploading1","cliporphan1"]}`))
+	recReq.Header.Set("Authorization", "Bearer "+env.cabToken)
+	recResp, err := http.DefaultClient.Do(recReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recBody struct {
+		Delete []string `json:"delete"`
+	}
+	_ = json.NewDecoder(recResp.Body).Decode(&recBody)
+	_ = recResp.Body.Close()
+	if recResp.StatusCode != http.StatusOK {
+		t.Fatalf("reconcile = %d, want 200", recResp.StatusCode)
+	}
+	if slices.Contains(recBody.Delete, "clipuploading1") || !slices.Contains(recBody.Delete, "cliporphan1") {
+		t.Fatalf("reconcile delete = %v, want [cliporphan1] (keeping clipuploading1)", recBody.Delete)
+	}
+
+	// 5. Rate limiter returns 429 on repeated bad daemon tokens.
+	got429 := false
+	for range 20 {
+		r, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/daemon/v1/heartbeat", strings.NewReader(`{}`))
+		r.Header.Set("Authorization", "Bearer wrong-token")
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected 429 after repeated bad daemon tokens")
 	}
 }

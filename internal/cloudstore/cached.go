@@ -17,10 +17,12 @@ var _ Store = (*CachedStore)(nil)
 
 const (
 	defaultCacheTTL              = 5 * time.Minute
+	defaultNegativeCacheTTL      = 15 * time.Second
 	defaultSessionCacheTTL       = 2 * time.Minute
 	defaultHeartbeatFlushEvery   = 60 * time.Second
 	defaultActivityFlushEvery    = 60 * time.Second
 	defaultTimelineFlushEvery    = 30 * time.Second
+	defaultRequeueInterval       = 5 * time.Minute
 	defaultCacheMaxEntries       = 4096
 	minSessionCacheTTLThreshold  = 5 * time.Second
 	cabOnlineTransitionThreshold = 45 * time.Second
@@ -158,6 +160,7 @@ type CachedStore struct {
 	clipsGen          uint64
 	pendingClips      map[string]cachedList[Clip]
 	pendingClipsGen   uint64
+	lastRequeueAt     map[string]time.Time
 
 	jobsByUserArcade map[string]cachedList[Job]
 	jobsGen          uint64
@@ -223,6 +226,7 @@ func NewCachedStore(inner Store, cfg CacheConfig) *CachedStore {
 		timelineSeq:       make(map[string]uint64),
 		clipsByUserArcade: make(map[string]cachedList[Clip]),
 		pendingClips:      make(map[string]cachedList[Clip]),
+		lastRequeueAt:     make(map[string]time.Time),
 		jobsByUserArcade:  make(map[string]cachedList[Job]),
 		pendingJobs:       make(map[string]cachedList[Job]),
 		pendingCmds:       make(map[string]cachedValue[[]Command]),
@@ -456,6 +460,18 @@ func (c *CachedStore) UpsertArcade(ctx context.Context, a Arcade) error {
 	return err
 }
 
+func (c *CachedStore) UpdateArcade(ctx context.Context, slug string, update func(*Arcade) error) (Arcade, error) {
+	updated, err := c.inner.UpdateArcade(ctx, slug, update)
+	if err == nil {
+		key := strings.ToLower(strings.TrimSpace(slug))
+		c.mu.Lock()
+		delete(c.arcades, key)
+		c.arcadesGen++
+		c.mu.Unlock()
+	}
+	return updated, err
+}
+
 func (c *CachedStore) GetArcade(ctx context.Context, slug string) (Arcade, error) {
 	key := strings.ToLower(strings.TrimSpace(slug))
 	if key == "" {
@@ -464,14 +480,27 @@ func (c *CachedStore) GetArcade(ctx context.Context, slug string) (Arcade, error
 	now := c.now()
 	c.mu.Lock()
 	if ent, ok := c.arcades[key]; ok && now.Before(ent.expiresAt) {
+		found := ent.found
 		a := cloneArcade(ent.val)
 		c.mu.Unlock()
+		if !found {
+			return Arcade{}, ErrNotFound
+		}
 		return a, nil
 	}
 	gen := c.arcadesGen
 	c.mu.Unlock()
 
 	a, err := c.inner.GetArcade(ctx, slug)
+	if errors.Is(err, ErrNotFound) {
+		c.mu.Lock()
+		if c.arcadesGen == gen {
+			trimExpiredMap(c.arcades, c.cfg.MaxEntries, c.now(), func(v cachedValue[Arcade]) time.Time { return v.expiresAt })
+			c.arcades[key] = cachedValue[Arcade]{found: false, expiresAt: c.now().Add(defaultNegativeCacheTTL)}
+		}
+		c.mu.Unlock()
+		return Arcade{}, ErrNotFound
+	}
 	if err != nil {
 		return Arcade{}, err
 	}
@@ -1479,6 +1508,37 @@ func (c *CachedStore) ListPendingClipsByCab(ctx context.Context, cabID string, l
 	return cloneClips(list), nil
 }
 
+func (c *CachedStore) RequeueStaleExtractingClips(ctx context.Context, cabID string, staleBefore, now time.Time) (int, error) {
+	cur := c.now()
+	c.mu.Lock()
+	if last, ok := c.lastRequeueAt[cabID]; ok && cur.Sub(last) < defaultRequeueInterval {
+		c.mu.Unlock()
+		return 0, nil
+	}
+	if len(c.lastRequeueAt) >= c.cfg.MaxEntries {
+		clear(c.lastRequeueAt)
+	}
+	c.lastRequeueAt[cabID] = cur
+	c.mu.Unlock()
+
+	n, err := c.inner.RequeueStaleExtractingClips(ctx, cabID, staleBefore, now)
+	if err != nil {
+		c.mu.Lock()
+		delete(c.lastRequeueAt, cabID)
+		c.mu.Unlock()
+		return 0, err
+	}
+	if n > 0 {
+		c.mu.Lock()
+		delete(c.pendingClips, cabID)
+		c.pendingClipsGen++
+		clear(c.clipsByUserArcade)
+		c.clipsGen++
+		c.mu.Unlock()
+	}
+	return n, nil
+}
+
 // --- Auto-save claims (pass-through) ---
 
 func (c *CachedStore) RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error) {
@@ -1590,6 +1650,10 @@ func (c *CachedStore) ListPendingJobsByCab(ctx context.Context, cabID string, li
 	}
 	c.mu.Unlock()
 	return slices.Clone(list), nil
+}
+
+func (c *CachedStore) ListActiveJobsByCab(ctx context.Context, cabID string, limit int) ([]Job, error) {
+	return c.inner.ListActiveJobsByCab(ctx, cabID, limit)
 }
 
 // --- Remote cab commands ---

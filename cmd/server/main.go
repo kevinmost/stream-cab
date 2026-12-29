@@ -28,6 +28,7 @@ func main() {
 	logLevel := logging.ParseLevel(os.Getenv("LOG_LEVEL"))
 	logger := logging.NewCloudLogger(os.Stdout, logLevel)
 
+	listenAddr := strings.TrimSpace(os.Getenv("LISTEN_ADDR"))
 	port := envOr("PORT", "8080")
 	publicBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), "/")
 	if publicBaseURL == "" {
@@ -145,7 +146,7 @@ func main() {
 	}
 
 	httpSrv := &http.Server{
-		Addr:              ":" + port,
+		Addr:              listenAddr + ":" + port,
 		Handler:           logging.HTTPMiddleware(logger, srv),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,

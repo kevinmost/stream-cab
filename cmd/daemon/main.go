@@ -8,6 +8,8 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -152,6 +154,11 @@ func loadDaemonConfig(path string) (daemonConfig, error) {
 	if cfg.ServerURL == "" {
 		return cfg, errors.New("server_url is required (run `stream-cab-daemon.exe setup` or set STREAM_CAB_SERVER_URL)")
 	}
+	allowInsecure := strings.EqualFold(strings.TrimSpace(os.Getenv("STREAM_CAB_ALLOW_INSECURE_HTTP")), "1") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("STREAM_CAB_ALLOW_INSECURE_HTTP")), "true")
+	if err := validateServerURL(cfg.ServerURL, allowInsecure); err != nil {
+		return cfg, err
+	}
 	if cfg.CabToken == "" {
 		return cfg, errors.New("cab_token is required (run `stream-cab-daemon.exe setup` or set STREAM_CAB_TOKEN)")
 	}
@@ -168,6 +175,34 @@ func loadDaemonConfig(path string) (daemonConfig, error) {
 		cfg.UploadWorkers = 2
 	}
 	return cfg, nil
+}
+
+func validateServerURL(raw string, allowInsecureHTTP bool) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid server_url %q: %w", raw, err)
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("invalid server_url %q: host is required", raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if allowInsecureHTTP {
+			return nil
+		}
+		host := strings.TrimSpace(u.Hostname())
+		if strings.EqualFold(host, "localhost") {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("server_url %q must use https:// (set STREAM_CAB_ALLOW_INSECURE_HTTP=1 only for trusted local testing)", raw)
+	default:
+		return fmt.Errorf("invalid server_url %q: unsupported scheme %q (expected https://)", raw, u.Scheme)
+	}
 }
 
 func loadOBSConnectionSettings(path string) (daemonConfig, error) {

@@ -115,9 +115,15 @@ type Server struct {
 	google      *auth.GoogleClient
 	cfg         Config
 	mux         *http.ServeMux
+	handler     http.Handler
 	stateMACKey []byte
 	tunnels     *tunnel.Hub
 	cache       *TunnelCache
+
+	authLimiter           *ipRateLimiter
+	directoryLimiter      *ipRateLimiter
+	inviteLimiter         *ipRateLimiter
+	badDaemonTokenLimiter *ipRateLimiter
 
 	timelineMu    sync.Mutex
 	timelineCache map[string]cachedTimeline
@@ -196,23 +202,30 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 	}
 
 	s := &Server{
-		store:           st,
-		google:          g,
-		cfg:             cfg,
-		mux:             http.NewServeMux(),
-		stateMACKey:     stateKey,
-		tunnels:         tunnel.NewHub(tunnel.HubConfig{Logger: cfg.Logger}),
-		cache:           cache,
-		timelineCache:   make(map[string]cachedTimeline),
-		playlistCache:   make(map[string]cachedHLSPlaylist),
-		timelineGen:     make(map[string]uint64),
-		timelineTTL:     timelineCacheTTL,
-		autoSaveStamped: make(map[string]bool),
-		autoSaveClaimed: make(map[string]time.Time),
-		clipLimitLocks:  make(map[string]*keyedMutexEntry),
-		clipDeletes:     make(map[string][]string),
+		store:                 st,
+		google:                g,
+		cfg:                   cfg,
+		mux:                   http.NewServeMux(),
+		stateMACKey:           stateKey,
+		tunnels:               tunnel.NewHub(tunnel.HubConfig{Logger: cfg.Logger}),
+		cache:                 cache,
+		authLimiter:           newIPRateLimiter(30, 20),
+		directoryLimiter:      newIPRateLimiter(60, 30),
+		inviteLimiter:         newIPRateLimiter(20, 10),
+		badDaemonTokenLimiter: newIPRateLimiter(30, 15),
+		timelineCache:         make(map[string]cachedTimeline),
+		playlistCache:         make(map[string]cachedHLSPlaylist),
+		timelineGen:           make(map[string]uint64),
+		timelineTTL:           timelineCacheTTL,
+		autoSaveStamped:       make(map[string]bool),
+		autoSaveClaimed:       make(map[string]time.Time),
+		clipLimitLocks:        make(map[string]*keyedMutexEntry),
+		clipDeletes:           make(map[string][]string),
 	}
 	s.registerRoutes()
+	csrf := http.NewCrossOriginProtection()
+	csrf.AddInsecureBypassPattern("/daemon/")
+	s.handler = csrf.Handler(s.mux)
 	return s
 }
 
@@ -289,7 +302,7 @@ func clientConfigured(c *auth.GoogleClient) bool {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.applySecurityHeaders(w)
-	s.mux.ServeHTTP(w, r)
+	s.handler.ServeHTTP(w, r)
 }
 
 func (s *Server) applySecurityHeaders(w http.ResponseWriter) {
@@ -850,6 +863,10 @@ func (s *Server) redirectAuthError(w http.ResponseWriter, r *http.Request, retur
 }
 
 func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.authLimiter.allow(requestClientIP(r)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many sign-in requests. Please wait a minute and try again."})
+		return
+	}
 	q := r.URL.Query()
 	returnTo := validateReturnTo(q.Get("return_to"))
 	scopeMode := strings.ToLower(strings.TrimSpace(q.Get("scope")))
@@ -1119,6 +1136,10 @@ func (s *Server) toArcadeSummary(a cloudstore.Arcade) arcadeSummaryView {
 }
 
 func (s *Server) handleDirectoryLookup(w http.ResponseWriter, r *http.Request) {
+	if !s.directoryLimiter.allow(requestClientIP(r)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many lookup requests. Please slow down."})
+		return
+	}
 	slug := strings.ToLower(strings.TrimSpace(r.PathValue("slug")))
 	if isDemoSlug(slug) && s.demo.Load() != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"slug": demoSlug, "name": demoArcadeName})
@@ -1236,6 +1257,10 @@ func (s *Server) handlePlatformMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlatformSlugCheck(w http.ResponseWriter, r *http.Request) {
+	if !s.directoryLimiter.allow(requestClientIP(r)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many requests. Please slow down."})
+		return
+	}
 	if _, ok := s.currentUser(r); !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
 		return
@@ -1468,6 +1493,10 @@ func (s *Server) handlePlatformDeleteInvite(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handlePlatformRedeemInvite(w http.ResponseWriter, r *http.Request) {
+	if !s.inviteLimiter.allow(requestClientIP(r)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many invite attempts. Please wait a minute and try again."})
+		return
+	}
 	u, ok := s.currentUser(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
@@ -1574,6 +1603,10 @@ func (s *Server) handlePlatformRedeemInvite(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handlePlatformRedeemCoAdmin(w http.ResponseWriter, r *http.Request) {
+	if !s.inviteLimiter.allow(requestClientIP(r)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many invite attempts. Please wait a minute and try again."})
+		return
+	}
 	u, ok := s.currentUser(r)
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Please sign in with Google first."})
@@ -1640,15 +1673,15 @@ func (s *Server) redeemCoAdminCode(ctx context.Context, code string, inv cloudst
 		return cloudstore.Arcade{}, http.StatusInternalServerError, "Failed to redeem invite code."
 	}
 
-	if fresh, err := s.store.GetArcade(ctx, arcade.Slug); err == nil {
-		arcade = fresh
-	}
-	arcade.AdminSubs = cloudstore.NormalizeIDs(append(arcade.AdminSubs, userSub))
-	arcade.UpdatedAt = time.Now().UTC()
-	if err := s.store.UpsertArcade(ctx, arcade); err != nil {
-		s.cfg.Logger.Error("UpsertArcade failed during co-admin redeem", "arcade", arcade.Slug, "err", err)
+	updated, err := s.store.UpdateArcade(ctx, arcade.Slug, func(a *cloudstore.Arcade) error {
+		a.AdminSubs = cloudstore.NormalizeIDs(append(a.AdminSubs, userSub))
+		return nil
+	})
+	if err != nil {
+		s.cfg.Logger.Error("UpdateArcade failed during co-admin redeem", "arcade", arcade.Slug, "err", err)
 		return cloudstore.Arcade{}, http.StatusInternalServerError, "Failed to add co-admin to arcade."
 	}
+	arcade = updated
 	_ = s.resolveArcadeDisplayName(ctx, arcade.Slug, userSub, true)
 	s.cfg.Logger.Info("Redeemed co-admin invite", "arcade", arcade.Slug)
 	return arcade, 0, ""
@@ -3721,10 +3754,11 @@ func (s *Server) handleAdminAddArcadeAdmin(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if targetSub != strings.TrimSpace(arcade.OwnerSub) {
-		arcade.AdminSubs = cloudstore.NormalizeIDs(append(arcade.AdminSubs, targetSub))
-		arcade.UpdatedAt = time.Now().UTC()
-		if err := s.store.UpsertArcade(r.Context(), arcade); err != nil {
-			s.cfg.Logger.Error("UpsertArcade failed adding admin", "arcade", arcade.Slug, "err", err)
+		if _, err := s.store.UpdateArcade(r.Context(), arcade.Slug, func(a *cloudstore.Arcade) error {
+			a.AdminSubs = cloudstore.NormalizeIDs(append(a.AdminSubs, targetSub))
+			return nil
+		}); err != nil {
+			s.cfg.Logger.Error("UpdateArcade failed adding admin", "arcade", arcade.Slug, "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to add arcade admin."})
 			return
 		}
@@ -3755,16 +3789,17 @@ func (s *Server) handleAdminRemoveArcadeAdmin(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Cannot remove the arcade owner."})
 		return
 	}
-	next := make([]string, 0, len(arcade.AdminSubs))
-	for _, sub := range cloudstore.NormalizeIDs(arcade.AdminSubs) {
-		if sub != targetSub {
-			next = append(next, sub)
+	if _, err := s.store.UpdateArcade(r.Context(), arcade.Slug, func(a *cloudstore.Arcade) error {
+		next := make([]string, 0, len(a.AdminSubs))
+		for _, sub := range cloudstore.NormalizeIDs(a.AdminSubs) {
+			if sub != targetSub {
+				next = append(next, sub)
+			}
 		}
-	}
-	arcade.AdminSubs = next
-	arcade.UpdatedAt = time.Now().UTC()
-	if err := s.store.UpsertArcade(r.Context(), arcade); err != nil {
-		s.cfg.Logger.Error("UpsertArcade failed removing admin", "arcade", arcade.Slug, "err", err)
+		a.AdminSubs = next
+		return nil
+	}); err != nil {
+		s.cfg.Logger.Error("UpdateArcade failed removing admin", "arcade", arcade.Slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to remove arcade admin."})
 		return
 	}
@@ -3796,19 +3831,24 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	var (
+		newName   string
+		newTZ     string
+		newPrefix *string
+	)
 	if name := strings.TrimSpace(req.Name); name != "" {
 		if len([]rune(name)) > 80 {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Arcade name must be 80 characters or fewer."})
 			return
 		}
-		arcade.Name = name
+		newName = name
 	}
 	if tz := strings.TrimSpace(req.Timezone); tz != "" {
 		if _, err := time.LoadLocation(tz); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("Invalid timezone %q.", tz)})
 			return
 		}
-		arcade.Timezone = tz
+		newTZ = tz
 	}
 	if req.TitlePrefix != nil {
 		prefix := strings.TrimSpace(*req.TitlePrefix)
@@ -3819,17 +3859,28 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Title prefix must be 60 characters or fewer."})
 			return
 		}
-		arcade.TitlePrefix = prefix
+		newPrefix = &prefix
 	}
 
-	arcade.UpdatedAt = time.Now().UTC()
-	if err := s.store.UpsertArcade(r.Context(), arcade); err != nil {
-		s.cfg.Logger.Error("UpsertArcade failed in update settings", "arcade", arcade.Slug, "err", err)
+	updated, err := s.store.UpdateArcade(r.Context(), arcade.Slug, func(a *cloudstore.Arcade) error {
+		if newName != "" {
+			a.Name = newName
+		}
+		if newTZ != "" {
+			a.Timezone = newTZ
+		}
+		if newPrefix != nil {
+			a.TitlePrefix = *newPrefix
+		}
+		return nil
+	})
+	if err != nil {
+		s.cfg.Logger.Error("UpdateArcade failed in update settings", "arcade", arcade.Slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save arcade settings."})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"arcade": s.toAdminArcadeView(arcade),
+		"arcade": s.toAdminArcadeView(updated),
 	})
 }
 
@@ -4407,12 +4458,20 @@ func (s *Server) handleAdminDeleteCab(w http.ResponseWriter, r *http.Request) {
 
 // --- Outbound Cab Daemon APIs ---
 
-func (s *Server) authenticateDaemon(r *http.Request) (cloudstore.Cab, bool) {
+func (s *Server) authenticateDaemon(w http.ResponseWriter, r *http.Request) (cloudstore.Cab, bool) {
+	fail := func() (cloudstore.Cab, bool) {
+		if !s.badDaemonTokenLimiter.allow(requestClientIP(r)) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many failed authentication attempts."})
+			return cloudstore.Cab{}, false
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
+		return cloudstore.Cab{}, false
+	}
 	hdr := r.Header.Get("Authorization")
 	token, ok := strings.CutPrefix(hdr, "Bearer ")
 	if !ok || strings.TrimSpace(token) == "" {
 		s.cfg.Logger.Warn("Daemon request missing Bearer token", "path", r.URL.Path)
-		return cloudstore.Cab{}, false
+		return fail()
 	}
 	cab, err := s.store.GetCabByTokenHash(r.Context(), crypto.HashToken(strings.TrimSpace(token)))
 	if err != nil {
@@ -4421,26 +4480,32 @@ func (s *Server) authenticateDaemon(r *http.Request) (cloudstore.Cab, bool) {
 		} else {
 			s.cfg.Logger.Warn("Daemon authentication failed: unknown cab token", "path", r.URL.Path)
 		}
-		return cloudstore.Cab{}, false
+		return fail()
 	}
 	return cab, true
 }
 
 func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
+	cab, ok := s.authenticateDaemon(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
 
 	var hb cloudstore.CabHeartbeat
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&hb); err != nil && !errors.Is(err, io.EOF) {
 		s.cfg.Logger.Warn("Failed to decode daemon heartbeat body", "cab_id", cab.ID, "err", err)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
 	}
 	now := time.Now().UTC()
 	hb.SeenAt = now
 	if err := s.store.UpdateCabHeartbeat(r.Context(), cab.ID, hb); err != nil {
 		s.cfg.Logger.Warn("UpdateCabHeartbeat failed", "cab_id", cab.ID, "err", err)
+	}
+	if n, err := s.store.RequeueStaleExtractingClips(r.Context(), cab.ID, now.Add(-staleUploadRetryAfter), now); err != nil {
+		s.cfg.Logger.Warn("RequeueStaleExtractingClips failed", "cab_id", cab.ID, "err", err)
+	} else if n > 0 {
+		s.cfg.Logger.Info("Re-queued stale extracting clips", "cab_id", cab.ID, "count", n)
 	}
 
 	pendingCmds, err := s.store.ListPendingCommandsByCab(r.Context(), cab.ID, now)
@@ -4517,9 +4582,8 @@ type daemonChunkInput struct {
 }
 
 func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
+	cab, ok := s.authenticateDaemon(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
 	var req struct {
@@ -4810,9 +4874,8 @@ func capHLSGenerations(gens []cloudstore.HLSGeneration, maxSegs int) ([]cloudsto
 }
 
 func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
+	cab, ok := s.authenticateDaemon(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
 	cmdID := r.PathValue("cmdId")
@@ -4859,7 +4922,11 @@ func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Reques
 	cmd.StatusDetail = detail
 	cmd.ErrorMessage = req.ErrorMessage
 	if len(req.ResultJSON) <= 500<<10 {
-		cmd.ResultJSON = req.ResultJSON
+		if cmd.Type == "test_detection" {
+			cmd.ResultJSON = sanitizeTestDetectionResultJSON(req.ResultJSON)
+		} else {
+			cmd.ResultJSON = req.ResultJSON
+		}
 	}
 	if cmd.Status == cloudstore.CommandFailed {
 		s.cfg.Logger.Warn("Cab command reported failed", "cab_id", cab.ID, "cmd_id", cmd.ID, "error_message", cmd.ErrorMessage)
@@ -4872,10 +4939,44 @@ func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func isSafeImageDataURL(s string) bool {
+	if s == "" {
+		return true
+	}
+	return strings.HasPrefix(s, "data:image/jpeg;base64,") || strings.HasPrefix(s, "data:image/png;base64,")
+}
+
+func sanitizeTestDetectionResultJSON(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return ""
+	}
+	if v, ok := obj["frame_data_url"].(string); ok && !isSafeImageDataURL(v) {
+		obj["frame_data_url"] = ""
+	}
+	if regs, ok := obj["regions"].([]any); ok {
+		for _, item := range regs {
+			if reg, ok := item.(map[string]any); ok {
+				if v, ok := reg["image_data_url"].(string); ok && !isSafeImageDataURL(v) {
+					reg["image_data_url"] = ""
+				}
+			}
+		}
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
 func (s *Server) handleDaemonClaimClip(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
+	cab, ok := s.authenticateDaemon(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
 	clipID := r.PathValue("clipId")
@@ -4927,9 +5028,8 @@ func lastResultTime(songs []cloudstore.DVRSongAnnotation, start, end time.Time) 
 }
 
 func (s *Server) handleDaemonClipProgress(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
+	cab, ok := s.authenticateDaemon(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
 	clipID := r.PathValue("clipId")
@@ -4998,9 +5098,8 @@ func (s *Server) handleDaemonClipProgress(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
+	cab, ok := s.authenticateDaemon(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
 
@@ -5069,9 +5168,8 @@ func (s *Server) handleDaemonJobFail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) updateDaemonJob(w http.ResponseWriter, r *http.Request, forcedStatus cloudstore.JobStatus) {
-	cab, ok := s.authenticateDaemon(r)
+	cab, ok := s.authenticateDaemon(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
 	jobID := r.PathValue("jobId")

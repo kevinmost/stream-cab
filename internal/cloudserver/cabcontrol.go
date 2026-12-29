@@ -329,9 +329,8 @@ func (s *Server) takeClipDeletes(cabID string) []string {
 
 // handleDaemonReconcileClips tells a cab which of its clip files nobody can use any more.
 func (s *Server) handleDaemonReconcileClips(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
+	cab, ok := s.authenticateDaemon(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
 	var req struct {
@@ -341,9 +340,9 @@ func (s *Server) handleDaemonReconcileClips(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid clip list."})
 		return
 	}
-	jobs, err := s.store.ListPendingJobsByCab(r.Context(), cab.ID, allClipsLimit)
+	jobs, err := s.store.ListActiveJobsByCab(r.Context(), cab.ID, allClipsLimit)
 	if err != nil {
-		s.cfg.Logger.Error("ListPendingJobsByCab failed during clip reconcile", "cab_id", cab.ID, "err", err)
+		s.cfg.Logger.Error("ListActiveJobsByCab failed during clip reconcile", "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load upload jobs."})
 		return
 	}

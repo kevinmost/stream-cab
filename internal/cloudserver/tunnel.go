@@ -28,9 +28,8 @@ func (s *Server) OpenCabFile(ctx context.Context, cabID, root, name string, offs
 func (s *Server) CloseTunnels() { s.tunnels.Close() }
 
 func (s *Server) handleDaemonTunnel(w http.ResponseWriter, r *http.Request) {
-	cab, ok := s.authenticateDaemon(r)
+	cab, ok := s.authenticateDaemon(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid cab token."})
 		return
 	}
 	upgrader := websocket.Upgrader{HandshakeTimeout: 10 * time.Second}

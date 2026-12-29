@@ -63,7 +63,13 @@ export function CabsSection({
         }
       />
       {adding ? (
-        <AddCab api={rest.api} act={rest.act} publicURL={publicURL} githubRepo={githubRepo} />
+        <AddCab
+          api={rest.api}
+          act={rest.act}
+          daemonVersion={rest.daemonVersion}
+          publicURL={publicURL}
+          githubRepo={githubRepo}
+        />
       ) : null}
       {cabs.map((cab) => (
         <CabCard
@@ -96,14 +102,16 @@ function slugify(name: string): string {
 function AddCab({
   api,
   act,
+  daemonVersion,
   publicURL,
   githubRepo,
-}: Pick<CabsSectionProps, "api" | "act" | "publicURL" | "githubRepo">) {
+}: Pick<CabsSectionProps, "api" | "act" | "daemonVersion" | "publicURL" | "githubRepo">) {
   const [name, setName] = useState("");
   const [customID, setCustomID] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState<{ name: string; token: string } | null>(null);
   const id = customID ?? slugify(name);
+  const installerRef = /^v\d+\.\d+\.\d+$/.test(daemonVersion) ? daemonVersion : "main";
 
   const create = async () => {
     setCreating(true);
@@ -161,7 +169,7 @@ function AddCab({
         <li className="space-y-2">
           <p>On the cab&apos;s Windows PC, run this in PowerShell:</p>
           <CopyRow
-            text={`irm https://raw.githubusercontent.com/${githubRepo || "kevinmost/stream-cab"}/main/scripts/install-daemon.ps1 | iex`}
+            text={`irm https://raw.githubusercontent.com/${githubRepo || "kevinmost/stream-cab"}/${installerRef}/scripts/install-daemon.ps1 | iex`}
           />
         </li>
         <li className="space-y-2">

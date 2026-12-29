@@ -458,6 +458,10 @@ type Store interface {
 	// Arcades
 	CreateArcade(ctx context.Context, a Arcade) error
 	UpsertArcade(ctx context.Context, a Arcade) error
+	// UpdateArcade applies update to an existing arcade in a transaction and returns the result.
+	// update may run more than once, and an error from it cancels the change. It returns
+	// ErrNotFound if the arcade does not exist.
+	UpdateArcade(ctx context.Context, slug string, update func(*Arcade) error) (Arcade, error)
 	GetArcade(ctx context.Context, slug string) (Arcade, error)
 	ListArcades(ctx context.Context) ([]Arcade, error)
 	ListArcadesByAdminSub(ctx context.Context, userSub string) ([]Arcade, error)
@@ -524,6 +528,9 @@ type Store interface {
 	DeleteClip(ctx context.Context, clipID string) error
 	ListClipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Clip, error)
 	ListPendingClipsByCab(ctx context.Context, cabID string, limit int) ([]Clip, error)
+	// RequeueStaleExtractingClips resets clips stuck in extracting since before staleBefore back
+	// to queued, updating updated_at to now, and returns how many clips were requeued.
+	RequeueStaleExtractingClips(ctx context.Context, cabID string, staleBefore, now time.Time) (int, error)
 
 	// Auto-save claims
 	RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error)
@@ -535,6 +542,8 @@ type Store interface {
 	GetJob(ctx context.Context, jobID string) (Job, error)
 	ListJobsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]Job, error)
 	ListPendingJobsByCab(ctx context.Context, cabID string, limit int) ([]Job, error)
+	// ListActiveJobsByCab returns queued and uploading jobs for cabID ordered oldest first.
+	ListActiveJobsByCab(ctx context.Context, cabID string, limit int) ([]Job, error)
 
 	// Remote cab commands
 	CreateCommand(ctx context.Context, cmd Command) error

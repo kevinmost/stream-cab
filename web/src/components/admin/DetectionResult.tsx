@@ -1,9 +1,15 @@
 import { formatResultShort } from "../../lib/hub";
 import type { TestDetectionResult } from "../../types";
 
+function isSafeImageDataURL(url?: string): boolean {
+  if (!url) return false;
+  return url.startsWith("data:image/jpeg;base64,") || url.startsWith("data:image/png;base64,");
+}
+
 /** What a detection test read, on top of the frame that it read it from. */
 export function DetectionResult({ result }: { result: TestDetectionResult }) {
   const regions = result.regions ?? [];
+  const safeFrameURL = isSafeImageDataURL(result.frame_data_url) ? result.frame_data_url : undefined;
   const charts = (result.song?.players ?? [])
     .map((p) => [p.chart, formatResultShort(p.score, p.plate)].filter(Boolean).join(" "))
     .filter(Boolean);
@@ -17,11 +23,11 @@ export function DetectionResult({ result }: { result: TestDetectionResult }) {
       ) : null}
       {result.ignored_rivals?.length ? <p>Ignored rivals: {result.ignored_rivals.join(", ")}</p> : null}
 
-      {result.frame_data_url ? (
+      {safeFrameURL ? (
         <div className="space-y-1.5">
           <div className="relative overflow-hidden rounded-lg border border-border bg-black">
             <img
-              src={result.frame_data_url}
+              src={safeFrameURL}
               alt="The frame that this test read"
               className="block w-full"
             />
@@ -44,7 +50,7 @@ export function DetectionResult({ result }: { result: TestDetectionResult }) {
             ))}
           </div>
           <a
-            href={result.frame_data_url}
+            href={safeFrameURL}
             download="detection-frame.jpg"
             className="inline-flex min-h-8 pointer-coarse:min-h-11 items-center font-semibold text-accent hover:underline"
           >
@@ -63,7 +69,7 @@ export function DetectionResult({ result }: { result: TestDetectionResult }) {
                 </span>
                 <code className="truncate font-mono text-ink">{reg.ocr_text || "(empty)"}</code>
               </div>
-              {reg.image_data_url ? (
+              {isSafeImageDataURL(reg.image_data_url) ? (
                 <img
                   src={reg.image_data_url}
                   alt={reg.label}

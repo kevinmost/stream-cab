@@ -1339,3 +1339,74 @@ func TestSQLiteCascadeDeletesDeleteUserAndPurgeExpired(t *testing.T) {
 		t.Fatalf("redeemed invite was purged: %v", err)
 	}
 }
+
+func TestSQLiteUpdateArcadeListActiveJobsAndRequeueStale(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	if _, err := st.UpdateArcade(ctx, "missing", func(a *Arcade) error {
+		a.Name = "X"
+		return nil
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateArcade missing = %v, want ErrNotFound", err)
+	}
+	if err := st.CreateArcade(ctx, Arcade{Slug: "arc", Name: "Arc", OwnerSub: "owner-1", AdminSubs: []string{"a1"}}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := st.UpdateArcade(ctx, "arc", func(a *Arcade) error {
+		a.AdminSubs = append(a.AdminSubs, "a2")
+		a.TitlePrefix = "GOOG"
+		return nil
+	})
+	if err != nil || len(updated.AdminSubs) != 2 || updated.TitlePrefix != "GOOG" {
+		t.Fatalf("UpdateArcade = (%+v, %v)", updated, err)
+	}
+	if _, err := st.UpdateArcade(ctx, "arc", func(a *Arcade) error {
+		a.Name = "ShouldRollback"
+		return errors.New("abort")
+	}); err == nil {
+		t.Fatal("expected abort error")
+	}
+	gotArc, err := st.GetArcade(ctx, "arc")
+	if err != nil || gotArc.Name != "Arc" {
+		t.Fatalf("arcade after aborted update = (%+v, %v)", gotArc, err)
+	}
+
+	if err := st.CreateJob(ctx, Job{ID: "j-q", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "c1", UserSub: "u1", Status: JobStatusQueued, CreatedAt: now.Add(-2 * time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateJob(ctx, Job{ID: "j-u", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "c2", UserSub: "u1", Status: JobStatusUploading, CreatedAt: now.Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateJob(ctx, Job{ID: "j-d", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "c3", UserSub: "u1", Status: JobStatusDone, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	active, err := st.ListActiveJobsByCab(ctx, "cab-1", 10)
+	if err != nil || len(active) != 2 || active[0].ID != "j-q" || active[1].ID != "j-u" {
+		t.Fatalf("ListActiveJobsByCab = (%+v, %v)", active, err)
+	}
+
+	// RequeueStaleExtractingClips resets only clips stuck in extracting past staleBefore.
+	if err := st.CreateClip(ctx, Clip{ID: "c-stale", ArcadeSlug: "arc", CabID: "cab-1", UserSub: "u1", Status: ClipStatusExtracting, CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateClip(ctx, Clip{ID: "c-fresh", ArcadeSlug: "arc", CabID: "cab-1", UserSub: "u1", Status: ClipStatusExtracting, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, `UPDATE clips SET updated_at = ? WHERE id = ?`, unixNanoOrZero(now.Add(-30*time.Minute)), "c-stale"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, `UPDATE clips SET updated_at = ? WHERE id = ?`, unixNanoOrZero(now.Add(-time.Minute)), "c-fresh"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.RequeueStaleExtractingClips(ctx, "cab-1", now.Add(-15*time.Minute), now)
+	if err != nil || n != 1 {
+		t.Fatalf("RequeueStaleExtractingClips = (%d, %v), want (1, nil)", n, err)
+	}
+	stale, _ := st.GetClip(ctx, "c-stale")
+	fresh, _ := st.GetClip(ctx, "c-fresh")
+	if stale.Status != ClipStatusQueued || fresh.Status != ClipStatusExtracting {
+		t.Fatalf("statuses after requeue: stale=%s fresh=%s", stale.Status, fresh.Status)
+	}
+}

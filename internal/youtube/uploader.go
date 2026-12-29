@@ -212,12 +212,16 @@ func (u *Uploader) uploadChunkWithRetry(
 
 		resp, doErr := u.HTTPClient.Do(req)
 		if doErr != nil {
+			// Probe whether YouTube already accepted this chunk (or completed the upload) before retrying.
+			st := u.queryResumeStatus(ctx, sessionURL, accessToken, totalSize)
+			if st.completed {
+				return st.videoID, totalSize, nil
+			}
+			if st.ok && st.nextOffset > offset {
+				return "", st.nextOffset, nil
+			}
 			if attempt == maxChunkRetries-1 {
 				return "", offset, fmt.Errorf("upload chunk failed after retries: %w", doErr)
-			}
-			// Probe how much YouTube actually received before retrying.
-			if resumed, ok := u.queryResumeOffset(ctx, sessionURL, accessToken, totalSize); ok && resumed > offset {
-				return "", resumed, nil
 			}
 			if err := sleepCtx(ctx, backoff); err != nil {
 				return "", offset, err
@@ -246,11 +250,15 @@ func (u *Uploader) uploadChunkWithRetry(
 			return "", end + 1, nil
 
 		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			st := u.queryResumeStatus(ctx, sessionURL, accessToken, totalSize)
+			if st.completed {
+				return st.videoID, totalSize, nil
+			}
+			if st.ok && st.nextOffset > offset {
+				return "", st.nextOffset, nil
+			}
 			if attempt == maxChunkRetries-1 {
 				return "", offset, parseYouTubeError(resp.StatusCode, body)
-			}
-			if resumed, ok := u.queryResumeOffset(ctx, sessionURL, accessToken, totalSize); ok && resumed > offset {
-				return "", resumed, nil
 			}
 			if err := sleepCtx(ctx, backoff); err != nil {
 				return "", offset, err
@@ -266,10 +274,17 @@ func (u *Uploader) uploadChunkWithRetry(
 	return "", offset, errors.New("upload chunk exhausted retries")
 }
 
-func (u *Uploader) queryResumeOffset(ctx context.Context, sessionURL, accessToken string, totalSize int64) (int64, bool) {
+type resumeStatus struct {
+	completed  bool
+	videoID    string
+	nextOffset int64
+	ok         bool
+}
+
+func (u *Uploader) queryResumeStatus(ctx context.Context, sessionURL, accessToken string, totalSize int64) resumeStatus {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, sessionURL, nil)
 	if err != nil {
-		return 0, false
+		return resumeStatus{}
 	}
 	req.ContentLength = 0
 	req.Header.Set("Authorization", "Bearer "+accessToken)
@@ -277,14 +292,26 @@ func (u *Uploader) queryResumeOffset(ctx context.Context, sessionURL, accessToke
 
 	resp, err := u.HTTPClient.Do(req)
 	if err != nil {
-		return 0, false
+		return resumeStatus{}
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusPermanentRedirect {
-		return parseRangeNextOffset(resp.Header.Get("Range"))
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusCreated:
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		var out struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil || out.ID == "" {
+			return resumeStatus{}
+		}
+		return resumeStatus{completed: true, videoID: out.ID, nextOffset: totalSize, ok: true}
+	case http.StatusPermanentRedirect:
+		next, ok := parseRangeNextOffset(resp.Header.Get("Range"))
+		return resumeStatus{nextOffset: next, ok: ok}
+	default:
+		return resumeStatus{}
 	}
-	return 0, false
 }
 
 // parseRangeNextOffset parses "bytes=0-16777215" and returns 16777216.

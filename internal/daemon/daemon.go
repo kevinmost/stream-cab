@@ -195,6 +195,7 @@ type Daemon struct {
 	blockedVersionLogged string
 	heartbeatOKOnce      sync.Once
 	uploadSem            chan struct{}
+	extractSem           chan struct{}
 	syncTrigger          chan struct{}
 	bgWorkTrigger        chan struct{}
 }
@@ -282,6 +283,7 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		hasViewers:        true,
 		progressRetryBase: defaultProgressRetryBase,
 		uploadSem:         make(chan struct{}, cfg.UploadWorkers),
+		extractSem:        make(chan struct{}, cfg.UploadWorkers),
 		syncTrigger:       make(chan struct{}, 1),
 		bgWorkTrigger:     make(chan struct{}, 1),
 	}
@@ -1935,8 +1937,8 @@ func (d *Daemon) dispatchClip(ctx context.Context, clip cloudstore.Clip) {
 		}()
 
 		select {
-		case d.uploadSem <- struct{}{}:
-			defer func() { <-d.uploadSem }()
+		case d.extractSem <- struct{}{}:
+			defer func() { <-d.extractSem }()
 		case <-ctx.Done():
 			return
 		}
