@@ -59,10 +59,7 @@ func TestComputeWaveformPeaksFromReader(t *testing.T) {
 }
 
 func TestEnsureWaveformWithFFmpegAndCache(t *testing.T) {
-	ffmpegBin, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Skip("ffmpeg not installed on PATH")
-	}
+	ffmpegBin, ffprobeBin := requireFFmpeg(t)
 
 	tmp := t.TempDir()
 	dvrDir := filepath.Join(tmp, "dvr")
@@ -88,7 +85,7 @@ func TestEnsureWaveformWithFFmpegAndCache(t *testing.T) {
 		t.Fatalf("generate test mkv: %v (%s)", err, string(out))
 	}
 
-	mgr := NewDVRManager(dvrDir, 6*time.Hour, filepath.Join(tmp, "clips"), spritesDir, filepath.Join(tmp, "tmp"), "", "ffmpeg", "ffprobe", nil)
+	mgr := NewDVRManager(dvrDir, 6*time.Hour, filepath.Join(tmp, "clips"), spritesDir, filepath.Join(tmp, "tmp"), "", ffmpegBin, ffprobeBin, nil)
 	chunk := DVRChunk{
 		ID:          "tone001",
 		Path:        mkvPath,

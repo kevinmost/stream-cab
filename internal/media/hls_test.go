@@ -227,10 +227,7 @@ func TestHLSLoadStateDropsBackfilledChunksMissingInit(t *testing.T) {
 
 func makeTestMKV(t *testing.T, outPath string) {
 	t.Helper()
-	ffmpegBin, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Skip("ffmpeg not available")
-	}
+	ffmpegBin, _ := requireFFmpeg(t)
 	cmd := exec.Command(ffmpegBin,
 		"-y", "-hide_banner", "-loglevel", "error",
 		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=5",

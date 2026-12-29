@@ -12,14 +12,11 @@ import (
 )
 
 func TestEnsureClipThumbnail(t *testing.T) {
-	ffmpegBin, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Skip("ffmpeg not installed on PATH")
-	}
+	ffmpegBin, ffprobeBin := requireFFmpeg(t)
 
 	dir := t.TempDir()
 	clipsDir := filepath.Join(dir, "clips")
-	mgr := NewDVRManager(dir, 6*time.Hour, clipsDir, filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", ffmpegBin, "ffprobe", nil)
+	mgr := NewDVRManager(dir, 6*time.Hour, clipsDir, filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", ffmpegBin, ffprobeBin, nil)
 
 	for _, tc := range []struct {
 		name        string

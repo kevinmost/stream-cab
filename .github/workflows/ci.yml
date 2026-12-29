@@ -82,7 +82,21 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Ensure FFmpeg is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or -not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --no-progress -y
+          }
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -and (Test-Path "C:\ProgramData\chocolatey\bin\ffmpeg.exe")) {
+            "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:Path = "C:\ProgramData\chocolatey\bin;$env:Path"
+          }
+          ffmpeg -version | Select-Object -First 1
+          ffprobe -version | Select-Object -First 1
+
       - name: Test Windows daemon packages
         env:
+          STREAM_CAB_REQUIRE_FFMPEG: "1"
           STREAM_CAB_RUN_WINDOWS_RESTART_E2E: "1"
         run: go test -v -count=1 ./cmd/daemon ./internal/daemon ./internal/updater ./internal/media ./internal/gamedetect ./internal/secrets

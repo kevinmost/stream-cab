@@ -76,10 +76,7 @@ func TestReadCachedSprite(t *testing.T) {
 }
 
 func TestEnsureStoryboardYUV420P(t *testing.T) {
-	ffmpegBin, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Skip("ffmpeg not installed on PATH")
-	}
+	ffmpegBin, ffprobeBin := requireFFmpeg(t)
 
 	dir := t.TempDir()
 	samplePath := filepath.Join(dir, "sample.mp4")
@@ -94,7 +91,7 @@ func TestEnsureStoryboardYUV420P(t *testing.T) {
 	}
 
 	spritesDir := filepath.Join(dir, "sprites")
-	mgr := NewDVRManager(dir, 6*time.Hour, filepath.Join(dir, "clips"), spritesDir, filepath.Join(dir, "tmp"), "", ffmpegBin, "ffprobe", nil)
+	mgr := NewDVRManager(dir, 6*time.Hour, filepath.Join(dir, "clips"), spritesDir, filepath.Join(dir, "tmp"), "", ffmpegBin, ffprobeBin, nil)
 	res, err := mgr.EnsureStoryboard(context.Background(), DVRChunk{
 		ID:          "sample1234",
 		Path:        samplePath,
