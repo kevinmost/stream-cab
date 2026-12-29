@@ -1241,7 +1241,7 @@ func (s *Server) setArcadeDisplayName(ctx context.Context, arcadeSlug, userSub, 
 }
 
 const (
-	playTimelineWindow   = 2 * time.Hour
+	playTimelineWindow   = 6 * time.Hour
 	playTimelineMergeGap = 5 * time.Second
 )
 

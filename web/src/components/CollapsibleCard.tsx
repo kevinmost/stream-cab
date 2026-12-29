@@ -60,7 +60,7 @@ export function cabActivityStatus(cab: CabView): Chip {
 
 export interface CollapsibleCardProps {
   title: string;
-  headerMiddle?: ReactNode;
+  headerBottom?: ReactNode;
   chips?: Chip[];
   /** Red, for things that are hard to undo. */
   danger?: boolean;
@@ -72,7 +72,7 @@ export interface CollapsibleCardProps {
 
 export function CollapsibleCard({
   title,
-  headerMiddle,
+  headerBottom,
   chips = [],
   danger = false,
   open,
@@ -103,46 +103,28 @@ export function CollapsibleCard({
           aria-expanded={open}
           aria-controls={open ? panelId : undefined}
           onClick={onToggle}
-          className={`flex min-h-14 w-full items-center gap-3 px-4 py-3 text-left transition sm:px-5 ${
-            danger ? "bg-danger/10 hover:bg-danger/20" : "hover:bg-elevated/60"
-          } ${open ? "rounded-t-2xl" : "rounded-2xl"}`}
+          className={`flex min-h-14 w-full items-center gap-3 px-4 text-left transition sm:px-5 ${
+            headerBottom ? "pt-3 pb-2" : "py-3"
+          } ${danger ? "bg-danger/10 hover:bg-danger/20" : "hover:bg-elevated/60"} ${
+            open || headerBottom ? "rounded-t-2xl" : "rounded-2xl"
+          }`}
         >
-          {headerMiddle ? (
-            <span className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-3 gap-y-2 sm:flex-nowrap">
-              <span
-                className={`max-w-full shrink-0 truncate text-base font-semibold ${
-                  danger ? "text-red-200" : "text-ink"
-                }`}
-              >
-                {title}
-              </span>
-              {chips.length > 0 ? (
-                <span className="flex flex-wrap gap-1.5 sm:order-3 sm:shrink-0 sm:justify-end">
-                  {chips.map((chip) => (
-                    <StatusChip key={chip.label} {...chip} />
-                  ))}
-                </span>
-              ) : null}
-              <span className="w-full min-w-0 sm:order-2 sm:w-auto sm:flex-1">{headerMiddle}</span>
+          <span className="flex min-w-0 flex-1 flex-col items-start gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+            <span
+              className={`max-w-full truncate text-base font-semibold ${
+                danger ? "text-red-200" : "text-ink"
+              }`}
+            >
+              {title}
             </span>
-          ) : (
-            <span className="flex min-w-0 flex-1 flex-col items-start gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-              <span
-                className={`max-w-full truncate text-base font-semibold ${
-                  danger ? "text-red-200" : "text-ink"
-                }`}
-              >
-                {title}
+            {chips.length > 0 ? (
+              <span className="flex flex-wrap gap-1.5 sm:justify-end">
+                {chips.map((chip) => (
+                  <StatusChip key={chip.label} {...chip} />
+                ))}
               </span>
-              {chips.length > 0 ? (
-                <span className="flex flex-wrap gap-1.5 sm:justify-end">
-                  {chips.map((chip) => (
-                    <StatusChip key={chip.label} {...chip} />
-                  ))}
-                </span>
-              ) : null}
-            </span>
-          )}
+            ) : null}
+          </span>
           <svg
             viewBox="0 0 20 20"
             fill="currentColor"
@@ -159,6 +141,9 @@ export function CollapsibleCard({
           </svg>
         </button>
       </h3>
+      {headerBottom ? (
+        <div className="px-4 pb-3 pt-1 sm:px-5">{headerBottom}</div>
+      ) : null}
       {open ? (
         <div id={panelId} className="px-4 pt-1 pb-4 sm:px-5 sm:pb-5">
           {children}

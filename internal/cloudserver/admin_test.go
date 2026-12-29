@@ -1221,12 +1221,12 @@ func TestPlayTimelineAndLiveViewLevels(t *testing.T) {
 	// Viewer starts pending so admin approval defaults can be tested.
 	setAccess(t, h.store, slug, "sub-player-a", cloudstore.PlayerAccess{Status: cloudstore.AccessPending, RequestedAt: now})
 
-	// Seed timeline with: >2h old span (excluded), boundary span (clamped), adjacent BasicMode + named spans (merged when anonymized).
+	// Seed timeline with: >6h old span (excluded), boundary span (clamped), adjacent BasicMode + named spans (merged when anonymized).
 	if err := h.store.UpsertCabTimeline(ctx, cloudstore.CabTimeline{
 		CabID: "piu-1", ArcadeSlug: slug, UpdatedAt: now,
 		Annotations: []cloudstore.DVRAnnotation{
-			{StartTime: now.Add(-3 * time.Hour), EndTime: now.Add(-150 * time.Minute), Side: 1, RawTags: []string{"OLD#0001"}},
-			{StartTime: now.Add(-130 * time.Minute), EndTime: now.Add(-100 * time.Minute), Side: 1, RawTags: []string{"ALICE#1111"}},
+			{StartTime: now.Add(-7 * time.Hour), EndTime: now.Add(-390 * time.Minute), Side: 1, RawTags: []string{"OLD#0001"}},
+			{StartTime: now.Add(-370 * time.Minute), EndTime: now.Add(-340 * time.Minute), Side: 1, RawTags: []string{"ALICE#1111"}},
 			{StartTime: now.Add(-40 * time.Minute), EndTime: now.Add(-30 * time.Minute), Side: 1, RawTags: []string{"VIEWER#2222"}},
 			{StartTime: now.Add(-29*time.Minute - 58*time.Second), EndTime: now.Add(-20 * time.Minute), BasicMode: true},
 			{StartTime: now.Add(-15 * time.Minute), EndTime: now.Add(-5 * time.Minute), Side: 2, RawTags: []string{"GUEST#9999"}},

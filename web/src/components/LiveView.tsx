@@ -54,7 +54,7 @@ export function LiveView({ cabs, liveViewLevel, ...rest }: LiveViewProps) {
               timeline={cab.play_timeline}
               timezone={rest.timezone}
               offline={!cab.online}
-              interactive={!isFull}
+              interactive
             />
           ) : null;
 
@@ -64,15 +64,15 @@ export function LiveView({ cabs, liveViewLevel, ...rest }: LiveViewProps) {
               key={cab.id}
               className="rounded-2xl border border-border bg-surface px-4 py-3 shadow-xl shadow-black/25 sm:px-5"
             >
-              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 sm:flex-nowrap">
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
                 <h3 className="max-w-full shrink-0 truncate text-base font-semibold text-ink">
                   {cab.name}
                 </h3>
-                <div className="flex flex-wrap gap-1.5 sm:order-3 sm:shrink-0 sm:justify-end">
+                <div className="flex flex-wrap gap-1.5 justify-end">
                   <StatusChip {...cabActivityStatus(cab)} />
                 </div>
-                {bar ? <div className="w-full min-w-0 sm:order-2 sm:w-auto sm:flex-1">{bar}</div> : null}
               </div>
+              {bar ? <div className="mt-2 min-w-0">{bar}</div> : null}
             </div>
           );
         }
@@ -81,7 +81,7 @@ export function LiveView({ cabs, liveViewLevel, ...rest }: LiveViewProps) {
           <CollapsibleCard
             key={cab.id}
             title={cab.name}
-            headerMiddle={bar}
+            headerBottom={bar}
             chips={[cabStatus(cab)]}
             open={openCabID === cab.id}
             onToggle={() => setOpenCabID((prev) => (prev === cab.id ? "" : cab.id))}
