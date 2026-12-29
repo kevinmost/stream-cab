@@ -437,30 +437,10 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 	}
 
 	// If the requested clip end extends past the latest finalized MKV chunk into the active
-	// recording, automatically split OBS so we can extract full lossless quality from the MKV.
-	finalizedChunks, _ := d.dvr.ListChunks(ctx, activePath)
-	if recordingActive {
-		d.mu.Lock()
-		canSplit := d.splitSupported
-		d.mu.Unlock()
-		if canSplit {
-			needsSplit := len(finalizedChunks) == 0 || claim.EndTime.After(latestFinalizedChunkEnd(finalizedChunks))
-			if needsSplit {
-				if _, splitErr := d.splitActiveChunk(ctx); splitErr == nil {
-					select {
-					case <-ctx.Done():
-						return
-					case <-time.After(400 * time.Millisecond):
-					}
-					if d.obs != nil {
-						activePath = d.obs.Status().CurrentRecordPath
-					}
-					finalizedChunks, _ = d.dvr.ListChunks(ctx, activePath)
-				} else {
-					d.logger.Debug("Auto-split before live-edge clip extraction failed; will try HLS if coverage is missing", "clip_id", clipID, "err", splitErr)
-				}
-			}
-		}
+	// recording, coalesce live-edge splits across concurrent clip workers so OBS only splits once.
+	activePath, finalizedChunks := d.ensureFinalizedForClip(ctx, clipID, claim.EndTime, activePath, recordingActive)
+	if ctx.Err() != nil {
+		return
 	}
 
 	latestEnd := latestFinalizedChunkEnd(finalizedChunks)
@@ -511,6 +491,62 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 		d.removeInflightClip(clipID)
 	}
 	d.logger.Info("Clip ready (served via cab tunnel)", "clip_id", clipID, "size_bytes", res.SizeBytes, "duration_sec", res.DurationSec, "chunks", res.ChunkCount)
+}
+
+func (d *Daemon) ensureFinalizedForClip(ctx context.Context, clipID string, endTime time.Time, activePath string, recordingActive bool) (string, []media.DVRChunk) {
+	finalizedChunks, _ := d.dvr.ListChunks(ctx, activePath)
+	covered := func(chunks []media.DVRChunk) bool {
+		return len(chunks) > 0 && !endTime.After(latestFinalizedChunkEnd(chunks).Add(clipEndTolerance))
+	}
+	if !recordingActive || d.obs == nil || covered(finalizedChunks) {
+		return activePath, finalizedChunks
+	}
+
+	d.splitMu.Lock()
+	defer d.splitMu.Unlock()
+
+	st := d.obs.Status()
+	recordingActive = st.Connected && st.RecordingActive
+	activePath = d.resolveActiveRecordPath(ctx, st)
+	finalizedChunks, _ = d.dvr.ListChunks(ctx, activePath)
+	if !recordingActive || covered(finalizedChunks) {
+		return activePath, finalizedChunks
+	}
+
+	d.mu.Lock()
+	canSplit := d.splitSupported
+	sinceLast := time.Since(d.lastSplitAt)
+	hasLastSplit := !d.lastSplitAt.IsZero()
+	d.mu.Unlock()
+	if !canSplit {
+		return activePath, finalizedChunks
+	}
+
+	if hasLastSplit && sinceLast >= 0 && sinceLast < 2*time.Second {
+		select {
+		case <-ctx.Done():
+			return activePath, finalizedChunks
+		case <-time.After(2*time.Second - sinceLast):
+		}
+		activePath = d.resolveActiveRecordPath(ctx, d.obs.Status())
+		finalizedChunks, _ = d.dvr.ListChunks(ctx, activePath)
+		if covered(finalizedChunks) {
+			return activePath, finalizedChunks
+		}
+	}
+
+	if _, splitErr := d.splitActiveChunk(ctx); splitErr == nil {
+		select {
+		case <-ctx.Done():
+			return activePath, finalizedChunks
+		case <-time.After(400 * time.Millisecond):
+		}
+	} else {
+		d.logger.Debug("Auto-split before live-edge clip extraction failed; will try HLS if coverage is missing", "clip_id", clipID, "err", splitErr)
+	}
+	activePath = d.resolveActiveRecordPath(ctx, d.obs.Status())
+	finalizedChunks, _ = d.dvr.ListChunks(ctx, activePath)
+	return activePath, finalizedChunks
 }
 
 func (d *Daemon) claimClip(ctx context.Context, clipID string) (clipClaimResponse, error) {

@@ -157,6 +157,7 @@ type Daemon struct {
 	syncMu     sync.Mutex
 	inflightMu sync.Mutex
 	controlMu  sync.Mutex // one change of OBS settings at a time
+	splitMu    sync.Mutex // serialize live-edge OBS splits across clip workers
 
 	progressRetryBase      time.Duration
 	timelineResendBackstop time.Duration
@@ -302,6 +303,26 @@ func (d *Daemon) NotifyDVRChanged() {
 	case d.syncTrigger <- struct{}{}:
 	default:
 	}
+}
+
+// NotifyRecordChunkClosed records a rollover split (when OBS is still actively recording) so
+// autoSplitLoop does not double-split right after OBS's own rollover, clears any stale
+// splitUnsupportedErrMsg warning, and wakes up the DVR sync loop.
+func (d *Daemon) NotifyRecordChunkClosed() {
+	if d.obs != nil {
+		st := d.obs.Status()
+		if st.Connected && st.RecordingActive {
+			d.mu.Lock()
+			d.lastSplitAt = time.Now()
+			d.wasRecording = true
+			d.splitSupported = true
+			if d.recordingError == splitUnsupportedErrMsg {
+				d.recordingError = ""
+			}
+			d.mu.Unlock()
+		}
+	}
+	d.NotifyDVRChanged()
 }
 
 func (d *Daemon) triggerBGWork() {

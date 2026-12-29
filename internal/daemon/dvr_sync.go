@@ -440,7 +440,8 @@ func (d *Daemon) splitActiveChunk(ctx context.Context) (string, error) {
 	if err != nil {
 		if ctx.Err() == nil {
 			obsSt := d.obs.Status()
-			if obsSt.Connected && obsSt.RecordingActive {
+			transientVerifiedTimeout := errors.Is(err, context.DeadlineExceeded) && obsSt.ProfileChecked && obsSt.SplitConfigOK
+			if obsSt.Connected && obsSt.RecordingActive && !transientVerifiedTimeout {
 				d.mu.Lock()
 				d.splitSupported = false
 				d.recordingError = splitUnsupportedErrMsg

@@ -552,7 +552,7 @@ func main() {
 	})
 	obsClient.OnRecordChunkClosed(func(path string) {
 		dvr.TrackChunk(path)
-		dm.NotifyDVRChanged()
+		dm.NotifyRecordChunkClosed()
 	})
 
 	go obsClient.Run(ctx)

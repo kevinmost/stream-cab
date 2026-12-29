@@ -1657,7 +1657,11 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 		listPath := filepath.Join(m.tempDir, "concat-hls-"+safeID+".txt")
 		var b strings.Builder
 		for _, p := range genFiles {
-			escaped := strings.ReplaceAll(filepath.ToSlash(p), "'", "'\\''")
+			abs, err := filepath.Abs(p)
+			if err != nil {
+				abs = p
+			}
+			escaped := strings.ReplaceAll(filepath.ToSlash(abs), "'", "'\\''")
 			b.WriteString("file '" + escaped + "'\n")
 		}
 		if err := os.WriteFile(listPath, []byte(b.String()), 0o644); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -409,5 +410,69 @@ func TestSamePath(t *testing.T) {
 	}
 	if SamePath(`C:/obs/a.mkv`, `C:\obs\b.mkv`) {
 		t.Fatal("distinct paths must return false")
+	}
+}
+
+func TestExtractFromHLSRelativeTempDirWritesAbsoluteConcatPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell fake ffmpeg")
+	}
+	t.Chdir(t.TempDir())
+	dataDir := filepath.Join("data-daemon")
+	clipsDir := filepath.Join(dataDir, "clips")
+	spritesDir := filepath.Join(dataDir, "sprites")
+	tempDir := filepath.Join(dataDir, "tmp")
+	hlsDir := filepath.Join(dataDir, "hls")
+	for _, d := range []string{clipsDir, spritesDir, tempDir, hlsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"init-g1.mp4", "seg-g1-0.m4s", "init-g2.mp4", "seg-g2-0.m4s"} {
+		if err := os.WriteFile(filepath.Join(hlsDir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fakeFFmpeg := filepath.Join(t.TempDir(), "fake-ffmpeg.sh")
+	script := `#!/bin/sh
+set -eu
+list=""
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-i" ]; then
+    list="$arg"
+  fi
+  prev="$arg"
+  out="$arg"
+done
+[ -f "$list" ]
+while IFS= read -r line; do
+  p=$(printf '%s\n' "$line" | sed "s/^file '//; s/'$//")
+  case "$p" in
+    /*) ;;
+    *) echo "relative path in concat list: $p" >&2; exit 1 ;;
+  esac
+  [ -f "$p" ] || { echo "missing concat target: $p" >&2; exit 1; }
+done < "$list"
+printf 'ok' > "$out"
+`
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t0 := time.Date(2026, 12, 29, 20, 0, 0, 0, time.UTC)
+	segs := []HLSSegment{
+		{ID: "s1", Generation: "g1", InitFile: "init-g1.mp4", MediaFile: "seg-g1-0.m4s", StartTime: t0, DurationSec: 4},
+		{ID: "s2", Generation: "g2", InitFile: "init-g2.mp4", MediaFile: "seg-g2-0.m4s", StartTime: t0.Add(4 * time.Second), DurationSec: 4},
+	}
+	mgr := NewDVRManager("", 6*time.Hour, clipsDir, spritesDir, tempDir, "", fakeFFmpeg, "", nil)
+	res, err := mgr.ExtractFromHLS(context.Background(), segs, t0, t0.Add(8*time.Second), "rel-clip")
+	if err != nil {
+		t.Fatalf("ExtractFromHLS failed: %v", err)
+	}
+	if res.SizeBytes != 2 {
+		t.Fatalf("unexpected clip size: %d", res.SizeBytes)
 	}
 }

@@ -419,3 +419,41 @@ func TestApplySplitMinutesLeavesOtherProfilesAlone(t *testing.T) {
 		t.Fatal("the recommended settings are not offered")
 	}
 }
+
+func TestInspectDVRProfileNormalizesWindowsRecordDirSlashes(t *testing.T) {
+	params := map[string]string{
+		"Output/Mode":             "Advanced",
+		"AdvOut/RecType":          "Standard",
+		"AdvOut/RecFormat2":       "mkv",
+		"AdvOut/RecSplitFile":     "true",
+		"AdvOut/RecSplitFileType": "Time",
+		"AdvOut/RecSplitFileTime": "5",
+		"AdvOut/RecFilePath":      "C:/OBS",
+	}
+	srv, _ := newMockOBSProfileServer(t, "Untitled", params)
+	client, closeFn, err := ConnectOnce(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http"), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFn()
+
+	report, err := client.InspectDVRProfile(context.Background(), 5, `C:\OBS`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Changes) != 0 {
+		t.Fatalf("expected zero profile changes for C:/OBS vs C:\\OBS, got %+v", report.Changes)
+	}
+}
+
+func TestSetRecordDirectoryIgnoresWindowsSlashOnlyDifference(t *testing.T) {
+	c := NewClient("", "", nil)
+	var calls int
+	c.OnRecordDirectory(func(string) { calls++ })
+	c.setRecordDirectory("C:/OBS")
+	c.setRecordDirectory(`C:\OBS`)
+	c.setRecordDirectory(`c:/obs/`)
+	if calls != 1 {
+		t.Fatalf("OnRecordDirectory called %d times, want 1", calls)
+	}
+}

@@ -1130,6 +1130,7 @@ func (c *Client) refreshProfileConfig(ctx context.Context) {
 }
 
 func (c *Client) setRecordDirectory(dir string) {
+	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return
 	}
@@ -1139,7 +1140,7 @@ func (c *Client) setRecordDirectory(dir string) {
 	cb := c.onRecordDir
 	c.mu.Unlock()
 
-	if dir != prev {
+	if !sameDirPath(dir, prev) {
 		c.logger.Info("Detected OBS recording directory", "dir", dir)
 		if cb != nil {
 			cb(dir)

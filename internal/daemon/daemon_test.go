@@ -2547,3 +2547,195 @@ func TestExecuteClipRejectsOverFourHours(t *testing.T) {
 		t.Fatalf("executeClip over 4h = (status=%q err=%q)", gotStatus, gotErr)
 	}
 }
+
+type liveSplitOBS struct {
+	mu         sync.Mutex
+	status     obs.Status
+	dvrDir     string
+	newChunkAt time.Time
+	splitCalls int
+	onSplit    func()
+}
+
+func (o *liveSplitOBS) Status() obs.Status {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.status
+}
+
+func (o *liveSplitOBS) StartRecord(_ context.Context) error { return nil }
+
+func (o *liveSplitOBS) SplitRecordFile(_ context.Context) (string, error) {
+	o.mu.Lock()
+	o.splitCalls++
+	prev := o.status.CurrentRecordPath
+	next := filepath.Join(o.dvrDir, "2026-12-22 10-05-00.mkv")
+	_ = os.WriteFile(next, []byte("active"), 0o644)
+	_ = os.Chtimes(next, o.newChunkAt.Add(10*time.Second), o.newChunkAt.Add(10*time.Second))
+	if prev != "" {
+		_ = os.Chtimes(prev, o.newChunkAt, o.newChunkAt)
+	}
+	o.status.CurrentRecordPath = next
+	cb := o.onSplit
+	o.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	time.Sleep(50 * time.Millisecond)
+	return prev, nil
+}
+
+func TestConcurrentLiveEdgeClipsSplitOnce(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 16)
+	fakeFFmpeg := writeFakeFFmpeg(t, payload)
+	dvr, dvrDir, clipsDir, _ := newTestDVR(t, fakeFFmpeg)
+
+	finalizedEnd := time.Now().Add(-2 * time.Minute).UTC().Truncate(time.Second)
+	writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("old"), finalizedEnd)
+	activeName := "2026-12-22 10-02-00.mkv"
+	activePath := filepath.Join(dvrDir, activeName)
+	clipEnd := finalizedEnd.Add(30 * time.Second)
+	if err := os.WriteFile(activePath, []byte("active"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(activePath, clipEnd, clipEnd)
+
+	var progMu sync.Mutex
+	prog := map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/daemon/v1/clips/clip-a/claim":
+			_ = json.NewEncoder(w).Encode(clipClaimResponse{ClipID: "clip-a", StartTime: finalizedEnd.Add(-10 * time.Second), EndTime: clipEnd})
+		case "/daemon/v1/clips/clip-b/claim":
+			_ = json.NewEncoder(w).Encode(clipClaimResponse{ClipID: "clip-b", StartTime: finalizedEnd.Add(-10 * time.Second), EndTime: clipEnd})
+		case "/daemon/v1/clips/clip-a/progress", "/daemon/v1/clips/clip-b/progress":
+			var body struct {
+				Status string `json:"status"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/daemon/v1/clips/"), "/progress")
+			progMu.Lock()
+			prog[id] = body.Status
+			progMu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	obsMock := &liveSplitOBS{
+		status: obs.Status{
+			Connected:         true,
+			RecordingActive:   true,
+			ProfileChecked:    true,
+			SplitConfigOK:     true,
+			CurrentRecordPath: activePath,
+		},
+		dvrDir:     dvrDir,
+		newChunkAt: clipEnd,
+	}
+	d := New(Config{
+		ServerURL:  srv.URL,
+		CabToken:   "tok",
+		HTTPClient: srv.Client(),
+	}, obsMock, dvr, nil)
+	obsMock.onSplit = d.NotifyRecordChunkClosed
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		d.executeClip(context.Background(), cloudstore.Clip{ID: "clip-a"})
+	}()
+	go func() {
+		defer wg.Done()
+		d.executeClip(context.Background(), cloudstore.Clip{ID: "clip-b"})
+	}()
+	wg.Wait()
+
+	obsMock.mu.Lock()
+	calls := obsMock.splitCalls
+	obsMock.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("SplitRecordFile called %d times, want 1", calls)
+	}
+	for _, id := range []string{"clip-a", "clip-b"} {
+		if got := prog[id]; got != string(cloudstore.ClipStatusReady) {
+			t.Fatalf("%s status = %q, want ready", id, got)
+		}
+		if _, err := os.Stat(filepath.Join(clipsDir, id+".mp4")); err != nil {
+			t.Fatalf("expected %s.mp4 ready: %v", id, err)
+		}
+	}
+}
+
+func TestSplitTimeoutWithVerifiedProfileDoesNotDisableSplitting(t *testing.T) {
+	obsMock := newFakeOBS(obs.Status{
+		Connected:       true,
+		RecordingActive: true,
+		ProfileChecked:  true,
+		SplitConfigOK:   true,
+	})
+	obsMock.splitErr = fmt.Errorf("timed out waiting for OBS RecordFileChanged: %w", context.DeadlineExceeded)
+	d := New(Config{ServerURL: "https://example.invalid", CabToken: "tok"}, obsMock, nil, nil)
+
+	if _, err := d.splitActiveChunk(context.Background()); err == nil {
+		t.Fatal("expected splitActiveChunk to return timeout error")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.splitSupported || d.recordingError != "" {
+		t.Fatalf("expected splitSupported=true and empty recordingError on verified profile timeout, got splitSupported=%v err=%q", d.splitSupported, d.recordingError)
+	}
+}
+
+func TestNotifyRecordChunkClosedResetsSplitTimerAndClearsError(t *testing.T) {
+	obsMock := newFakeOBS(obs.Status{
+		Connected:       true,
+		RecordingActive: true,
+	})
+	d := New(Config{
+		ServerURL:        "https://example.invalid",
+		CabToken:         "tok",
+		DVRChunkInterval: 5 * time.Minute,
+	}, obsMock, nil, nil)
+
+	old := time.Now().Add(-6 * time.Minute)
+	d.mu.Lock()
+	d.wasRecording = true
+	d.lastSplitAt = old
+	d.splitSupported = false
+	d.recordingError = splitUnsupportedErrMsg
+	d.mu.Unlock()
+
+	d.NotifyRecordChunkClosed()
+
+	d.mu.Lock()
+	if !d.splitSupported || d.recordingError != "" || !d.lastSplitAt.After(old) {
+		d.mu.Unlock()
+		t.Fatalf("expected NotifyRecordChunkClosed while recording to clear error and bump lastSplitAt, got splitSupported=%v err=%q lastSplitAt=%v", d.splitSupported, d.recordingError, d.lastSplitAt)
+	}
+	d.mu.Unlock()
+
+	d.checkAutoSplit(context.Background())
+	if obsMock.SplitCalls() != 0 {
+		t.Fatalf("checkAutoSplit should not double-split right after rollover, got %d calls", obsMock.SplitCalls())
+	}
+
+	// While not recording, NotifyRecordChunkClosed must not clear error or touch lastSplitAt.
+	obsMock.SetStatus(obs.Status{Connected: true, RecordingActive: false})
+	d.mu.Lock()
+	d.lastSplitAt = old
+	d.splitSupported = false
+	d.recordingError = splitUnsupportedErrMsg
+	d.mu.Unlock()
+
+	d.NotifyRecordChunkClosed()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.splitSupported || d.recordingError != splitUnsupportedErrMsg || !d.lastSplitAt.Equal(old) {
+		t.Fatalf("expected NotifyRecordChunkClosed when stopped to leave split state alone, got splitSupported=%v err=%q lastSplitAt=%v", d.splitSupported, d.recordingError, d.lastSplitAt)
+	}
+}

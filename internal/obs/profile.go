@@ -59,6 +59,33 @@ type ConfigureDVRResult struct {
 	RequiresOBSRestart bool
 }
 
+func sameDirPath(a, b string) bool {
+	norm := func(s string) (string, bool) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return "", false
+		}
+		isWin := strings.Contains(s, `\`) || (len(s) >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':')
+		s = strings.ReplaceAll(s, `\`, "/")
+		for len(s) > 1 && strings.HasSuffix(s, "/") {
+			if len(s) == 3 && s[1] == ':' {
+				break
+			}
+			s = strings.TrimSuffix(s, "/")
+		}
+		return s, isWin
+	}
+	na, wa := norm(a)
+	nb, wb := norm(b)
+	if na == "" || nb == "" {
+		return na == nb
+	}
+	if wa || wb {
+		return strings.EqualFold(na, nb)
+	}
+	return na == nb
+}
+
 func displayParamValue(v string) string {
 	if strings.TrimSpace(v) == "" {
 		return "(unset)"
@@ -195,7 +222,7 @@ func (c *Client) InspectDVRProfile(ctx context.Context, targetChunkMinutes int, 
 		})
 	}
 
-	if targetRecordDir != "" && report.RecordDir != targetRecordDir {
+	if targetRecordDir != "" && !sameDirPath(report.RecordDir, targetRecordDir) {
 		report.Changes = append(report.Changes, ProfileChange{
 			Category: "AdvOut",
 			Name:     "RecFilePath",
