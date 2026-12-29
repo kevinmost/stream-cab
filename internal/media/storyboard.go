@@ -163,13 +163,13 @@ func (m *DVRManager) renderStoryboard(ctx context.Context, safeID, srcPath strin
 			"-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
 			"-skip_frame", "nokey", "-i", srcPath,
 			"-vf", filter,
-			"-strict", "unofficial", "-frames:v", "1", "-q:v", "7", tmpPath,
+			"-fps_mode", "vfr", "-threads", "1", "-strict", "unofficial", "-update", "1", "-frames:v", "1", "-q:v", "7", tmpPath,
 		},
 		{
 			"-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
 			"-i", srcPath,
 			"-vf", filter,
-			"-strict", "unofficial", "-frames:v", "1", "-q:v", "7", tmpPath,
+			"-fps_mode", "vfr", "-threads", "1", "-strict", "unofficial", "-update", "1", "-frames:v", "1", "-q:v", "7", tmpPath,
 		},
 	}
 
@@ -187,7 +187,13 @@ func (m *DVRManager) renderStoryboard(ctx context.Context, safeID, srcPath strin
 		}
 		info, statErr := os.Stat(tmpPath)
 		if statErr != nil || info.Size() <= 0 {
-			lastErr = errors.New("ffmpeg produced an empty filmstrip sheet")
+			if msg := strings.TrimSpace(stderr.String()); msg != "" {
+				lastErr = fmt.Errorf("ffmpeg produced an empty filmstrip sheet (stat=%v, stderr=%s)", statErr, msg)
+			} else if statErr != nil {
+				lastErr = fmt.Errorf("ffmpeg produced an empty filmstrip sheet (stat=%v)", statErr)
+			} else {
+				lastErr = errors.New("ffmpeg produced an empty filmstrip sheet")
+			}
 			_ = os.Remove(tmpPath)
 			continue
 		}
@@ -228,7 +234,7 @@ func (m *DVRManager) renderStoryboard(ctx context.Context, safeID, srcPath strin
 
 func buildFilmstripFilter(cols, rows int) string {
 	return fmt.Sprintf(
-		"fps=1/%d,scale=w=%d:h=%d:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2:color=black,tile=%dx%d",
+		"fps=1/%d,scale=w=%d:h=%d:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2:color=black,tile=%dx%d,scale=out_range=pc",
 		SpriteIntervalSec,
 		SpriteTileWidth, SpriteTileHeight,
 		SpriteTileWidth, SpriteTileHeight,
