@@ -112,3 +112,35 @@ func TestGameDetectionLoopWithDemoAndBasicMode(t *testing.T) {
 		})
 	}
 }
+
+type countingOCR struct {
+	calls int
+}
+
+func (c *countingOCR) RecognizeBatch(_ context.Context, _ map[string]image.Image) (map[string]string, error) {
+	c.calls++
+	return map[string]string{}, nil
+}
+
+func TestGameDetectionSkipsOCRAndFullCaptureOnUnknownScreen(t *testing.T) {
+	cab := &frameOBS{fakeOBS: newFakeOBS(obs.Status{Connected: true, RecordingActive: true})}
+	ocr := &countingOCR{}
+	d := New(Config{OCREngine: ocr}, cab, nil, nil)
+	d.gameType, d.obsCaptureSource = gamedetect.GamePIUPhoenix2, "Game"
+
+	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	for _, file := range []string{"screens/unknown_game_over.jpg", "screens/unknown_loading.jpg"} {
+		cab.path = filepath.Join("..", "gamedetect", "testdata", file)
+		for s := range 15 {
+			d.sampleGameDetection(context.Background(), base.Add(time.Duration(s)*time.Second))
+			d.gameReads.Wait()
+			if cab.width != gamedetect.ScreenCaptureWidth || cab.height != gamedetect.ScreenCaptureHeight {
+				t.Fatalf("%s tick %d captured %dx%d, want %dx%d", file, s, cab.width, cab.height, gamedetect.ScreenCaptureWidth, gamedetect.ScreenCaptureHeight)
+			}
+		}
+		base = base.Add(30 * time.Second)
+	}
+	if ocr.calls != 0 {
+		t.Fatalf("expected 0 OCR calls on unknown screens, got %d", ocr.calls)
+	}
+}

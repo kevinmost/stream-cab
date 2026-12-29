@@ -24,10 +24,11 @@ import (
 const (
 	// HLSSegmentDurationSec is the target duration of each fMP4/HLS segment.
 	HLSSegmentDurationSec   = 4
-	hlsTailPollInterval     = 200 * time.Millisecond
-	hlsWatchPollInterval    = 1500 * time.Millisecond
-	hlsMinProbeBytes        = 16 << 10
-	hlsBackfillFailCooldown = 5 * time.Minute
+	hlsTailPollInterval         = 200 * time.Millisecond
+	hlsWatchPollInterval        = 1500 * time.Millisecond
+	hlsMinProbeBytes            = 16 << 10
+	hlsBackfillFailCooldown     = 5 * time.Minute
+	defaultHLSStateSaveInterval = 45 * time.Second
 )
 
 var obsFilenameTimeRe = regexp.MustCompile(`(\d{4}-\d{2}-\d{2})[ _](\d{2}-\d{2}-\d{2})(?:\.[^.]+)?$`)
@@ -66,6 +67,10 @@ type HLSManager struct {
 	liveGen           string
 	liveStartTime     time.Time
 	livePath          string
+	stateDirty        bool
+	lastStateSave     time.Time
+	stateSaveInterval time.Duration
+	nowFunc           func() time.Time
 }
 
 type hlsPersistedState struct {
@@ -91,9 +96,17 @@ func NewHLSManager(dvr *DVRManager) *HLSManager {
 		liveAnchors:       make(map[string]time.Time),
 		liveAnchorPaths:   make(map[string]string),
 		playlistEpoch:     time.Now().UTC().Unix(),
+		stateSaveInterval: defaultHLSStateSaveInterval,
 	}
 	h.loadState()
 	return h
+}
+
+func (h *HLSManager) now() time.Time {
+	if h.nowFunc != nil {
+		return h.nowFunc()
+	}
+	return time.Now()
 }
 
 func (h *HLSManager) statePath() string {
@@ -333,8 +346,12 @@ func (h *HLSManager) loadState() {
 
 	dir := h.dvr.HLSDir()
 	cutoff := time.Now().UTC().Add(-h.dvr.Retention())
+	recordedFiles := make(map[string]bool, len(st.Segments))
 	kept := make([]HLSSegment, 0, len(st.Segments))
 	for _, seg := range st.Segments {
+		if seg.MediaFile != "" {
+			recordedFiles[seg.MediaFile] = true
+		}
 		if seg.StartTime.Add(time.Duration(seg.DurationSec * float64(time.Second))).Before(cutoff) {
 			continue
 		}
@@ -350,6 +367,32 @@ func (h *HLSManager) loadState() {
 	kept, stateChanged := dedupeOverlappingSegments(kept)
 	sortHLSSegments(kept)
 	recomputeDiscontinuities(kept)
+
+	// If the daemon crashed after emitting segments that were not yet flushed to hls-state.json,
+	// advance playlistEpoch and sequence bases so segment numbers are never reused.
+	// Compare mtimes so expired files kept briefly on disk by Prune's minAge grace window do not trigger a bump.
+	if len(st.LastPublishedIDs) > 0 {
+		if stateInfo, statErr := os.Stat(p); statErr == nil {
+			stateMod := stateInfo.ModTime()
+			if entries, err := os.ReadDir(dir); err == nil {
+				for _, e := range entries {
+					if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".m4s") {
+						continue
+					}
+					if recordedFiles[e.Name()] {
+						continue
+					}
+					if info, infoErr := e.Info(); infoErr == nil && info.Size() > 0 && info.ModTime().After(stateMod) {
+						h.playlistEpoch = max(h.playlistEpoch+1, time.Now().UTC().Unix())
+						h.mediaSeqBase += int64(len(st.LastPublishedIDs)) + 64
+						h.discSeqBase += countDiscontinuities(st.LastPublishedGens) + 1
+						stateChanged = true
+						break
+					}
+				}
+			}
+		}
+	}
 
 	keptGens := make(map[string]bool, len(kept))
 	for _, seg := range kept {
@@ -372,7 +415,7 @@ func (h *HLSManager) loadState() {
 			h.backfilledGens[cid] = legGen
 		}
 	}
-	if stateChanged {
+	if stateChanged || h.stateDirty {
 		h.saveStateLocked()
 	}
 }
@@ -556,6 +599,29 @@ func (h *HLSManager) saveStateLocked() {
 	}
 	if os.Rename(tmp, p) != nil {
 		_ = os.Remove(tmp)
+		return
+	}
+	h.stateDirty = false
+	h.lastStateSave = h.now()
+}
+
+func (h *HLSManager) markDirtyLocked() {
+	h.stateDirty = true
+	interval := h.stateSaveInterval
+	if interval <= 0 {
+		interval = defaultHLSStateSaveInterval
+	}
+	if h.lastStateSave.IsZero() || h.now().Sub(h.lastStateSave) >= interval {
+		h.saveStateLocked()
+	}
+}
+
+// FlushState persists hls-state.json immediately if there are unsaved changes.
+func (h *HLSManager) FlushState() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stateDirty {
+		h.saveStateLocked()
 	}
 }
 
@@ -595,7 +661,7 @@ func (h *HLSManager) PlaylistSnapshot() (segs []HLSSegment, mediaSeq int64, disc
 	reconciled := h.reconcilePublishedLocked(cand)
 	recomputeDiscontinuities(cand)
 	if pruned || reconciled {
-		h.saveStateLocked()
+		h.markDirtyLocked()
 	}
 	return cand, h.mediaSeqBase, h.discSeqBase, h.playlistEpoch
 }
@@ -651,7 +717,7 @@ func (h *HLSManager) Prune() int {
 			ts:         ts,
 		})
 	}
-	if stateChanged {
+	if stateChanged || h.stateDirty {
 		h.saveStateLocked()
 	}
 	h.mu.Unlock()
@@ -805,6 +871,7 @@ func (h *HLSManager) BackfillChunks(ctx context.Context, chunks []DVRChunk, lowB
 		args := buildHLSFFmpegArgs(inputPath, false, lowBitrate, videoCodec, audioCodec, initFile, segPattern, m3u8Name)
 		cmd := exec.CommandContext(ctx, ffmpegBin, args...)
 		cmd.Dir = dir
+		setLowPriority(cmd)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
@@ -1133,6 +1200,7 @@ func (h *HLSManager) TailActiveFile(
 	args := buildHLSFFmpegArgs("pipe:0", true, lowBitrate, videoCodec, audioCodec, initFile, segPattern, m3u8Name)
 	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
 	cmd.Dir = dir
+	setLowPriority(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("open ffmpeg stdin pipe: %w", err)
@@ -1178,7 +1246,7 @@ func (h *HLSManager) TailActiveFile(
 		}
 		h.mu.Lock()
 		h.mergeSegmentsLocked(newSegs)
-		h.saveStateLocked()
+		h.markDirtyLocked()
 		h.mu.Unlock()
 		if onNewSegments != nil {
 			onNewSegments()
@@ -1207,6 +1275,7 @@ func (h *HLSManager) TailActiveFile(
 	cancelWatch()
 	<-watchDone
 	ingestPlaylist()
+	h.FlushState()
 
 	if ctx.Err() != nil {
 		return nil

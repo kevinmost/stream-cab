@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -499,6 +500,19 @@ func TestPollOncePropagatesOBSConfigDrift(t *testing.T) {
 	}
 }
 
+func decodeJSONBody(r *http.Request, dst any) error {
+	var rd io.Reader = r.Body
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			return err
+		}
+		defer gz.Close()
+		rd = gz
+	}
+	return json.NewDecoder(rd).Decode(dst)
+}
+
 func TestSyncDVRLocalSpriteAndTimelineManifest(t *testing.T) {
 	dvr, dvrDir, _, spritesDir := newTestDVR(t, "")
 	mod := time.Now().Add(-10 * time.Minute).UTC().Truncate(time.Second)
@@ -519,8 +533,11 @@ func TestSyncDVRLocalSpriteAndTimelineManifest(t *testing.T) {
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/daemon/v1/dvr/timeline":
+			if got := r.Header.Get("Content-Encoding"); got != "gzip" {
+				t.Errorf("Content-Encoding = %q, want gzip", got)
+			}
 			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			if err := decodeJSONBody(r, &body); err != nil {
 				t.Errorf("decode timeline: %v", err)
 			}
 			mu.Lock()
@@ -637,6 +654,64 @@ func TestPollOnceStoresLowBitratePreview(t *testing.T) {
 	}
 	if !d.getLowBitratePreview() {
 		t.Fatal("expected lowBitratePreview=true after heartbeat")
+	}
+}
+
+func TestIdleViewersSkipsLivePreviewRefreshAndThrottles(t *testing.T) {
+	dir := t.TempDir()
+	markerPath := filepath.Join(dir, "ffmpeg-calls")
+	fakeFFmpeg := filepath.Join(dir, "mark-ffmpeg.sh")
+	script := fmt.Sprintf("#!/bin/sh\necho x >> %q\nexit 1\n", markerPath)
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+	dvr, dvrDir, _, _ := newTestDVR(t, fakeFFmpeg)
+	activePath := writeFakeChunk(t, dvrDir, "2026-12-28 12-00-00.mkv", make([]byte, 32<<10), time.Now().Add(-30*time.Second))
+
+	var viewers atomic.Bool
+	viewers.Store(false)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"cab_id":        "cab-1",
+			"next_poll_sec": 5,
+			"has_viewers":   viewers.Load(),
+		})
+	}))
+	defer srv.Close()
+
+	d := New(Config{
+		ServerURL:  srv.URL,
+		CabToken:   "tok",
+		HTTPClient: srv.Client(),
+	}, newFakeOBS(obs.Status{Connected: true, RecordingActive: true, CurrentRecordPath: activePath}), dvr, nil)
+
+	if _, err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce idle: %v", err)
+	}
+	if d.viewersActive() {
+		t.Fatal("expected viewersActive=false after idle heartbeat")
+	}
+	d.runDVRBackfillAndThumbsOnce(context.Background())
+	if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("idle cab must not invoke ffmpeg for live-edge preview (err=%v)", err)
+	}
+
+	viewers.Store(true)
+	if _, err := d.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce active: %v", err)
+	}
+	if !d.viewersActive() {
+		t.Fatal("expected viewersActive=true after active heartbeat")
+	}
+	select {
+	case <-d.syncTrigger:
+	default:
+		t.Fatal("expected false->true viewer transition to trigger syncTrigger")
+	}
+	select {
+	case <-d.bgWorkTrigger:
+	default:
+		t.Fatal("expected false->true viewer transition to trigger bgWorkTrigger")
 	}
 }
 
@@ -1654,7 +1729,7 @@ func TestPostDVRTimelineIncludesPlaylistMetadata(t *testing.T) {
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := decodeJSONBody(r, &body); err != nil {
 			t.Errorf("decode timeline: %v", err)
 		}
 		mu.Lock()

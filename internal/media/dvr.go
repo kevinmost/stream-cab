@@ -70,7 +70,12 @@ type DVRManager struct {
 	tracked     map[string]bool
 
 	workMu    sync.Mutex
-	workLocks map[string]*sync.Mutex
+	workLocks map[string]*workLockEntry
+}
+
+type workLockEntry struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // NewDVRManager constructs a DVRManager. If configuredDir is non-empty, it is treated as a
@@ -101,7 +106,7 @@ func NewDVRManager(configuredDir string, retention time.Duration, clipsDir, spri
 		logger:        logger,
 		durCache:      make(map[string]float64),
 		tracked:       make(map[string]bool),
-		workLocks:     make(map[string]*sync.Mutex),
+		workLocks:     make(map[string]*workLockEntry),
 	}
 	m.loadTracked()
 	return m
@@ -743,15 +748,24 @@ func (m *DVRManager) cachedDuration(ctx context.Context, ffprobeBin string, c DV
 
 func (m *DVRManager) lockKey(key string) func() {
 	m.workMu.Lock()
-	mu, ok := m.workLocks[key]
+	ent, ok := m.workLocks[key]
 	if !ok {
-		mu = &sync.Mutex{}
-		m.workLocks[key] = mu
+		ent = &workLockEntry{}
+		m.workLocks[key] = ent
 	}
+	ent.refs++
 	m.workMu.Unlock()
 
-	mu.Lock()
-	return mu.Unlock
+	ent.mu.Lock()
+	return func() {
+		ent.mu.Unlock()
+		m.workMu.Lock()
+		ent.refs--
+		if ent.refs == 0 {
+			delete(m.workLocks, key)
+		}
+		m.workMu.Unlock()
+	}
 }
 
 func (m *DVRManager) loadTracked() {

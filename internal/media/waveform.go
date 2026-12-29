@@ -157,7 +157,7 @@ func (m *DVRManager) EnsureWaveform(ctx context.Context, chunk DVRChunk) (Wavefo
 	}
 
 	args := []string{
-		"-hide_banner", "-loglevel", "error",
+		"-hide_banner", "-loglevel", "error", "-threads", "2",
 		"-i", chunk.Path,
 		"-vn",
 		"-ac", "1",
@@ -166,6 +166,7 @@ func (m *DVRManager) EnsureWaveform(ctx context.Context, chunk DVRChunk) (Wavefo
 		"pipe:1",
 	}
 	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+	setLowPriority(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return WaveformResult{}, fmt.Errorf("waveform stdout pipe: %w", err)
@@ -211,7 +212,7 @@ func (m *DVRManager) GenerateLiveWaveform(ctx context.Context, srcPath string) (
 		return WaveformResult{}, fmt.Errorf("ffmpeg not available for waveform: %w", err)
 	}
 	args := []string{
-		"-hide_banner", "-loglevel", "error",
+		"-hide_banner", "-loglevel", "error", "-threads", "2",
 		"-i", srcPath,
 		"-vn",
 		"-ac", "1",
@@ -220,6 +221,7 @@ func (m *DVRManager) GenerateLiveWaveform(ctx context.Context, srcPath string) (
 		"pipe:1",
 	}
 	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+	setLowPriority(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return WaveformResult{}, fmt.Errorf("waveform stdout pipe: %w", err)

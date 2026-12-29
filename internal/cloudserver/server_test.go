@@ -2,6 +2,7 @@ package cloudserver
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2401,5 +2402,94 @@ func TestTimelineCanceledRequestDoesNotLogError(t *testing.T) {
 	}
 	if strings.Contains(logBuf.String(), `"level":"ERROR"`) {
 		t.Fatalf("canceled timeline request logged ERROR: %s", logBuf.String())
+	}
+}
+
+func TestDaemonTimelineAcceptsGzipAndRawJSONAndHasViewers(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	env.approvePlayer(t, "sub-alice", "Alice", "", false, time.Time{})
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, LiveView: true})
+
+	now := time.Now().UTC().Truncate(time.Second)
+	rawBody, _ := json.Marshal(map[string]any{
+		"chunks": []daemonChunkInput{{
+			ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-5 * time.Minute), EndTime: now, DurationSec: 300,
+		}},
+	})
+
+	// 1. Uncompressed JSON still accepted.
+	reqRaw, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(rawBody))
+	reqRaw.Header.Set("Authorization", "Bearer "+env.cabToken)
+	reqRaw.Header.Set("Content-Type", "application/json")
+	respRaw, err := http.DefaultClient.Do(reqRaw)
+	if err != nil {
+		t.Fatalf("raw timeline POST: %v", err)
+	}
+	_ = respRaw.Body.Close()
+	if respRaw.StatusCode != http.StatusOK {
+		t.Fatalf("raw timeline POST status = %d, want 200", respRaw.StatusCode)
+	}
+
+	// 2. Gzip JSON accepted.
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	_, _ = gz.Write(rawBody)
+	_ = gz.Close()
+	reqGZ, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(gzBuf.Bytes()))
+	reqGZ.Header.Set("Authorization", "Bearer "+env.cabToken)
+	reqGZ.Header.Set("Content-Type", "application/json")
+	reqGZ.Header.Set("Content-Encoding", "gzip")
+	respGZ, err := http.DefaultClient.Do(reqGZ)
+	if err != nil {
+		t.Fatalf("gzip timeline POST: %v", err)
+	}
+	_ = respGZ.Body.Close()
+	if respGZ.StatusCode != http.StatusOK {
+		t.Fatalf("gzip timeline POST status = %d, want 200", respGZ.StatusCode)
+	}
+
+	// 3. Corrupt gzip rejected with 400.
+	reqBad, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/daemon/v1/dvr/timeline", bytes.NewBufferString("not-gzip"))
+	reqBad.Header.Set("Authorization", "Bearer "+env.cabToken)
+	reqBad.Header.Set("Content-Type", "application/json")
+	reqBad.Header.Set("Content-Encoding", "gzip")
+	respBad, err := http.DefaultClient.Do(reqBad)
+	if err != nil {
+		t.Fatalf("corrupt gzip timeline POST: %v", err)
+	}
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("corrupt gzip timeline POST status = %d, want 400", respBad.StatusCode)
+	}
+
+	// 4. Heartbeat reports has_viewers=false when idle, then true after viewer loads timeline.
+	checkHasViewers := func() bool {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/daemon/v1/heartbeat", bytes.NewBufferString(`{}`))
+		req.Header.Set("Authorization", "Bearer "+env.cabToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("heartbeat: %v", err)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			HasViewers bool `json:"has_viewers"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode heartbeat: %v", err)
+		}
+		return out.HasViewers
+	}
+	if checkHasViewers() {
+		t.Fatal("expected has_viewers=false before any viewer opened timeline")
+	}
+	tlResp, err := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/cabs/" + env.cab.ID + "/dvr/timeline")
+	if err != nil {
+		t.Fatalf("GET timeline: %v", err)
+	}
+	_ = tlResp.Body.Close()
+	if !checkHasViewers() {
+		t.Fatal("expected has_viewers=true after viewer opened timeline")
 	}
 }

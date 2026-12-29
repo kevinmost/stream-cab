@@ -1052,3 +1052,98 @@ func TestDisambiguateOBSStartTimeAutumnDST(t *testing.T) {
 		t.Fatalf("pre-2000 birth: got %v, want parsed %v", got, parsed)
 	}
 }
+
+func TestHLSStateSaveThrottledAndCrashBumpsEpoch(t *testing.T) {
+	dir := t.TempDir()
+	hlsDir := filepath.Join(dir, "hls")
+	if err := os.MkdirAll(hlsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
+	dvr.SetHLSDir(hlsDir)
+
+	fakeNow := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	h := NewHLSManager(dvr)
+	h.nowFunc = func() time.Time { return fakeNow }
+	h.stateSaveInterval = 45 * time.Second
+
+	writeFile := func(name string) {
+		if err := os.WriteFile(filepath.Join(hlsDir, name), []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("init-g1.mp4")
+	writeFile("seg-g1-0.m4s")
+	writeFile("seg-g1-1.m4s")
+	writeFile("seg-g1-2.m4s")
+
+	statePath := filepath.Join(hlsDir, "hls-state.json")
+	readState := func() hlsPersistedState {
+		t.Helper()
+		raw, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatalf("read state: %v", err)
+		}
+		var st hlsPersistedState
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatalf("unmarshal state: %v", err)
+		}
+		return st
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	h.mu.Lock()
+	h.mergeSegmentsLocked([]HLSSegment{
+		{ID: "g1-0", Generation: "g1", InitFile: "init-g1.mp4", MediaFile: "seg-g1-0.m4s", StartTime: now.Add(-20 * time.Second), DurationSec: 4},
+	})
+	h.mu.Unlock()
+	_, _, _, ep1 := h.PlaylistSnapshot()
+	if st := readState(); len(st.Segments) != 1 {
+		t.Fatalf("initial snapshot segments on disk = %d, want 1", len(st.Segments))
+	}
+
+	// Second snapshot within 10s must stay in memory and NOT rewrite hls-state.json.
+	fakeNow = fakeNow.Add(10 * time.Second)
+	h.mu.Lock()
+	h.mergeSegmentsLocked([]HLSSegment{
+		{ID: "g1-1", Generation: "g1", InitFile: "init-g1.mp4", MediaFile: "seg-g1-1.m4s", StartTime: now.Add(-16 * time.Second), DurationSec: 4},
+	})
+	h.mu.Unlock()
+	vis, _, _, _ := h.PlaylistSnapshot()
+	if len(vis) != 2 {
+		t.Fatalf("in-memory snapshot len = %d, want 2", len(vis))
+	}
+	if st := readState(); len(st.Segments) != 1 {
+		t.Fatalf("throttled write rewrote state early: disk segments = %d, want 1", len(st.Segments))
+	}
+
+	// FlushState persists immediately.
+	h.FlushState()
+	if st := readState(); len(st.Segments) != 2 {
+		t.Fatalf("after FlushState disk segments = %d, want 2", len(st.Segments))
+	}
+
+	// Advancing clock by 45s permits another write without FlushState.
+	fakeNow = fakeNow.Add(45 * time.Second)
+	h.mu.Lock()
+	h.mergeSegmentsLocked([]HLSSegment{
+		{ID: "g1-2", Generation: "g1", InitFile: "init-g1.mp4", MediaFile: "seg-g1-2.m4s", StartTime: now.Add(-12 * time.Second), DurationSec: 4},
+	})
+	h.mu.Unlock()
+	h.PlaylistSnapshot()
+	if st := readState(); len(st.Segments) != 3 {
+		t.Fatalf("after interval disk segments = %d, want 3", len(st.Segments))
+	}
+	beforeSeq := readState().MediaSeqBase
+
+	// Simulate crash leaving an unrecorded .m4s segment on disk.
+	writeFile("seg-g1-999999.m4s")
+	hCrash := NewHLSManager(dvr)
+	_, mseq, _, epCrash := hCrash.PlaylistSnapshot()
+	if epCrash <= ep1 {
+		t.Fatalf("crash recovery did not bump epoch: got %d, prev %d", epCrash, ep1)
+	}
+	if mseq <= beforeSeq {
+		t.Fatalf("crash recovery did not advance mediaSeqBase: got %d, prev %d", mseq, beforeSeq)
+	}
+}

@@ -159,13 +159,13 @@ func (m *DVRManager) renderStoryboard(ctx context.Context, safeID, srcPath strin
 
 	attempts := [][]string{
 		{
-			"-y", "-hide_banner", "-loglevel", "error",
+			"-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
 			"-skip_frame", "nokey", "-i", srcPath,
 			"-vf", filter,
 			"-frames:v", "1", "-q:v", "7", tmpPath,
 		},
 		{
-			"-y", "-hide_banner", "-loglevel", "error",
+			"-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
 			"-i", srcPath,
 			"-vf", filter,
 			"-frames:v", "1", "-q:v", "7", tmpPath,
@@ -176,6 +176,7 @@ func (m *DVRManager) renderStoryboard(ctx context.Context, safeID, srcPath strin
 	for _, args := range attempts {
 		_ = os.Remove(tmpPath)
 		cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+		setLowPriority(cmd)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,9 +39,10 @@ const (
 	// defaultClipCacheMaxAge is a backstop. reconcileClips deletes clips when they expire.
 	defaultClipCacheMaxAge     = (cloudstore.MaxClipRetentionDays + 2) * 24 * time.Hour
 	spriteFailureCooldown      = 10 * time.Minute
-	livePreviewRefreshInterval = 25 * time.Second
-	hlsSyncDebounceInterval    = 4 * time.Second
-	hlsBackfillBatchSize       = 2
+	livePreviewRefreshInterval  = 25 * time.Second
+	hlsSyncDebounceInterval     = 4 * time.Second
+	hlsSyncIdleDebounceInterval = 30 * time.Second
+	hlsBackfillBatchSize        = 2
 	hlsTailBackoffInitial      = 2 * time.Second
 	hlsTailBackoffMax          = 30 * time.Second
 	bgWorkPollInterval         = 20 * time.Second
@@ -174,6 +176,7 @@ type Daemon struct {
 	gameType           string
 	obsCaptureSource   string
 	lowBitratePreview  bool
+	hasViewers         bool
 	lastAnnotationSync time.Time
 	annotationsDirty   bool
 	lastSplitAt        time.Time
@@ -271,6 +274,7 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		keepRecording:     !cfg.ManualRecording,
 		activeCmds:        make(map[string]struct{}),
 		splitSupported:    true,
+		hasViewers:        true,
 		progressRetryBase: defaultProgressRetryBase,
 		uploadSem:         make(chan struct{}, cfg.UploadWorkers),
 		syncTrigger:       make(chan struct{}, 1),
@@ -299,6 +303,14 @@ func (d *Daemon) triggerBGWork() {
 // worker, auto-split loop, game detection loop, cache pruning, and adaptive heartbeat loop until
 // ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) {
+	defer func() {
+		if d.hls != nil {
+			d.hls.FlushState()
+		}
+		if c, ok := d.ocr.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}()
 	if d.dvr != nil {
 		d.dvr.PruneCaches(defaultClipCacheMaxAge)
 	}
@@ -359,6 +371,12 @@ func (d *Daemon) getLowBitratePreview() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.lowBitratePreview
+}
+
+func (d *Daemon) viewersActive() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.hasViewers
 }
 
 func (d *Daemon) resolveActiveRecordPath(ctx context.Context, st obs.Status) string {
@@ -446,7 +464,11 @@ func (d *Daemon) liveHLSLoop(ctx context.Context) {
 			return curPath != "" && !media.SamePath(curPath, activePath)
 		}, func() {
 			d.mu.Lock()
-			due := d.lastHLSSyncTrigger.IsZero() || time.Since(d.lastHLSSyncTrigger) >= hlsSyncDebounceInterval
+			interval := hlsSyncIdleDebounceInterval
+			if d.hasViewers {
+				interval = hlsSyncDebounceInterval
+			}
+			due := d.lastHLSSyncTrigger.IsZero() || time.Since(d.lastHLSSyncTrigger) >= interval
 			if due {
 				d.lastHLSSyncTrigger = time.Now()
 			}
@@ -500,7 +522,6 @@ func (d *Daemon) dvrSyncLoop(ctx context.Context) {
 			case <-time.After(500 * time.Millisecond):
 			}
 			d.SyncDVR(ctx)
-			d.pruneDVRChunks()
 		case <-ticker.C:
 			d.SyncDVR(ctx)
 			d.pruneDVRChunks()
@@ -596,14 +617,12 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 	}
 	g := &d.gameSample
 
-	// Full size frames are only needed for reading text, so gameplay is checked with small ones.
-	playing := g.lastScreen == gamedetect.ScreenStage || g.lastScreen == gamedetect.ScreenDemo
-	ocrDue := !playing && !d.annotations.InBasicMode(now) && now.Sub(g.lastOCRAt) >= gameOCRInterval
-	full := ocrDue
+	// Full size frames are only needed for reading text, so gameplay and unknown screens are checked with small ones.
+	full := false
 	switch g.lastScreen {
-	case gamedetect.ScreenSongSelect, gamedetect.ScreenPlayResult,
-		// Play Result can follow these, and may be skipped within two seconds.
-		gamedetect.ScreenFail, gamedetect.ScreenResult:
+	case gamedetect.ScreenSongSelect, gamedetect.ScreenResult, gamedetect.ScreenPlayResult,
+		// Play Result can follow Fail within ~2 seconds.
+		gamedetect.ScreenFail:
 		full = true
 	}
 	width, height := gamedetect.ScreenCaptureWidth, gamedetect.ScreenCaptureHeight
@@ -648,12 +667,12 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 	}
 	g.lastScreen = screen
 
-	if !ocrDue {
+	if !full || d.annotations.InBasicMode(now) || now.Sub(g.lastOCRAt) < gameOCRInterval {
 		return
 	}
 	switch screen {
-	case gamedetect.ScreenStage, gamedetect.ScreenDemo, gamedetect.ScreenFail,
-		gamedetect.ScreenBasicSelect, gamedetect.ScreenBasicResult:
+	case gamedetect.ScreenSongSelect, gamedetect.ScreenResult, gamedetect.ScreenPlayResult:
+	default:
 		return
 	}
 	// OCR can take longer than the sample interval, so it must not hold up screen checks.
@@ -944,8 +963,8 @@ func (d *Daemon) runDVRBackfillAndThumbsOnce(ctx context.Context) bool {
 	changed := false
 	shouldRetrigger := false
 
-	// Refresh live-edge storyboard & waveform when due.
-	if recordingActive && activePath != "" && ctx.Err() == nil {
+	// Refresh live-edge storyboard & waveform only while viewers are active.
+	if recordingActive && activePath != "" && d.viewersActive() && ctx.Err() == nil {
 		liveStart := time.Time{}
 		if d.hls != nil {
 			if lp, ls := d.hls.LiveRecordingInfo(); media.SamePath(lp, activePath) && !ls.IsZero() {
@@ -1215,7 +1234,7 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 			liveWf := d.liveWaveform
 			d.mu.Unlock()
 
-			if refreshDue {
+			if refreshDue && d.viewersActive() {
 				needsBGWork = true
 			}
 
@@ -1358,12 +1377,25 @@ func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayl
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/dvr/timeline", bytes.NewReader(payload))
+	var gzBuf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
+	if err != nil {
+		return err
+	}
+	if _, err := gz.Write(payload); err != nil {
+		_ = gz.Close()
+		return err
+	}
+	if err := gz.Close(); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/dvr/timeline", bytes.NewReader(gzBuf.Bytes()))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
 
 	resp, err := d.http.Do(req)
 	if err != nil {
@@ -1390,6 +1422,7 @@ type heartbeatResponse struct {
 	KeepRecording      *bool                `json:"keep_recording"`
 	DeleteClipIDs      []string             `json:"delete_clip_ids"`
 	NextPollSec        int                  `json:"next_poll_sec"`
+	HasViewers         *bool                `json:"has_viewers"`
 	ServerVersion      string               `json:"server_version"`
 	DesiredVersion     string               `json:"desired_version"`
 	ReleaseRepo        string               `json:"release_repo"`
@@ -1501,7 +1534,18 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	d.gameType = strings.TrimSpace(strings.ToLower(hb.GameType))
 	d.obsCaptureSource = strings.TrimSpace(hb.OBSCaptureSource)
 	d.lowBitratePreview = hb.LowBitratePreview
+	wokeViewers := false
+	if hb.HasViewers != nil {
+		if !d.hasViewers && *hb.HasViewers {
+			wokeViewers = true
+		}
+		d.hasViewers = *hb.HasViewers
+	}
 	d.mu.Unlock()
+	if wokeViewers {
+		d.NotifyDVRChanged()
+		d.triggerBGWork()
+	}
 
 	if serverRepo := strings.TrimSpace(hb.ReleaseRepo); serverRepo != "" && serverRepo != d.cfg.ReleaseRepo {
 		d.logger.Warn("Ignoring server-supplied release_repo that differs from local config",

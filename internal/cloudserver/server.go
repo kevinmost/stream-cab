@@ -2,6 +2,7 @@ package cloudserver
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -4244,6 +4245,7 @@ func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"keep_recording":       cab.KeepRecording,
 		"delete_clip_ids":      s.takeClipDeletes(cab.ID),
 		"next_poll_sec":        nextPoll,
+		"has_viewers":          now.Before(cab.ActiveUntil),
 		"server_version":       s.cfg.ServerVersion,
 		"desired_version":      s.desiredDaemonVersionForCab(cab.ID, hb.DaemonVersion),
 		"release_repo":         s.cfg.ReleaseRepo,
@@ -4288,7 +4290,17 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		Annotations              []cloudstore.DVRAnnotation     `json:"annotations,omitempty"`
 		Songs                    []cloudstore.DVRSongAnnotation `json:"songs,omitempty"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+	var bodyReader io.Reader = io.LimitReader(r.Body, 4<<20)
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+		gz, err := gzip.NewReader(io.LimitReader(r.Body, 4<<20))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid gzip body."})
+			return
+		}
+		defer gz.Close()
+		bodyReader = io.LimitReader(gz, 8<<20)
+	}
+	if err := json.NewDecoder(bodyReader).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 		return
 	}
