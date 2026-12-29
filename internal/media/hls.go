@@ -382,7 +382,7 @@ func (h *HLSManager) loadState() {
 					if recordedFiles[e.Name()] {
 						continue
 					}
-					if info, infoErr := e.Info(); infoErr == nil && info.Size() > 0 && info.ModTime().After(stateMod) {
+					if info, infoErr := e.Info(); infoErr == nil && info.Size() > 0 && !info.ModTime().Before(stateMod) {
 						h.playlistEpoch = max(h.playlistEpoch+1, time.Now().UTC().Unix())
 						h.mediaSeqBase += int64(len(st.LastPublishedIDs)) + 64
 						h.discSeqBase += countDiscontinuities(st.LastPublishedGens) + 1

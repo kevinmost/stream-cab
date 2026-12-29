@@ -1138,6 +1138,10 @@ func TestHLSStateSaveThrottledAndCrashBumpsEpoch(t *testing.T) {
 
 	// Simulate crash leaving an unrecorded .m4s segment on disk.
 	writeFile("seg-g1-999999.m4s")
+	if info, err := os.Stat(statePath); err == nil {
+		future := info.ModTime().Add(time.Second)
+		_ = os.Chtimes(filepath.Join(hlsDir, "seg-g1-999999.m4s"), future, future)
+	}
 	hCrash := NewHLSManager(dvr)
 	_, mseq, _, epCrash := hCrash.PlaylistSnapshot()
 	if epCrash <= ep1 {
