@@ -331,7 +331,9 @@ For Firestore deployments, the server periodically purges expired rows on startu
 ### Production Hardening & Backups
 
 - **SSH hardening (VPS):** Disable X11 forwarding in `/etc/ssh/sshd_config.d/99-stream-cab.conf` (`X11Forwarding no`) and reload `sshd` (`systemctl reload ssh`).
-- **Firestore backups & PITR (GCP Console):** Enable Point-in-Time Recovery (PITR) and scheduled daily exports to a private Cloud Storage bucket (`gcloud firestore databases update --database='(default)' --enable-pitr --project=PROJECT_ID`).
+- **Firestore backups & PITR (GCP):** Enable Point-in-Time Recovery (PITR) (`gcloud firestore databases update --database='(default)' --enable-pitr --project=PROJECT_ID`) and managed daily/weekly backup schedules:
+  - Daily (7-day retention): `gcloud firestore backups schedules create --database='(default)' --project=PROJECT_ID --recurrence=daily --retention=7d`
+  - Weekly on Sunday (14-week retention, ~98 days, beyond 7-day PITR): `gcloud firestore backups schedules create --database='(default)' --project=PROJECT_ID --recurrence=weekly --day-of-week=SUN --retention=14w`
 - **Firestore delete protection (GCP Console):** Enable deletion protection (`gcloud firestore databases update --database='(default)' --delete-protection --project=PROJECT_ID`).
 - **Billing budget alert (GCP Console):** Set a monthly Cloud Billing budget alert (e.g., $10/$25/$50 thresholds with email notifications) so runaway Firestore or bandwidth usage surfaces quickly.
 - **External uptime check (GCP Cloud Monitoring or third-party):** Monitor `GET https://example.com/healthz` every 5 minutes and alert on non-200 responses.
