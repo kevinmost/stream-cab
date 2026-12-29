@@ -390,7 +390,7 @@ server_key() { # json fields override: email, key id, mode
 deploy() { # VAR=value overrides
   STATUS=0
   ETC_BEFORE="$(etc_state)"
-  env -i PATH="${STUB_PATH:-${STUBS}}:/usr/bin:/bin" HOME="${CASE}/home" TMPDIR="${CASE}/tmp" CASE="${CASE}" \
+  env -i PATH="${STUB_PATH:-${STUBS}:/usr/bin:/bin}" HOME="${CASE}/home" TMPDIR="${CASE}/tmp" CASE="${CASE}" \
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     GOOGLE_APPLICATION_CREDENTIALS=/nonexistent FAKE_ENC_KEY="${ENC_KEY}" \
     HUB_VPS_HOST=vps.test.invalid HUB_GCP_PROJECT_ID=test-project HUB_BASE_URL=https://cab.test.invalid/ \
@@ -424,7 +424,8 @@ check_invariants() {
   ! grep -qF "${SECRETS[@]}" "${CASE}/out" || fail "secret in output"
   ! grep -rqF "${SECRETS[@]}" "${CASE}/tmp" "${CASE}/repo" "${CASE}/home" || fail "secret left in a local file"
   check_temp_files
-  ! grep -Eq 'gcloud (run|beta run|dns|domains)|secrets (create|versions add)|cloudflare|dns' "${CASE}/argv.log" ||
+  ! sed -E 's/(stream-cab-deploy|test-deploy)\.[A-Za-z0-9]+/\1.X/g' "${CASE}/argv.log" |
+    grep -Eq 'gcloud (run|beta run|dns|domains)|secrets (create|versions add)|cloudflare|dns' ||
     fail "forbidden gcloud or DNS call"
   grep -q '^ffff0000 ' "${CASE}/keys" || fail "deleted a key it did not create"
   ((CLOSED == 1)) || grep -qF 'DNS was not changed.' "${CASE}/out" || fail "did not say that DNS was not changed"
@@ -1347,9 +1348,16 @@ for knob in missing empty; do
 done
 
 make_nobuild_stubs() {
+  local cmd target
   mkdir -p "${CASE}/nobuild"
   for tool in git python3 mktemp ssh scp curl; do
     ln -s "${STUBS}/${tool}" "${CASE}/nobuild/${tool}"
+  done
+  # Omit /usr/bin and /bin from PATH so preinstalled gcloud/pnpm/go on CI runners are hidden.
+  for cmd in awk basename bash cat chmod cksum cmp cp cut date dirname env find grep head id \
+    install ln ls mkdir mv readlink rm sed sh sha256sum shasum sleep sort stat tail touch tr uname wc; do
+    target="$(command -v "${cmd}" 2>/dev/null || true)"
+    [[ -z "${target}" || -e "${CASE}/nobuild/${cmd}" ]] || ln -s "${target}" "${CASE}/nobuild/${cmd}"
   done
 }
 
