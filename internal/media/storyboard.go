@@ -234,7 +234,7 @@ func (m *DVRManager) renderStoryboard(ctx context.Context, safeID, srcPath strin
 
 func buildFilmstripFilter(cols, rows int) string {
 	return fmt.Sprintf(
-		"fps=1/%d,scale=w=%d:h=%d:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2:color=black,tile=%dx%d,scale=out_range=pc",
+		"fps=1/%d:eof_action=pass,scale=w=%d:h=%d:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,pad=w=%d:h=%d:x=(ow-iw)/2:y=(oh-ih)/2:color=black,tile=%dx%d,scale=out_range=pc",
 		SpriteIntervalSec,
 		SpriteTileWidth, SpriteTileHeight,
 		SpriteTileWidth, SpriteTileHeight,
