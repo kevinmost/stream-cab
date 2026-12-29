@@ -746,7 +746,6 @@ export class DemoBackend {
     if (!profile) return { label: tag, raw_tag: tag, mapped: false, is_me: false };
     return {
       label: profile.name || tag,
-      user_sub: profile.sub,
       raw_tag: tag,
       mapped: true,
       is_me: profile.sub === sub,
@@ -892,7 +891,6 @@ export class DemoBackend {
       arcade_slug: this.opts.slug,
       cab_id: cmd.cabID,
       type: cmd.type,
-      requested_by_sub: cmd.sub,
       status: ["pending", "running", "done"][stage],
       status_detail: details[stage],
       created_at: iso(cmd.createdAt),

@@ -63,16 +63,16 @@ function PrivacyPage() {
               <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">sub</code>) to
               keep your session signed in, track arcade access and permissions and arcade-level
               administration, and associate your private clips and optional YouTube upload jobs with
-              your session.
+              your account.
             </li>
             <li>
               <strong className="font-semibold text-ink">
                 Per-arcade self-chosen display name:
               </strong>{" "}
               When requesting access to an arcade, you choose any display name once per arcade
-              (1–40 characters). It is stored per arcade and shown only to that arcade&apos;s
-              administrators so they can approve or manage your access without seeing your Google
-              identity.
+              (1–40 characters). It is stored per arcade and shown to that arcade&apos;s
+              administrators (so they can approve and manage your access) and to players granted live
+              view at that arcade on the DVR timeline, without revealing your Google identity.
             </li>
             <li>
               <strong className="font-semibold text-ink">
@@ -95,6 +95,19 @@ function PrivacyPage() {
               we can link you to your video.
             </li>
           </ul>
+        </section>
+
+        <section className="space-y-2">
+          <h2 className="text-base font-semibold text-ink">
+            On-screen game tags and gameplay metadata
+          </h2>
+          <p>
+            While a cabinet is recording, its capture PC reads on-screen game tags, song titles,
+            charts, and scores — including for players who have not signed up for Stream Cab — to
+            annotate the rolling DVR timeline. These annotations are visible to that arcade&apos;s
+            administrators and players granted live view, and are kept only for the cabinet&apos;s
+            rolling live-view retention window (6 hours by default, up to 24 hours).
+          </p>
         </section>
 
         <section className="space-y-2">
@@ -193,7 +206,14 @@ function PrivacyPage() {
             arcade&apos;s admins (by default, 6 hours of rolling DVR footage and 24 hours for
             clips), and are streamed on demand
             through an encrypted outbound tunnel and a bounded temporary relay cache on the Stream
-            Cab server. Private clips are accessible only to the session that extracted them.
+            Cab server. Private clips are accessible only to your Stream Cab account (whether
+            extracted manually or saved automatically), while their video files remain stored on
+            that arcade&apos;s capture PC until they expire or are deleted.
+          </p>
+          <p>
+            Server HTTP request logs record client IP addresses, request paths, status codes, and
+            diagnostic error context (which may include opaque account identifiers), kept
+            temporarily for security and operations.
           </p>
           <p>
             Opaque account identifiers, invite codes, per-arcade display names and admin lists,

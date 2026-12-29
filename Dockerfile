@@ -8,7 +8,7 @@ RUN pnpm --dir web install --frozen-lockfile
 COPY web/ ./web/
 RUN pnpm --dir web run build
 
-FROM golang:1.26 AS build
+FROM golang:1.26.12 AS build
 WORKDIR /src
 
 COPY go.mod go.sum ./

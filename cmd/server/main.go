@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -145,15 +146,8 @@ func main() {
 		Addr:              ":" + port,
 		Handler:           logging.HTTPMiddleware(logger, srv),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
-
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		srv.CloseTunnels()
-		_ = httpSrv.Shutdown(shutdownCtx)
-	}()
 
 	logger.Info("Stream Cab server listening",
 		"version", version,
@@ -165,10 +159,46 @@ func main() {
 		"log_level", logLevel.String(),
 	)
 
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := serveWithShutdown(ctx, httpSrv, httpSrv.ListenAndServe, logger, 10*time.Second, srv.CloseTunnels); err != nil {
 		logger.Error("HTTP server failed", "err", err)
 		os.Exit(1)
 	}
+}
+
+func serveWithShutdown(
+	ctx context.Context,
+	httpSrv *http.Server,
+	serve func() error,
+	logger *slog.Logger,
+	timeout time.Duration,
+	afterShutdown func(),
+) error {
+	serveDone := make(chan struct{})
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			if err := httpSrv.Shutdown(shutdownCtx); err != nil && logger != nil {
+				logger.Warn("HTTP server shutdown did not complete cleanly", "err", err)
+			}
+			if afterShutdown != nil {
+				afterShutdown()
+			}
+		case <-serveDone:
+		}
+	}()
+
+	err := serve()
+	close(serveDone)
+	if errors.Is(err, http.ErrServerClosed) {
+		<-shutdownDone
+		return nil
+	}
+	<-shutdownDone
+	return err
 }
 
 func envOr(key, fallback string) string {

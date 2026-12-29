@@ -82,8 +82,15 @@ func TestAdminRestartCabQueuesOnceReusesPendingAndDeliversViaHeartbeat(t *testin
 	if cmd1.ID == "" || cmd1.Type != "restart" || cmd1.Status != cloudstore.CommandPending {
 		t.Fatalf("unexpected command: %+v", cmd1)
 	}
-	if cmd1.RequestedBySub != "sub-owner-a" {
-		t.Fatalf("RequestedBySub = %q, want sub-owner-a", cmd1.RequestedBySub)
+	if cmd1.RequestedBySub != "" {
+		t.Fatalf("HTTP command response leaked RequestedBySub = %q, want empty", cmd1.RequestedBySub)
+	}
+	storedCmd1, err := e.store.GetCommand(t.Context(), cmd1.ID)
+	if err != nil {
+		t.Fatalf("GetCommand: %v", err)
+	}
+	if storedCmd1.RequestedBySub != "sub-owner-a" {
+		t.Fatalf("stored RequestedBySub = %q, want sub-owner-a", storedCmd1.RequestedBySub)
 	}
 	ttl := cmd1.ExpiresAt.Sub(cmd1.CreatedAt)
 	if ttl < 44*time.Second || ttl > 46*time.Second {

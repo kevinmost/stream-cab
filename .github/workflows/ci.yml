@@ -31,6 +31,9 @@ jobs:
       - name: Test web UI
         run: pnpm --dir web run test
 
+      - name: Audit web dependencies
+        run: pnpm --dir web audit --audit-level=moderate
+
       - name: Build web UI
         run: pnpm --dir web run build
 
@@ -47,6 +50,9 @@ jobs:
 
       - name: Test
         run: go test -race -v ./...
+
+      - name: Check Go vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Verify server and Windows daemon builds
         env:

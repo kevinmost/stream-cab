@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -349,5 +350,59 @@ func TestHTTPMiddlewarePreservesFlusher(t *testing.T) {
 	handler.ServeHTTP(nf, httptest.NewRequest(http.MethodGet, "/stream", nil))
 	if sawFlusher {
 		t.Errorf("expected wrapped non-Flusher writer not to implement http.Flusher")
+	}
+}
+
+func TestHTTPMiddlewareCanceledRequests(t *testing.T) {
+	var buf bytes.Buffer
+	logger := NewCloudLogger(&buf, slog.LevelDebug)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/silent-cancel", func(w http.ResponseWriter, r *http.Request) {})
+	mux.HandleFunc("/err-cancel", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "aborted", http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/real-err", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+	handler := HTTPMiddleware(logger, mux)
+
+	cases := []struct {
+		name         string
+		path         string
+		cancelCtx    bool
+		wantSeverity string
+		wantStatus   int
+		wantCanceled bool
+	}{
+		{"silent cancel", "/silent-cancel", true, "DEBUG", 499, true},
+		{"500 after cancel", "/err-cancel", true, "DEBUG", http.StatusInternalServerError, true},
+		{"non-canceled 500", "/real-err", false, "ERROR", http.StatusInternalServerError, false},
+	}
+	for _, tc := range cases {
+		buf.Reset()
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		if tc.cancelCtx {
+			ctx, cancel := context.WithCancel(req.Context())
+			cancel()
+			req = req.WithContext(ctx)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		var entry map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &entry); err != nil {
+			t.Fatalf("%s: invalid JSON %q: %v", tc.name, buf.String(), err)
+		}
+		if entry["severity"] != tc.wantSeverity {
+			t.Errorf("%s: severity = %v, want %q", tc.name, entry["severity"], tc.wantSeverity)
+		}
+		if int(entry["status"].(float64)) != tc.wantStatus {
+			t.Errorf("%s: status = %v, want %d", tc.name, entry["status"], tc.wantStatus)
+		}
+		gotCanceled, _ := entry["client_canceled"].(bool)
+		if gotCanceled != tc.wantCanceled {
+			t.Errorf("%s: client_canceled = %v, want %v", tc.name, gotCanceled, tc.wantCanceled)
+		}
 	}
 }

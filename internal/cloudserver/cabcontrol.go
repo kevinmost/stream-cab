@@ -200,7 +200,7 @@ func (s *Server) handleAdminConfigureOBS(w http.ResponseWriter, r *http.Request)
 	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
 		s.cfg.Logger.Warn("TouchCabActivity failed for configure_obs", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"command": cmd})
+	writeJSON(w, http.StatusAccepted, map[string]any{"command": toCommandView(cmd)})
 }
 
 // --- Clip limits and deletion ---

@@ -186,7 +186,6 @@ export interface GameProfile {
 
 export interface DVRAnnotationPlayer {
   label: string;
-  user_sub?: string;
   raw_tag: string;
   mapped: boolean;
   is_me: boolean;
@@ -203,7 +202,6 @@ export interface DVRAnnotationItem {
 
 export interface DVRSongPlayer {
   label: string;
-  user_sub?: string;
   raw_tag?: string;
   side?: number;
   chart?: string;
@@ -382,7 +380,6 @@ export interface CommandStatus {
   id: string;
   cab_id: string;
   type: string;
-  requested_by_sub: string;
   status: CommandStatusValue;
   status_detail?: string;
   error_message?: string;

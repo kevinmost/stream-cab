@@ -450,13 +450,21 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 
 	// 7. split_now command + 15s rate limit (429 with Retry-After).
 	split1, _ := aliceCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/dvr/split", "application/json", nil)
+	splitRaw, _ := io.ReadAll(split1.Body)
+	_ = split1.Body.Close()
 	var splitOut struct {
 		Command cloudstore.Command `json:"command"`
 	}
-	_ = json.NewDecoder(split1.Body).Decode(&splitOut)
-	_ = split1.Body.Close()
-	if split1.StatusCode != http.StatusAccepted || splitOut.Command.Type != "split_now" || splitOut.Command.RequestedBySub != "sub-alice" {
-		t.Fatalf("split1 unexpected: %d %+v", split1.StatusCode, splitOut)
+	_ = json.Unmarshal(splitRaw, &splitOut)
+	if split1.StatusCode != http.StatusAccepted || splitOut.Command.Type != "split_now" || splitOut.Command.RequestedBySub != "" {
+		t.Fatalf("split1 unexpected: %d %s", split1.StatusCode, string(splitRaw))
+	}
+	if strings.Contains(string(splitRaw), "requested_by_sub") {
+		t.Fatalf("split1 leaked requested_by_sub: %s", string(splitRaw))
+	}
+	storedSplit, err := st.GetCommand(context.Background(), splitOut.Command.ID)
+	if err != nil || storedSplit.RequestedBySub != "sub-alice" {
+		t.Fatalf("stored split command unexpected: %+v err=%v", storedSplit, err)
 	}
 	split2, _ := bobCl.Post(ts.URL+"/api/arcades/club-arcade/cabs/club-cab-1/dvr/split", "application/json", nil)
 	var split2Body map[string]any
@@ -473,9 +481,13 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 		t.Fatalf("stranger GET command = %d, want 403", stCmd.StatusCode)
 	}
 	alCmd, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/commands/" + splitOut.Command.ID)
+	alCmdRaw, _ := io.ReadAll(alCmd.Body)
 	_ = alCmd.Body.Close()
 	if alCmd.StatusCode != http.StatusOK {
 		t.Fatalf("alice GET command = %d, want 200", alCmd.StatusCode)
+	}
+	if strings.Contains(string(alCmdRaw), "requested_by_sub") || strings.Contains(string(alCmdRaw), "sub-alice") {
+		t.Fatalf("GET command leaked requester sub: %s", string(alCmdRaw))
 	}
 	cmdRun := daemonDo(http.MethodPost, "/daemon/v1/commands/"+splitOut.Command.ID+"/result", bytes.NewBufferString(`{"status":"running"}`), "application/json")
 	_ = cmdRun.Body.Close()
@@ -2315,5 +2327,79 @@ func TestClipAndUploadTitleValidation(t *testing.T) {
 		}); code != tc.want {
 			t.Fatalf("upload clip %s: status = %d, want %d", tc.name, code, tc.want)
 		}
+	}
+}
+
+func TestTimelineOmitsPlayerUserSub(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1111", true, now.Add(-1*time.Hour))
+	env.approvePlayer(t, "sub-bob", "Bob", "BOB#2222", true, now.Add(-1*time.Hour))
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, LiveView: true})
+
+	env.postTimeline(t,
+		[]cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-10 * time.Minute), EndTime: now}},
+		[]cloudstore.DVRAnnotation{
+			{StartTime: now.Add(-5 * time.Minute), EndTime: now.Add(-3 * time.Minute), Side: 1, RawTags: []string{"ALICE#1111"}},
+			{StartTime: now.Add(-5 * time.Minute), EndTime: now.Add(-3 * time.Minute), Side: 2, RawTags: []string{"BOB#2222"}},
+		},
+		[]cloudstore.DVRSongAnnotation{{
+			StartTime: now.Add(-5 * time.Minute),
+			EndTime:   now.Add(-3 * time.Minute),
+			Title:     "Privacy Check",
+			Players: []cloudstore.DVRSongPlayer{
+				{RawTag: "ALICE#1111", Side: 1, Chart: "S18", Score: 950000},
+				{RawTag: "BOB#2222", Side: 2, Chart: "S19", Score: 940000},
+			},
+		}},
+	)
+
+	resp, err := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/cabs/" + env.cab.ID + "/dvr/timeline")
+	if err != nil {
+		t.Fatalf("GET timeline: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET timeline status = %d: %s", resp.StatusCode, string(raw))
+	}
+	body := string(raw)
+	for _, forbidden := range []string{"user_sub", "sub-alice", "sub-bob"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("timeline response leaked %q: %s", forbidden, body)
+		}
+	}
+	if !strings.Contains(body, `"is_me":true`) || !strings.Contains(body, `"is_me":false`) {
+		t.Fatalf("expected is_me flags in timeline response: %s", body)
+	}
+}
+
+type cancelingTimelineStore struct {
+	cloudstore.Store
+}
+
+func (s cancelingTimelineStore) GetCabTimeline(ctx context.Context, cabID string) (cloudstore.CabTimeline, error) {
+	return cloudstore.CabTimeline{}, context.Canceled
+}
+
+func TestTimelineCanceledRequestDoesNotLogError(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	env.approvePlayer(t, "sub-alice", "Alice", "", false, time.Time{})
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, LiveView: true})
+	var logBuf bytes.Buffer
+	env.srv.cfg.Logger = slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	env.srv.store = cancelingTimelineStore{Store: env.store}
+
+	resp, err := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/cabs/" + env.cab.ID + "/dvr/timeline")
+	if err != nil {
+		t.Fatalf("GET timeline: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusInternalServerError {
+		t.Fatalf("canceled timeline request returned 500, want non-500")
+	}
+	if strings.Contains(logBuf.String(), `"level":"ERROR"`) {
+		t.Fatalf("canceled timeline request logged ERROR: %s", logBuf.String())
 	}
 }

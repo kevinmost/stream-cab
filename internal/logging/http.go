@@ -2,6 +2,8 @@ package logging
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -58,11 +60,28 @@ func HTTPMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 
 		next.ServeHTTP(wrapped, r)
 
-		level := requestLogLevel(r.URL.Path, rw.status)
+		status := rw.status
+		canceled := errors.Is(r.Context().Err(), context.Canceled)
+		if canceled && !rw.wroteHeader {
+			status = 499
+		}
+		if canceled && (status >= 500 || status == 499) {
+			logger.DebugContext(r.Context(), "HTTP request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", status,
+				"bytes", rw.bytes,
+				"duration_ms", time.Since(start).Milliseconds(),
+				"client_ip", clientIP,
+				"client_canceled", true,
+			)
+			return
+		}
+		level := requestLogLevel(r.URL.Path, status)
 		logger.Log(r.Context(), level, "HTTP request",
 			"method", r.Method,
 			"path", r.URL.Path,
-			"status", rw.status,
+			"status", status,
 			"bytes", rw.bytes,
 			"duration_ms", time.Since(start).Milliseconds(),
 			"client_ip", clientIP,

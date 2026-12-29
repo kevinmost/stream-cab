@@ -95,6 +95,11 @@ type cachedTimeline struct {
 	expiresAt time.Time
 }
 
+type keyedMutexEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Server is the single multi-tenant control plane & web UI for Stream Cab.
 type Server struct {
 	store       cloudstore.Store
@@ -115,12 +120,15 @@ type Server struct {
 	cachedLatestTime time.Time
 	cachedLatestTTL  time.Duration
 
-	autoSaveStampMu sync.Mutex
-	autoSaveStamped map[string]bool
+	autoSaveStampMu   sync.Mutex
+	autoSaveStamped   map[string]bool
+	autoSaveClaimedMu sync.Mutex
+	autoSaveClaimed   map[string]time.Time
 
-	clipLimitMu   sync.Mutex // held from counting a player's clips to saving a new one
-	clipDeletesMu sync.Mutex
-	clipDeletes   map[string][]string // by cab
+	clipLimitMu    sync.Mutex // guards clipLimitLocks
+	clipLimitLocks map[string]*keyedMutexEntry
+	clipDeletesMu  sync.Mutex
+	clipDeletes    map[string][]string // by cab
 
 	demo atomic.Pointer[demo.Bundle] // nil until the public demo's footage is ready
 }
@@ -193,10 +201,42 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 		timelineGen:     make(map[string]uint64),
 		timelineTTL:     timelineCacheTTL,
 		autoSaveStamped: make(map[string]bool),
+		autoSaveClaimed: make(map[string]time.Time),
+		clipLimitLocks:  make(map[string]*keyedMutexEntry),
 		clipDeletes:     make(map[string][]string),
 	}
 	s.registerRoutes()
 	return s
+}
+
+func (s *Server) lockPlayerClipLimit(cabID, userSub string) func() {
+	key := cabID + "\x00" + userSub
+	s.clipLimitMu.Lock()
+	if s.clipLimitLocks == nil {
+		s.clipLimitLocks = make(map[string]*keyedMutexEntry)
+	}
+	ent := s.clipLimitLocks[key]
+	if ent == nil {
+		ent = &keyedMutexEntry{}
+		s.clipLimitLocks[key] = ent
+	}
+	ent.refs++
+	s.clipLimitMu.Unlock()
+
+	ent.mu.Lock()
+	return func() {
+		ent.mu.Unlock()
+		s.clipLimitMu.Lock()
+		ent.refs--
+		if ent.refs == 0 {
+			delete(s.clipLimitLocks, key)
+		}
+		s.clipLimitMu.Unlock()
+	}
+}
+
+func isRequestCanceled(r *http.Request, err error) bool {
+	return errors.Is(r.Context().Err(), context.Canceled) || errors.Is(err, context.Canceled)
 }
 
 func inviteCodePrefix(kind cloudstore.InviteKind) string {
@@ -1771,11 +1811,10 @@ type cabView struct {
 }
 
 type dvrAnnotationPlayerView struct {
-	Label   string `json:"label"`
-	UserSub string `json:"user_sub,omitempty"`
-	RawTag  string `json:"raw_tag"`
-	Mapped  bool   `json:"mapped"`
-	IsMe    bool   `json:"is_me"`
+	Label  string `json:"label"`
+	RawTag string `json:"raw_tag"`
+	Mapped bool   `json:"mapped"`
+	IsMe   bool   `json:"is_me"`
 }
 
 type dvrAnnotationView struct {
@@ -1788,16 +1827,15 @@ type dvrAnnotationView struct {
 }
 
 type dvrSongPlayerView struct {
-	Label   string `json:"label"`
-	UserSub string `json:"user_sub,omitempty"`
-	RawTag  string `json:"raw_tag,omitempty"`
-	Side    int    `json:"side,omitempty"`
-	Chart   string `json:"chart,omitempty"`
-	Score   int    `json:"score,omitempty"`
-	Result  string `json:"result,omitempty"`
-	Plate   string `json:"plate,omitempty"`
-	Mapped  bool   `json:"mapped"`
-	IsMe    bool   `json:"is_me"`
+	Label  string `json:"label"`
+	RawTag string `json:"raw_tag,omitempty"`
+	Side   int    `json:"side,omitempty"`
+	Chart  string `json:"chart,omitempty"`
+	Score  int    `json:"score,omitempty"`
+	Result string `json:"result,omitempty"`
+	Plate  string `json:"plate,omitempty"`
+	Mapped bool   `json:"mapped"`
+	IsMe   bool   `json:"is_me"`
 }
 
 type dvrSongView struct {
@@ -1820,6 +1858,36 @@ type clipView struct {
 	VideoURL     string `json:"video_url,omitempty"`
 	DownloadURL  string `json:"download_url,omitempty"`
 	ThumbnailURL string `json:"thumbnail_url,omitempty"`
+}
+
+type commandView struct {
+	ID           string                   `json:"id"`
+	ArcadeSlug   string                   `json:"arcade_slug"`
+	CabID        string                   `json:"cab_id"`
+	Type         string                   `json:"type"`
+	Status       cloudstore.CommandStatus `json:"status"`
+	StatusDetail string                   `json:"status_detail,omitempty"`
+	ErrorMessage string                   `json:"error_message,omitempty"`
+	ResultJSON   string                   `json:"result_json,omitempty"`
+	CreatedAt    time.Time                `json:"created_at"`
+	UpdatedAt    time.Time                `json:"updated_at"`
+	ExpiresAt    time.Time                `json:"expires_at"`
+}
+
+func toCommandView(c cloudstore.Command) commandView {
+	return commandView{
+		ID:           c.ID,
+		ArcadeSlug:   c.ArcadeSlug,
+		CabID:        c.CabID,
+		Type:         c.Type,
+		Status:       c.Status,
+		StatusDetail: c.StatusDetail,
+		ErrorMessage: c.ErrorMessage,
+		ResultJSON:   c.ResultJSON,
+		CreatedAt:    c.CreatedAt,
+		UpdatedAt:    c.UpdatedAt,
+		ExpiresAt:    c.ExpiresAt,
+	}
 }
 
 func toCabView(c cloudstore.Cab, now time.Time) cabView {
@@ -1856,6 +1924,9 @@ func (s *Server) loadArcade(w http.ResponseWriter, r *http.Request) (cloudstore.
 		return cloudstore.Arcade{}, false
 	}
 	if err != nil {
+		if isRequestCanceled(r, err) {
+			return cloudstore.Arcade{}, false
+		}
 		s.cfg.Logger.Error("GetArcade failed", "slug", slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load arcade."})
 		return cloudstore.Arcade{}, false
@@ -1909,6 +1980,9 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 
 	cabs, err := s.store.ListCabsByArcade(r.Context(), arcade.Slug)
 	if err != nil {
+		if isRequestCanceled(r, err) {
+			return
+		}
 		s.cfg.Logger.Error("ListCabsByArcade failed", "arcade", arcade.Slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cabs."})
 		return
@@ -1923,6 +1997,9 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 
 	rawClips, err := s.store.ListClipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, allClipsLimit)
 	if err != nil {
+		if isRequestCanceled(r, err) {
+			return
+		}
 		s.cfg.Logger.Error("ListClipsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
 		rawClips = nil
 	}
@@ -1943,6 +2020,9 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 
 	userJobs, err := s.store.ListJobsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 100)
 	if err != nil {
+		if isRequestCanceled(r, err) {
+			return
+		}
 		s.cfg.Logger.Error("ListJobsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
 		userJobs = nil
 	}
@@ -2000,6 +2080,7 @@ type cabAuthResult struct {
 	cab        cloudstore.Cab
 	statusCode int
 	errMsg     string
+	canceled   bool
 }
 
 // authorizeLiveView guards everything that shows or uses a cab's recording.
@@ -2017,6 +2098,9 @@ func (s *Server) authorizeLiveView(r *http.Request) cabAuthResult {
 		return cabAuthResult{statusCode: http.StatusNotFound, errMsg: "Arcade not found."}
 	}
 	if err != nil {
+		if isRequestCanceled(r, err) {
+			return cabAuthResult{canceled: true}
+		}
 		s.cfg.Logger.Error("GetArcade failed during cab authorization", "arcade", slug, "err", err)
 		return cabAuthResult{statusCode: http.StatusInternalServerError, errMsg: "Failed to load arcade."}
 	}
@@ -2027,6 +2111,9 @@ func (s *Server) authorizeLiveView(r *http.Request) cabAuthResult {
 		return cabAuthResult{statusCode: http.StatusNotFound, errMsg: "Cab not found."}
 	}
 	if err != nil {
+		if isRequestCanceled(r, err) {
+			return cabAuthResult{canceled: true}
+		}
 		s.cfg.Logger.Error("GetCab failed during cab authorization", "arcade", arcade.Slug, "cab_id", cabID, "err", err)
 		return cabAuthResult{statusCode: http.StatusInternalServerError, errMsg: "Failed to load cab."}
 	}
@@ -2182,17 +2269,23 @@ func (s *Server) handleArcadeJoin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 	authRes := s.authorizeLiveView(r)
+	if authRes.canceled {
+		return
+	}
 	if authRes.statusCode != http.StatusOK {
 		writeJSON(w, authRes.statusCode, map[string]any{"error": authRes.errMsg})
 		return
 	}
 	now := time.Now().UTC()
-	if err := s.store.TouchCabActivity(r.Context(), authRes.cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+	if err := s.store.TouchCabActivity(r.Context(), authRes.cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil && !isRequestCanceled(r, err) {
 		s.cfg.Logger.Warn("TouchCabActivity failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
 	}
 
 	tl, err := s.store.GetCabTimeline(r.Context(), authRes.cab.ID)
 	if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
+		if isRequestCanceled(r, err) {
+			return
+		}
 		s.cfg.Logger.Error("GetCabTimeline failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load DVR timeline."})
 		return
@@ -2280,7 +2373,6 @@ func resolveTimelineAnnotations(ctx context.Context, store cloudstore.Store, arc
 						name = normTag
 					}
 					pv.Label = name
-					pv.UserSub = p.UserSub
 					pv.Mapped = true
 					pv.IsMe = p.UserSub == viewerSub
 					break
@@ -2328,7 +2420,6 @@ func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlu
 							name = normTag
 						}
 						pv.Label = name
-						pv.UserSub = p.UserSub
 						pv.Mapped = true
 						pv.IsMe = p.UserSub == viewerSub
 						break
@@ -2406,6 +2497,9 @@ func (s *Server) invalidateCabTimelineCache(cabID string) {
 
 func (s *Server) handleDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
 	authRes := s.authorizeLiveView(r)
+	if authRes.canceled {
+		return
+	}
 	if authRes.statusCode != http.StatusOK {
 		http.Error(w, authRes.errMsg, authRes.statusCode)
 		return
@@ -2436,12 +2530,15 @@ func (s *Server) handleDVRChunkSprite(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDVRHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 	authRes := s.authorizeLiveView(r)
+	if authRes.canceled {
+		return
+	}
 	if authRes.statusCode != http.StatusOK {
 		http.Error(w, authRes.errMsg, authRes.statusCode)
 		return
 	}
 	now := time.Now().UTC()
-	if err := s.store.TouchCabActivity(r.Context(), authRes.cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+	if err := s.store.TouchCabActivity(r.Context(), authRes.cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil && !isRequestCanceled(r, err) {
 		s.cfg.Logger.Warn("TouchCabActivity failed for HLS playlist", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
 	}
 
@@ -2548,6 +2645,9 @@ func hlsFileAllowed(gens []cloudstore.HLSGeneration, name string) (contentType s
 
 func (s *Server) handleDVRHLSFile(w http.ResponseWriter, r *http.Request) {
 	authRes := s.authorizeLiveView(r)
+	if authRes.canceled {
+		return
+	}
 	if authRes.statusCode != http.StatusOK {
 		http.Error(w, authRes.errMsg, authRes.statusCode)
 		return
@@ -2568,6 +2668,9 @@ func (s *Server) handleDVRHLSFile(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDVRSplit(w http.ResponseWriter, r *http.Request) {
 	authRes := s.authorizeLiveView(r)
+	if authRes.canceled {
+		return
+	}
 	if authRes.statusCode != http.StatusOK {
 		writeJSON(w, authRes.statusCode, map[string]any{"error": authRes.errMsg})
 		return
@@ -2620,10 +2723,10 @@ func (s *Server) handleDVRSplit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue split command."})
 		return
 	}
-	if err := s.store.TouchCabActivity(r.Context(), authRes.cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+	if err := s.store.TouchCabActivity(r.Context(), authRes.cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil && !isRequestCanceled(r, err) {
 		s.cfg.Logger.Warn("TouchCabActivity failed after split_now", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "cmd_id", cmd.ID, "err", err)
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"command": cmd})
+	writeJSON(w, http.StatusAccepted, map[string]any{"command": toCommandView(cmd)})
 }
 
 func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
@@ -2643,6 +2746,9 @@ func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		if isRequestCanceled(r, err) {
+			return
+		}
 		s.cfg.Logger.Error("GetCommand failed", "arcade", arcade.Slug, "cmd_id", cmdID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load command."})
 		return
@@ -2653,6 +2759,9 @@ func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		if isRequestCanceled(r, err) {
+			return
+		}
 		s.cfg.Logger.Error("GetCab failed in handleGetCommand", "arcade", arcade.Slug, "cab_id", cmd.CabID, "cmd_id", cmd.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cab."})
 		return
@@ -2661,7 +2770,7 @@ func (s *Server) handleGetCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "You do not have access to this command."})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"command": cmd})
+	writeJSON(w, http.StatusOK, map[string]any{"command": toCommandView(cmd)})
 }
 
 func (s *Server) arcadeLocation(a cloudstore.Arcade) *time.Location {
@@ -2704,6 +2813,9 @@ func validateClipTitle(raw string) (string, error) {
 
 func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 	authRes := s.authorizeLiveView(r)
+	if authRes.canceled {
+		return
+	}
 	if authRes.statusCode != http.StatusOK {
 		writeJSON(w, authRes.statusCode, map[string]any{"error": authRes.errMsg})
 		return
@@ -2754,8 +2866,8 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.clipLimitMu.Lock()
-	defer s.clipLimitMu.Unlock()
+	unlock := s.lockPlayerClipLimit(authRes.cab.ID, authRes.user.GoogleSub)
+	defer unlock()
 	shelf, err := s.loadClipShelf(r.Context(), authRes.user.GoogleSub, authRes.cab, now)
 	if err != nil {
 		s.cfg.Logger.Error("Counting clips failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
@@ -3234,6 +3346,9 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 
 	cabs, err := s.store.ListCabsByArcade(r.Context(), arcade.Slug)
 	if err != nil {
+		if isRequestCanceled(r, err) {
+			return
+		}
 		s.cfg.Logger.Error("ListCabsByArcade failed in admin overview", "arcade", arcade.Slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load cabs."})
 		return
@@ -3242,6 +3357,9 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	_ = s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, true)
 	profiles, err := s.store.ListArcadeProfiles(r.Context(), arcade.Slug)
 	if err != nil {
+		if isRequestCanceled(r, err) {
+			return
+		}
 		s.cfg.Logger.Error("ListArcadeProfiles failed in admin overview", "arcade", arcade.Slug, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load players."})
 		return
@@ -3252,7 +3370,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	adminCabs := make([]adminCabView, 0)
 	unmappedByKey := map[string]adminUnmappedTagView{}
 	for _, c := range cabs {
-		if err := s.store.TouchCabActivity(r.Context(), c.ID, activeUntil); err != nil {
+		if err := s.store.TouchCabActivity(r.Context(), c.ID, activeUntil); err != nil && !isRequestCanceled(r, err) {
 			s.cfg.Logger.Warn("TouchCabActivity failed in admin overview", "arcade", arcade.Slug, "cab_id", c.ID, "err", err)
 		}
 		if c.GameType != "" {
@@ -3760,10 +3878,10 @@ func (s *Server) handleAdminTestCabDetection(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue detection test."})
 		return
 	}
-	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil && !isRequestCanceled(r, err) {
 		s.cfg.Logger.Warn("TouchCabActivity failed for test_detection", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"command": cmd})
+	writeJSON(w, http.StatusAccepted, map[string]any{"command": toCommandView(cmd)})
 }
 
 func (s *Server) handleAdminRestartCab(w http.ResponseWriter, r *http.Request) {
@@ -3791,10 +3909,10 @@ func (s *Server) handleAdminRestartCab(w http.ResponseWriter, r *http.Request) {
 				"cmd_id", existing.ID,
 				"requested_by_sub", u.GoogleSub,
 			)
-			if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+			if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil && !isRequestCanceled(r, err) {
 				s.cfg.Logger.Warn("TouchCabActivity failed for restart", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 			}
-			writeJSON(w, http.StatusAccepted, map[string]any{"command": existing})
+			writeJSON(w, http.StatusAccepted, map[string]any{"command": toCommandView(existing)})
 			return
 		}
 	}
@@ -3821,10 +3939,10 @@ func (s *Server) handleAdminRestartCab(w http.ResponseWriter, r *http.Request) {
 		"cmd_id", cmd.ID,
 		"requested_by_sub", u.GoogleSub,
 	)
-	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil && !isRequestCanceled(r, err) {
 		s.cfg.Logger.Warn("TouchCabActivity failed for restart", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"command": cmd})
+	writeJSON(w, http.StatusAccepted, map[string]any{"command": toCommandView(cmd)})
 }
 
 func (s *Server) handleAdminSetGameTag(w http.ResponseWriter, r *http.Request) {
@@ -4391,6 +4509,9 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		UpdatedAt:                time.Now().UTC(),
 	}
 	if err := s.store.UpsertCabTimeline(r.Context(), tl); err != nil {
+		if isRequestCanceled(r, err) {
+			return
+		}
 		s.cfg.Logger.Error("UpsertCabTimeline failed", "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save DVR timeline."})
 		return

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -857,4 +858,196 @@ func TestFormatAutoSaveClipTitle(t *testing.T) {
 			t.Errorf("got %q, want %q", got, tc.want)
 		}
 	}
+}
+
+type countingClaimStore struct {
+	cloudstore.Store
+	claimCalls atomic.Int64
+	onList     func(userSub, arcadeSlug string)
+}
+
+func (s *countingClaimStore) RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error) {
+	s.claimCalls.Add(1)
+	return s.Store.RecordAutoSaveClaim(ctx, claimID, expiresAt)
+}
+
+func (s *countingClaimStore) ListClipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]cloudstore.Clip, error) {
+	if s.onList != nil {
+		s.onList(userSub, arcadeSlug)
+	}
+	return s.Store.ListClipsByUserAndArcade(ctx, userSub, arcadeSlug, limit)
+}
+
+func TestAutoSaveSkipsAlreadyClaimedSongsInMemoryAndAfterRestart(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	cs := &countingClaimStore{Store: env.store}
+	env.srv.store = cs
+
+	now := time.Now().UTC().Truncate(time.Second)
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", true, now.Add(-20*time.Minute))
+	chunks := []cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-10 * time.Minute), EndTime: now}}
+	songs := []cloudstore.DVRSongAnnotation{{
+		StartTime: now.Add(-5 * time.Minute),
+		EndTime:   now.Add(-3 * time.Minute),
+		Title:     "Cached Song",
+		Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S18", Score: 950000}},
+	}}
+
+	env.postTimeline(t, chunks, nil, songs)
+	if got := cs.claimCalls.Load(); got != 1 {
+		t.Fatalf("after 1st post, claimCalls = %d, want 1", got)
+	}
+	env.postTimeline(t, chunks, nil, songs)
+	env.postTimeline(t, chunks, nil, songs)
+	if got := cs.claimCalls.Load(); got != 1 {
+		t.Fatalf("after repeated posts, claimCalls = %d, want 1", got)
+	}
+
+	// Simulate server restart: fresh Server on same store hits claim store once, then caches !claimed.
+	restarted := New(cs, env.srv.google, env.srv.cfg)
+	ts2 := httptest.NewServer(restarted)
+	t.Cleanup(ts2.Close)
+	env2 := *env
+	env2.srv = restarted
+	env2.ts = ts2
+
+	env2.postTimeline(t, chunks, nil, songs)
+	if got := cs.claimCalls.Load(); got != 2 {
+		t.Fatalf("after 1st post post-restart, claimCalls = %d, want 2", got)
+	}
+	env2.postTimeline(t, chunks, nil, songs)
+	if got := cs.claimCalls.Load(); got != 2 {
+		t.Fatalf("after 2nd post post-restart, claimCalls = %d, want 2", got)
+	}
+}
+
+func TestAutoSaveRetriesWhenFullManualShelfFreesSlot(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", true, now.Add(-20*time.Minute))
+	maxTwo := 2
+	if err := env.store.UpdateCabSettings(ctx, env.cab.ID, cloudstore.CabSettings{MaxClipsPerUser: &maxTwo}); err != nil {
+		t.Fatalf("UpdateCabSettings: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := env.store.CreateClip(ctx, cloudstore.Clip{
+			ID: fmt.Sprintf("manual-%d", i), ArcadeSlug: env.arcade.Slug, CabID: env.cab.ID, UserSub: "sub-alice",
+			Title: "Manual", Status: cloudstore.ClipStatusReady, AutoSaved: false,
+			CreatedAt: now.Add(-time.Duration(i+1) * time.Minute), ExpiresAt: now.Add(24 * time.Hour),
+		}); err != nil {
+			t.Fatalf("seed manual clip %d: %v", i, err)
+		}
+	}
+
+	chunks := []cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-15 * time.Minute), EndTime: now}}
+	songs := []cloudstore.DVRSongAnnotation{{
+		StartTime: now.Add(-6 * time.Minute),
+		EndTime:   now.Add(-4 * time.Minute),
+		Title:     "Retry Me",
+		Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S19", Score: 920000}},
+	}}
+
+	env.postTimeline(t, chunks, nil, songs)
+	clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10)
+	if len(clips) != 2 {
+		t.Fatalf("expected 0 auto-saved clips when full of manual clips, got %d", len(clips))
+	}
+
+	if err := env.store.DeleteClip(ctx, "manual-0"); err != nil {
+		t.Fatalf("DeleteClip: %v", err)
+	}
+	env.postTimeline(t, chunks, nil, songs)
+	clips, _ = env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10)
+	foundAuto := false
+	for _, cl := range clips {
+		if cl.AutoSaved && strings.Contains(cl.Title, "Retry Me") {
+			foundAuto = true
+		}
+	}
+	if !foundAuto {
+		t.Fatalf("expected song to be auto-saved after freeing a manual clip slot, got %+v", clips)
+	}
+}
+
+func TestAutoSavePerPlayerLockDoesNotBlockOtherPlayers(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", true, now.Add(-20*time.Minute))
+	bobCl, _ := loginClient(t, env.ts.URL, "bob", "return_to=/a/club-piu")
+	env.approvePlayer(t, "sub-bob", "Bob", "", false, time.Time{})
+	setAccess(t, env.store, env.arcade.Slug, "sub-bob", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, LiveView: true})
+
+	aliceEntered := make(chan struct{})
+	releaseAlice := make(chan struct{})
+	cs := &countingClaimStore{
+		Store: env.store,
+		onList: func(userSub, _ string) {
+			if userSub == "sub-alice" {
+				select {
+				case <-aliceEntered:
+				default:
+					close(aliceEntered)
+				}
+				<-releaseAlice
+			}
+		},
+	}
+	env.srv.store = cs
+
+	tl := cloudstore.CabTimeline{
+		CabID:      env.cab.ID,
+		ArcadeSlug: env.arcade.Slug,
+		Chunks:     []cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-15 * time.Minute), EndTime: now}},
+		Songs: []cloudstore.DVRSongAnnotation{{
+			StartTime: now.Add(-6 * time.Minute),
+			EndTime:   now.Add(-4 * time.Minute),
+			Title:     "Blocking Song",
+			Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S18", Score: 900000}},
+		}},
+	}
+	autoDone := make(chan struct{})
+	go func() {
+		defer close(autoDone)
+		env.srv.processAutoSaveSongs(ctx, env.cab, tl, now)
+	}()
+
+	select {
+	case <-aliceEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Alice auto-save to enter loadClipShelf")
+	}
+
+	bobBody, _ := json.Marshal(map[string]any{
+		"start_time": now.Add(-2 * time.Minute).Format(time.RFC3339),
+		"end_time":   now.Add(-1 * time.Minute).Format(time.RFC3339),
+		"title":      "Bob Manual",
+	})
+	bobDone := make(chan int, 1)
+	go func() {
+		resp, err := bobCl.Post(env.ts.URL+"/api/arcades/"+env.arcade.Slug+"/cabs/"+env.cab.ID+"/clips", "application/json", bytes.NewReader(bobBody))
+		if err != nil {
+			bobDone <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		bobDone <- resp.StatusCode
+	}()
+
+	select {
+	case status := <-bobDone:
+		if status != http.StatusAccepted {
+			t.Fatalf("Bob create clip status = %d, want 202", status)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseAlice)
+		<-autoDone
+		t.Fatal("Bob manual clip creation blocked behind Alice auto-save")
+	}
+
+	close(releaseAlice)
+	<-autoDone
 }
