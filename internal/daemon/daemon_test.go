@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -122,19 +124,116 @@ func writeFakeChunk(t *testing.T, dvrDir, name string, data []byte, modTime time
 	return p
 }
 
+var (
+	fakeFFmpegOnce sync.Once
+	fakeFFmpegBin  []byte
+	fakeFFmpegErr  error
+)
+
+func buildFakeFFmpegBinary(t *testing.T) []byte {
+	t.Helper()
+	fakeFFmpegOnce.Do(func() {
+		tmpDir, err := os.MkdirTemp("", "stream-cab-fake-ffmpeg-*")
+		if err != nil {
+			fakeFFmpegErr = fmt.Errorf("create temp dir: %w", err)
+			return
+		}
+		defer os.RemoveAll(tmpDir)
+
+		if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module fakeffmpeg\n\ngo 1.21\n"), 0o644); err != nil {
+			fakeFFmpegErr = fmt.Errorf("write go.mod: %w", err)
+			return
+		}
+		src := `package main
+
+import (
+	"os"
+	"strings"
+)
+
+func main() {
+	exe, err := os.Executable()
+	if err != nil {
+		os.Exit(2)
+	}
+	if markerRef, err := os.ReadFile(exe + ".marker"); err == nil {
+		target := strings.TrimSpace(string(markerRef))
+		if f, err := os.OpenFile(target, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+			_, _ = f.WriteString("x\n")
+			_ = f.Close()
+		}
+		os.Exit(1)
+	}
+	if len(os.Args) < 2 {
+		os.Exit(2)
+	}
+	payload, err := os.ReadFile(exe + ".payload")
+	if err != nil {
+		os.Exit(2)
+	}
+	if err := os.WriteFile(os.Args[len(os.Args)-1], payload, 0o644); err != nil {
+		os.Exit(2)
+	}
+}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte(src), 0o644); err != nil {
+			fakeFFmpegErr = fmt.Errorf("write main.go: %w", err)
+			return
+		}
+		outName := "fake-ffmpeg"
+		if runtime.GOOS == "windows" {
+			outName += ".exe"
+		}
+		outBin := filepath.Join(tmpDir, outName)
+		cmd := exec.Command("go", "build", "-o", outBin, ".")
+		cmd.Dir = tmpDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			fakeFFmpegErr = fmt.Errorf("build fake ffmpeg: %w\n%s", err, string(out))
+			return
+		}
+		bin, err := os.ReadFile(outBin)
+		if err != nil {
+			fakeFFmpegErr = fmt.Errorf("read fake ffmpeg binary: %w", err)
+			return
+		}
+		fakeFFmpegBin = bin
+	})
+	if fakeFFmpegErr != nil {
+		t.Fatalf("%v", fakeFFmpegErr)
+	}
+	return fakeFFmpegBin
+}
+
+func writeFakeFFmpegBinary(t *testing.T, dir, baseName string) string {
+	t.Helper()
+	name := baseName
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	exePath := filepath.Join(dir, name)
+	if err := os.WriteFile(exePath, buildFakeFFmpegBinary(t), 0o755); err != nil {
+		t.Fatalf("write fake ffmpeg binary: %v", err)
+	}
+	return exePath
+}
+
 func writeFakeFFmpeg(t *testing.T, payload []byte) string {
 	t.Helper()
 	dir := t.TempDir()
-	srcPath := filepath.Join(dir, "clip-payload.mp4")
-	if err := os.WriteFile(srcPath, payload, 0o644); err != nil {
+	exePath := writeFakeFFmpegBinary(t, dir, "fake-ffmpeg")
+	if err := os.WriteFile(exePath+".payload", payload, 0o644); err != nil {
 		t.Fatalf("write payload: %v", err)
 	}
-	scriptPath := filepath.Join(dir, "fake-ffmpeg.sh")
-	script := fmt.Sprintf("#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\ncp %q \"$out\"\n", srcPath)
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake ffmpeg: %v", err)
+	return exePath
+}
+
+func writeFailingMarkerFFmpeg(t *testing.T, dir, markerPath string) string {
+	t.Helper()
+	exePath := writeFakeFFmpegBinary(t, dir, "fail-ffmpeg")
+	if err := os.WriteFile(exePath+".marker", []byte(markerPath), 0o644); err != nil {
+		t.Fatalf("write marker ref: %v", err)
 	}
-	return scriptPath
+	return exePath
 }
 
 func TestDefaultUploadHTTPClientHasNoTimeout(t *testing.T) {
@@ -667,11 +766,7 @@ func TestPollOnceStoresLowBitratePreview(t *testing.T) {
 func TestIdleViewersSkipsLivePreviewRefreshAndThrottles(t *testing.T) {
 	dir := t.TempDir()
 	markerPath := filepath.Join(dir, "ffmpeg-calls")
-	fakeFFmpeg := filepath.Join(dir, "mark-ffmpeg.sh")
-	script := fmt.Sprintf("#!/bin/sh\necho x >> %q\nexit 1\n", markerPath)
-	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake ffmpeg: %v", err)
-	}
+	fakeFFmpeg := writeFailingMarkerFFmpeg(t, dir, markerPath)
 	dvr, dvrDir, _, _ := newTestDVR(t, fakeFFmpeg)
 	activePath := writeFakeChunk(t, dvrDir, "2026-12-28 12-00-00.mkv", make([]byte, 32<<10), time.Now().Add(-30*time.Second))
 
@@ -1784,11 +1879,7 @@ func TestSyncDVRDecoupledFromBackfillAndThumbs(t *testing.T) {
 	// Fake ffmpeg that records invocations and always exits 1.
 	dir := t.TempDir()
 	markerPath := filepath.Join(dir, "ffmpeg-calls")
-	fakeFFmpeg := filepath.Join(dir, "fail-ffmpeg.sh")
-	script := fmt.Sprintf("#!/bin/sh\necho x >> %q\nexit 1\n", markerPath)
-	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake ffmpeg: %v", err)
-	}
+	fakeFFmpeg := writeFailingMarkerFFmpeg(t, dir, markerPath)
 
 	dvr, dvrDir, _, _ := newTestDVR(t, fakeFFmpeg)
 	writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("chunk1"), time.Now().Add(-10*time.Minute))
