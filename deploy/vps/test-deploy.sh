@@ -365,6 +365,7 @@ new_case() { # name
   echo 'ffff0000 ' >"${CASE}/keys"
   DRIVE=()
   FLAGS=()
+  STUB_PATH=""
   CLOSED=0
   ETC_MAY_CHANGE=0
   NO_LOG=0
@@ -389,7 +390,7 @@ server_key() { # json fields override: email, key id, mode
 deploy() { # VAR=value overrides
   STATUS=0
   ETC_BEFORE="$(etc_state)"
-  env -i PATH="${STUBS}:/usr/bin:/bin" HOME="${CASE}/home" TMPDIR="${CASE}/tmp" CASE="${CASE}" \
+  env -i PATH="${STUB_PATH:-${STUBS}}:/usr/bin:/bin" HOME="${CASE}/home" TMPDIR="${CASE}/tmp" CASE="${CASE}" \
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     GOOGLE_APPLICATION_CREDENTIALS=/nonexistent FAKE_ENC_KEY="${ENC_KEY}" \
     HUB_VPS_HOST=vps.test.invalid HUB_GCP_PROJECT_ID=test-project HUB_BASE_URL=https://cab.test.invalid/ \
@@ -1032,14 +1033,26 @@ new_case "existing valid key"
 server_key
 deploy
 status_is 0
-says "(ID beef01) is valid"
+says "(ID beef01) is present"
+not_called 'keys list'
 not_called 'keys create'
 server_key_is beef01
 
-bad_key() { # expected message
-  deploy
+new_case "existing valid key with HUB_VPS_VERIFY_GCP_KEY=1"
+server_key
+deploy HUB_VPS_VERIFY_GCP_KEY=1
+status_is 0
+says "(ID beef01) is valid"
+called 'keys list'
+not_called 'keys create'
+server_key_is beef01
+
+bad_key() { # expected message, VAR=value overrides
+  local message="$1"
+  shift
+  deploy "$@"
   status_is 1
-  says "$1"
+  says "${message}"
   says "To recover"
   not_called 'keys create'
   not_called 'keys delete'
@@ -1060,7 +1073,7 @@ bad_key "failed its checks"
 
 new_case "existing key revoked"
 server_key "" dead99
-bad_key "is not listed"
+bad_key "is not listed" HUB_VPS_VERIFY_GCP_KEY=1
 never_says "no longer listed"
 says "ssh root@vps.test.invalid 'mv -n /etc/stream-cab/gcp.json /etc/stream-cab/gcp.json.old'"
 says "ssh root@vps.test.invalid 'mv -n /etc/stream-cab/gcp.json.old /etc/stream-cab/gcp.json'"
@@ -1079,7 +1092,7 @@ server_key
 echo 'beef01 True' >"${CASE}/keys.new"
 grep -v '^beef01' "${CASE}/keys" >>"${CASE}/keys.new"
 mv "${CASE}/keys.new" "${CASE}/keys"
-bad_key "is disabled"
+bad_key "is disabled" HUB_VPS_VERIFY_GCP_KEY=1
 
 new_case "existing key is a symlink"
 server_key
@@ -1105,7 +1118,7 @@ not_installed
 
 new_case "keys cannot be listed"
 server_key
-deploy KEYS_LIST_FAIL=1
+deploy HUB_VPS_VERIFY_GCP_KEY=1 KEYS_LIST_FAIL=1
 status_is 1
 says "Could not list the keys of stream-cab-vps@test-project.iam.gserviceaccount.com, so the server's key (ID beef01) is unconfirmed."
 not_called 'keys create'
@@ -1295,6 +1308,78 @@ deploy HUB_VPS_TLS_MODE=acme CURL_VERSION=old
 status_is 5
 says "The server is installed and /healthz answered, but it did not report version $("${GIT}" -C "${CASE}/repo" rev-parse --short HEAD)."
 never_says "NOT reachable"
+
+new_case "bad HUB_VPS_VERIFY_GCP_KEY=2"
+deploy HUB_VPS_VERIFY_GCP_KEY=2
+status_is 1
+says "HUB_VPS_VERIFY_GCP_KEY must be 0 or 1."
+no_server_contact
+not_called 'gcloud '
+
+for bad in "${ENC_KEY}0" "${ENC_KEY%?}" "${ENC_KEY%?}g"; do
+  new_case "bad HUB_ENCRYPTION_KEY_HEX (${#bad} characters)"
+  deploy "HUB_ENCRYPTION_KEY_HEX=${bad}"
+  status_is 1
+  says "HUB_ENCRYPTION_KEY_HEX is not exactly 64 hex characters."
+  no_server_contact
+  not_called 'gcloud '
+done
+
+new_case "HUB_ENCRYPTION_KEY_HEX skips Secret Manager"
+server_key
+deploy "HUB_ENCRYPTION_KEY_HEX=${ENC_KEY}"
+status_is 0
+not_called 'secrets versions access'
+env_is ENCRYPTION_KEY_HEX "${ENC_KEY}"
+
+for knob in missing empty; do
+  new_case "HUB_VPS_BINARY ${knob}"
+  if [[ "${knob}" == empty ]]; then
+    : >"${CASE}/empty-bin"
+    bin_path="${CASE}/empty-bin"
+  else
+    bin_path="${CASE}/no-such-bin"
+  fi
+  deploy "HUB_VPS_BINARY=${bin_path}"
+  status_is 1
+  says "HUB_VPS_BINARY is not a readable non-empty file."
+  no_server_contact
+done
+
+make_nobuild_stubs() {
+  mkdir -p "${CASE}/nobuild"
+  for tool in git python3 mktemp ssh scp curl; do
+    ln -s "${STUBS}/${tool}" "${CASE}/nobuild/${tool}"
+  done
+}
+
+new_case "prebuilt binary without gcloud, pnpm or go"
+server_key
+make_nobuild_stubs
+STUB_PATH="${CASE}/nobuild"
+printf 'binary' >"${CASE}/prebuilt-server"
+deploy "HUB_VPS_BINARY=${CASE}/prebuilt-server" HUB_VPS_VERSION=v9.8.7 \
+  "HUB_ENCRYPTION_KEY_HEX=${ENC_KEY}" CURL_VERSION=v9.8.7 HUB_VPS_TLS_MODE=acme
+status_is 0
+says "Using prebuilt cmd/server v9.8.7..."
+says "(ID beef01) is present"
+says "answers with version v9.8.7"
+not_called 'gcloud '
+not_called 'pnpm '
+not_called 'go '
+grep -qxF 'v9.8.7' <(sed -n '/^--version$/{n;p;}' "${CASE}/install.args") || fail "wrong --version in install.args"
+env_is ENCRYPTION_KEY_HEX "${ENC_KEY}"
+
+new_case "missing gcloud on first install (no server key)"
+make_nobuild_stubs
+STUB_PATH="${CASE}/nobuild"
+printf 'binary' >"${CASE}/prebuilt-server"
+deploy "HUB_VPS_BINARY=${CASE}/prebuilt-server" HUB_VPS_VERSION=v9.8.7 \
+  "HUB_ENCRYPTION_KEY_HEX=${ENC_KEY}"
+status_is 1
+says "gcloud is not installed"
+not_called 'mktemp /etc/'
+not_called 'keys create'
 
 if ((FAILED == 0)); then
   echo "PASS  deploy-vps.sh: ${CASES} cases"

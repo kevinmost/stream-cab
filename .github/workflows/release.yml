@@ -17,6 +17,9 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      server_sha256: ${{ steps.server.outputs.sha256 }}
     permissions:
       contents: write
       packages: write
@@ -103,6 +106,27 @@ jobs:
           printf '%s\n' "$(base64 -w0 "${SIG_BIN}")" > dist/checksums.txt.sig
           cat dist/checksums.txt
 
+      - name: Build server binary
+        id: server
+        env:
+          CGO_ENABLED: "0"
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
+            -o build/stream-cab-server-linux-amd64 ./cmd/server
+          SHA256="$(sha256sum build/stream-cab-server-linux-amd64 | awk '{print $1}')"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload server binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: stream-cab-server-linux-amd64
+          path: build/stream-cab-server-linux-amd64
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Log in to GitHub Container Registry
         run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
@@ -147,3 +171,82 @@ jobs:
               --title "Stream Cab ${TAG}" \
               --generate-notes
           fi
+
+  deploy:
+    needs: release
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://stream.cab
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download built server binary
+        uses: actions/download-artifact@v8
+        with:
+          name: stream-cab-server-linux-amd64
+          path: ${{ runner.temp }}/release
+
+      - name: Verify server binary checksum
+        env:
+          EXPECTED_SHA256: ${{ needs.release.outputs.server_sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "${EXPECTED_SHA256}" "${RUNNER_TEMP}/release/stream-cab-server-linux-amd64" | sha256sum -c -
+          chmod 0755 "${RUNNER_TEMP}/release/stream-cab-server-linux-amd64"
+
+      - name: Install pinned fnox
+        run: |
+          set -euo pipefail
+          FNOX_VERSION="v1.54.0"
+          FNOX_SHA256="a43f2e75566d591cba240662b1a1c165d0f57183e1e87df696408b5e35b8f238"
+          mkdir -p "${RUNNER_TEMP}/fnox"
+          curl -fsSL "https://github.com/jdx/fnox/releases/download/${FNOX_VERSION}/fnox-x86_64-unknown-linux-musl.tar.gz" \
+            -o "${RUNNER_TEMP}/fnox/fnox.tar.gz"
+          printf '%s  %s\n' "${FNOX_SHA256}" "${RUNNER_TEMP}/fnox/fnox.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/fnox/fnox.tar.gz" -C "${RUNNER_TEMP}/fnox"
+          FNOX_BIN="$(find "${RUNNER_TEMP}/fnox" -type f -name fnox | head -n 1)"
+          test -n "${FNOX_BIN}"
+          chmod 0755 "${FNOX_BIN}"
+          echo "FNOX_BIN=${FNOX_BIN}" >> "$GITHUB_ENV"
+
+      - name: Configure deploy SSH key
+        env:
+          VPS_DEPLOY_SSH_KEY: ${{ secrets.VPS_DEPLOY_SSH_KEY }}
+          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "${VPS_DEPLOY_SSH_KEY}" ] || [ -z "${VPS_SSH_KNOWN_HOSTS}" ]; then
+            echo "VPS_DEPLOY_SSH_KEY and VPS_SSH_KNOWN_HOSTS secrets must be set in the production environment" >&2
+            exit 1
+          fi
+          mkdir -p "${HOME}/.ssh"
+          chmod 700 "${HOME}/.ssh"
+          printf '%s\n' "${VPS_DEPLOY_SSH_KEY}" > "${HOME}/.ssh/id_deploy"
+          printf '%s\n' "${VPS_SSH_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
+          printf 'Host *\n  IdentityFile ~/.ssh/id_deploy\n  IdentitiesOnly yes\n  UserKnownHostsFile ~/.ssh/known_hosts\n' > "${HOME}/.ssh/config"
+          chmod 600 "${HOME}/.ssh/id_deploy" "${HOME}/.ssh/known_hosts" "${HOME}/.ssh/config"
+
+      - name: Deploy to VPS
+        env:
+          FNOX_AGE_KEY: ${{ secrets.FNOX_AGE_KEY }}
+          HUB_VPS_BINARY: ${{ runner.temp }}/release/stream-cab-server-linux-amd64
+          HUB_VPS_VERSION: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FNOX_AGE_KEY}" ]; then
+            echo "FNOX_AGE_KEY secret must be set in the production environment" >&2
+            exit 1
+          fi
+          "${FNOX_BIN}" exec --except HUB_CLOUDFLARE_API_TOKEN -- bash deploy/vps/deploy-vps.sh
+
+      - name: Clean up deploy credentials
+        if: always()
+        run: rm -rf "${HOME}/.ssh/id_deploy" "${HOME}/.ssh/known_hosts" "${HOME}/.ssh/config" "${RUNNER_TEMP}/release"

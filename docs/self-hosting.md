@@ -165,7 +165,7 @@ To remove the 100-user cap, hide the warning screen, and support YouTube Brand A
 | `CONTACT_EMAIL` | No | — | Optional public support/privacy email shown on `/privacy` and `/terms` (forwarded from `HUB_CONTACT_EMAIL` during deploy). VPS deploys require `HUB_CONTACT_EMAIL`. |
 | `GOOGLE_CLIENT_ID` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client ID (Secret Manager in prod). |
 | `GOOGLE_CLIENT_SECRET` | Yes (for OAuth) | — | Google OAuth 2.0 Web Client Secret (Secret Manager in prod). |
-| `ENCRYPTION_KEY_HEX` | Production | auto-generated file in `DATA_DIR` | 32-byte (64 hex chars) AES-256-GCM key for encrypting YouTube refresh tokens (`stream-cab-encryption-key` in Secret Manager). |
+| `ENCRYPTION_KEY_HEX` | Production | auto-generated file in `DATA_DIR` | 32-byte (64 hex chars) AES-256-GCM key for encrypting YouTube refresh tokens (`HUB_ENCRYPTION_KEY_HEX` in `fnox.toml`, falling back to `stream-cab-encryption-key` in Secret Manager if unset). |
 | `CACHE_DIR` | No | `<DATA_DIR>/cache` | Directory for the bounded VPS LRU media relay cache (HLS segments, filmstrips, clips). |
 | `DEMO_ASSETS_URL`, `DEMO_ASSETS_SHA256` | No | — | Footage for the [public demo](demo.md) at `/a/demo`, and its checksum (forwarded from `HUB_DEMO_ASSETS_URL` and `HUB_DEMO_ASSETS_SHA256` during deploy). The demo is off without them. |
 | `DEMO_ASSETS_DIR` | No | — | Unpacked demo footage to use instead of a download, for local development. |
@@ -201,7 +201,7 @@ mise run dev               # run cmd/server locally with SQLite + fnox secrets
 - SSH key login for `root` that works without a prompt. Connect once by hand with `ssh root@203.0.113.10` and verify the host key fingerprint (for example, against your provider's console) so it is in `known_hosts`.
 - A firewall allowing inbound TCP **22, 80 and 443 only**. The VPS systemd unit binds `LISTEN_ADDR=127.0.0.1` on port 8080; keep port 8080 blocked at the firewall as defense in depth.
 - A public DNS name in `HUB_BASE_URL` (`https://example.com`, lowercase, no port or path) and `HUB_CONTACT_EMAIL`.
-- The Google Cloud setup from sections 4 and 5 (OAuth client, Firestore, Secret Manager `stream-cab-encryption-key`) and `mise run gcloud:auth`.
+- The Google Cloud setup from sections 4 and 5 (OAuth client, Firestore, and either `HUB_ENCRYPTION_KEY_HEX` in `fnox.toml` or Secret Manager `stream-cab-encryption-key` with `mise run gcloud:auth`). `gcloud` is only needed on the first install (to create `/etc/stream-cab/gcp.json`), when rotating the key, or when `HUB_VPS_VERIFY_GCP_KEY=1` is set.
 
 ### VPS Service Account (One Time)
 
@@ -220,6 +220,10 @@ mise x -- gcloud projects add-iam-policy-binding PROJECT_ID --member=serviceAcco
 | `HUB_VPS_TLS_MODE` | Yes | — | `internal`, `file` or `acme` (see [TLS Modes](#tls-modes)). |
 | `HUB_VPS_CERT_FILE` | No | — | `file` mode only: path to the full-chain certificate. Set together with the key. |
 | `HUB_VPS_KEY_FILE` | No | — | `file` mode only: path to its private key (no passphrase). |
+| `HUB_ENCRYPTION_KEY_HEX` | No | Secret Manager fallback | 64-hex encryption key stored in `fnox.toml` so routine deploys do not need `gcloud`. |
+| `HUB_VPS_VERIFY_GCP_KEY` | No | `0` | Set to `1` to verify the server's existing `/etc/stream-cab/gcp.json` key against IAM via `gcloud`. Default `0` skips the IAM lookup because `install.sh` verifies a live Firestore read before cutting over. |
+| `HUB_VPS_BINARY` | No | — | Prebuilt Linux amd64 `cmd/server` binary (used by GitHub Actions to skip rebuilding web + Go). |
+| `HUB_VPS_VERSION` | No | `git describe` | Overrides the release version passed to `install.sh`. |
 
 The TLS mode applies to every deploy, so save the one in use. Set each variable by **one** method: in the environment, or saved with `fnox set`. For every `HUB_VPS_*` variable, a value saved in `fnox.toml` wins over one given on the command line or exported in your shell. Change a saved value with `fnox set` and commit it. The inline examples below assume these variables are not saved. `fnox set` changes the tracked file `fnox.toml`: commit it before deploying.
 
@@ -229,7 +233,18 @@ Commit your changes first: the deploy refuses a git tree with modified or untrac
 HUB_VPS_HOST=203.0.113.10 HUB_VPS_TLS_MODE=internal mise run vps:deploy
 ```
 
-The deploy reads the encryption key from Secret Manager, builds the release, checks the server, creates or checks its Google key, uploads, and runs [`install.sh`](../deploy/vps/install.sh). The install adds Caddy's apt repository and turns on unattended upgrades. It then checks the version, OAuth settings, a Firestore lookup, and HTTPS through Caddy. In `file` and `acme` modes, your computer checks `/healthz` too.
+The deploy reads `HUB_ENCRYPTION_KEY_HEX` from `fnox.toml` (or falls back to Secret Manager via `gcloud` if unset), builds the release (unless `HUB_VPS_BINARY` is set), checks the server, creates `/etc/stream-cab/gcp.json` on a first install (or checks the existing file's owner/mode/account/project, skipping the IAM lookup unless `HUB_VPS_VERIFY_GCP_KEY=1`), uploads, and runs [`install.sh`](../deploy/vps/install.sh). The install adds Caddy's apt repository and turns on unattended upgrades. It then checks the version, OAuth settings, a Firestore lookup, and HTTPS through Caddy. In `file` and `acme` modes, your computer checks `/healthz` too.
+
+### Automated Deploys via GitHub Actions
+
+Pushing a signed `v*` tag triggers [`release.yml`](../.github/workflows/release.yml): the `release` job builds and signs the daemon binaries plus the Linux `cmd/server` artifact, and the `deploy` job pushes that prebuilt binary to the VPS using `deploy-vps.sh` with `HUB_VPS_BINARY` and `HUB_VPS_VERSION`.
+
+The `deploy` job is gated on the `production` GitHub Environment (deployment policy restricted to `v*` tags), with three environment secrets:
+- `FNOX_AGE_KEY`: age identity decrypting `fnox.toml` (including `HUB_ENCRYPTION_KEY_HEX`)
+- `VPS_DEPLOY_SSH_KEY`: dedicated ed25519 SSH private key restricted in `/root/.ssh/authorized_keys` with `no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty`
+- `VPS_SSH_KNOWN_HOSTS`: pinned VPS host key line for strict host key checking
+
+Routine tag pushes require no local `gcloud` auth. `mise run deploy` remains available locally as a fallback.
 
 ### TLS Modes
 

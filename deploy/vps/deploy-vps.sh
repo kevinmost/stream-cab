@@ -11,7 +11,10 @@ umask 077
 #
 # Environment: HUB_VPS_HOST (required), HUB_VPS_TLS_MODE=internal|file|acme (required, no default),
 # HUB_VPS_CERT_FILE + HUB_VPS_KEY_FILE (file mode only, together), and the HUB_* values
-# configured in fnox.toml.
+# configured in fnox.toml. Optional: HUB_ENCRYPTION_KEY_HEX (skips Secret Manager),
+# HUB_VPS_VERIFY_GCP_KEY=1 (verifies the server's Google key in IAM via gcloud),
+# HUB_VPS_BINARY (prebuilt Linux amd64 cmd/server binary, skips web + Go build), and
+# HUB_VPS_VERSION (overrides the version from git describe).
 #
 # Exit codes: 0 installed; 1 failed here before install.sh ran (a Google key installed by this run
 # stays on the server); 1 2 3 4 75 passed through from install.sh; 5 installed but the check from
@@ -209,6 +212,25 @@ url_re="^https://${label}(\.${label})+\$"
   die "HUB_BASE_URL must be https://lowercase.host.name with no port or path."
 PUBLIC_HOST="${BASE_URL#https://}"
 
+PREBUILT_BINARY="${HUB_VPS_BINARY:-}"
+if [[ -n "${PREBUILT_BINARY}" ]]; then
+  [[ "${PREBUILT_BINARY}" == /* ]] || PREBUILT_BINARY="${START_DIR}/${PREBUILT_BINARY}"
+  [[ -f "${PREBUILT_BINARY}" && -r "${PREBUILT_BINARY}" && -s "${PREBUILT_BINARY}" ]] ||
+    die "HUB_VPS_BINARY is not a readable non-empty file."
+fi
+
+VERIFY_GCP_KEY="${HUB_VPS_VERIFY_GCP_KEY:-0}"
+case "${VERIFY_GCP_KEY}" in
+  0 | 1) ;;
+  *) die "HUB_VPS_VERIFY_GCP_KEY must be 0 or 1." ;;
+esac
+
+hex_re='^[0-9A-Fa-f]{64}$'
+if [[ -n "${HUB_ENCRYPTION_KEY_HEX:-}" ]]; then
+  [[ "${HUB_ENCRYPTION_KEY_HEX}" =~ ${hex_re} ]] ||
+    die "HUB_ENCRYPTION_KEY_HEX is not exactly 64 hex characters."
+fi
+
 # One line of systemd EnvironmentFile. Inside double quotes systemd removes a backslash only
 # before " \ ` and $, and expands nothing.
 env_line() { # name, value
@@ -235,9 +257,19 @@ ENV_CONTENT="$(
   [[ -z "${HUB_DEMO_ASSETS_SHA256:-}" ]] || env_line DEMO_ASSETS_SHA256 "${HUB_DEMO_ASSETS_SHA256}"
 )"
 
-for tool in git ssh scp gcloud pnpm go curl; do
+for tool in git ssh scp curl; do
   command -v "${tool}" >/dev/null || die "${tool} is not installed (run through 'mise run vps:deploy')."
 done
+if [[ -z "${PREBUILT_BINARY}" ]]; then
+  for tool in pnpm go; do
+    command -v "${tool}" >/dev/null || die "${tool} is not installed (run through 'mise run vps:deploy')."
+  done
+fi
+
+require_gcloud() {
+  command -v gcloud >/dev/null ||
+    die "gcloud is not installed (run through 'mise run vps:deploy', or set HUB_ENCRYPTION_KEY_HEX and ensure ${LIVE_KEY} exists on the server)."
+}
 
 cd "${REPO_ROOT}"
 # Building the web UI deletes the tracked placeholder, so that one deletion is allowed.
@@ -248,7 +280,7 @@ if [[ -n "${changes}" ]]; then
   die "The git tree is not clean. Commit or remove these files first."
 fi
 
-VERSION="$(git describe --tags --always --match 'v*' 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo dev)"
+VERSION="${HUB_VPS_VERSION:-$(git describe --tags --always --match 'v*' 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo dev)}"
 version_re='^[A-Za-z0-9][A-Za-z0-9._+-]*$'
 [[ "${VERSION}" =~ ${version_re} ]] || die "The version from git describe has characters install.sh rejects."
 
@@ -269,11 +301,15 @@ unset CLOUDSDK_ACTIVE_CONFIG_NAME \
   CLOUDSDK_PYTHON \
   GOOGLE_APPLICATION_CREDENTIALS
 
-echo "==> Reading the encryption key from Secret Manager..."
-enc_key="$(gcloud secrets versions access latest --secret="${ENC_SECRET}" --project="${PROJECT_ID}")" ||
-  die "Cannot read the secret ${ENC_SECRET}. Are you signed in ('mise run gcloud:auth')? Create it once in Secret Manager with 64 hex chars (openssl rand -hex 32); this script never creates it."
-hex_re='^[0-9A-Fa-f]{64}$'
-[[ "${enc_key}" =~ ${hex_re} ]] || die "The secret ${ENC_SECRET} is not exactly 64 hex characters."
+if [[ -n "${HUB_ENCRYPTION_KEY_HEX:-}" ]]; then
+  enc_key="${HUB_ENCRYPTION_KEY_HEX}"
+else
+  require_gcloud
+  echo "==> Reading the encryption key from Secret Manager..."
+  enc_key="$(gcloud secrets versions access latest --secret="${ENC_SECRET}" --project="${PROJECT_ID}")" ||
+    die "Cannot read the secret ${ENC_SECRET}. Set HUB_ENCRYPTION_KEY_HEX or sign in ('mise run gcloud:auth'). Create it once in Secret Manager with 64 hex chars (openssl rand -hex 32); this script never creates it."
+  [[ "${enc_key}" =~ ${hex_re} ]] || die "The secret ${ENC_SECRET} is not exactly 64 hex characters."
+fi
 ENV_CONTENT="${ENV_CONTENT}
 $(env_line ENCRYPTION_KEY_HEX "${enc_key}")"
 
@@ -283,12 +319,17 @@ $(env_line ENCRYPTION_KEY_HEX "${enc_key}")"
 
 LOCAL_TMP="$(mktemp -d "${TMPDIR:-/tmp}/stream-cab-deploy.XXXXXX")"
 
-echo "==> Building the web UI..."
-pnpm --dir web run build
-echo "==> Building cmd/server ${VERSION} for linux/amd64..."
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
-  -o "${LOCAL_TMP}/server" ./cmd/server
+if [[ -n "${PREBUILT_BINARY}" ]]; then
+  echo "==> Using prebuilt cmd/server ${VERSION}..."
+  cp "${PREBUILT_BINARY}" "${LOCAL_TMP}/server"
+else
+  echo "==> Building the web UI..."
+  pnpm --dir web run build
+  echo "==> Building cmd/server ${VERSION} for linux/amd64..."
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+    -o "${LOCAL_TMP}/server" ./cmd/server
+fi
 
 if command -v sha256sum >/dev/null; then
   binary_sum="$(sha256sum "${LOCAL_TMP}/server")"
@@ -382,6 +423,12 @@ python3 -I -c '${VALIDATE_KEY}' \"\$f\" '${SA_EMAIL}' '${PROJECT_ID}' || { echo 
     die "SSH returned status 255 while checking the server's Google key: the connection failed, or the check was killed on the server."
   ((status == 0)) || key_recovery "The server's Google key failed its checks."
 
+  if [[ "${VERIFY_GCP_KEY}" != "1" ]]; then
+    echo "==> The server's Google key (ID ${key_id}) is present (skipping IAM lookup; install.sh verifies Firestore live)."
+    return 0
+  fi
+
+  require_gcloud
   keys="$(gcloud iam service-accounts keys list --iam-account="${SA_EMAIL}" --project="${PROJECT_ID}" \
     --managed-by=user --format='value(name.basename(),disabled)')" ||
     die "Could not list the keys of ${SA_EMAIL}, so the server's key (ID ${key_id}) is unconfirmed. Fix gcloud access and retry."
@@ -450,6 +497,7 @@ if [ -e ${LIVE_KEY} ] || [ -L ${LIVE_KEY} ]; then python3 -I -c '${READ_KEY_ID}'
 
 install_new_key() {
   local temp temp_re token pipe
+  require_gcloud
   # The name carries a token chosen here, so that the file can be removed even if a signal arrives
   # before the server has answered with the whole name.
   token="$$-${RANDOM}${RANDOM}"
