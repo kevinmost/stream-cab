@@ -1,0 +1,163 @@
+# Stream Cab — Technical Guide
+
+Architecture, cabinet daemon setup, troubleshooting, self-hosting quickstart, and local development commands for Stream Cab. See [../DESIGN.md](../DESIGN.md) for design decisions and [self-hosting.md](self-hosting.md) for the full production deployment guide.
+
+- [How It Works](#how-it-works)
+- [Cabinet Daemon Setup (Windows + OBS)](#cabinet-daemon-setup-windows--obs)
+- [Logs & Troubleshooting](#logs--troubleshooting)
+- [Self-Hosting Quickstart](#self-hosting-quickstart)
+- [Local Development](#local-development)
+
+## How It Works
+
+```text
+Player's Phone ──HTTPS──▶ Stream Cab Server — Ubuntu VPS + Caddy + systemd (https://stream.cab/a/<slug>)
+                            │  • Automatic HTTPS via Caddy + hardened systemd service
+                            │  • openid + optional youtube.upload (zero Google PII)
+                            │  • Firestore: opaque sub, invites, access,
+                            │    timelines, clips & upload jobs (SQLite locally)
+                            │  • Bounded 4 GB LRU disk cache + singleflight coalescing:
+                            │    relays live HLS segments, 240×136 filmstrips & private MP4 clips
+                            ▲
+                            │ outbound HTTPS only (adaptive polling + always-on WebSocket tunnel; no port forwarding)
+                            │
+Windows OBS PC (stream-cab-daemon.exe)
+   ├─ Windows DPAPI vault: cab_token + obs_ws_password (no OAuth secrets on disk)
+   ├─ Continuous .mkv recording + live fMP4/HLS segmenting (~4s segments, 1–24h SSD retention)
+   ├─ Optional per-cab 720p30 (~2 Mbps) low-bandwidth preview toggle (clips stay full quality)
+   ├─ Compact 240×136 filmstrip & audio waveform peaks updated near the live edge
+   ├─ Lossless multi-chunk ffmpeg concat (auto-splits active .mkv for live-edge clips)
+   ├─ Serves HLS segments, filmstrips & clips on demand over the outbound tunnel (no R2)
+   ├─ Optional direct resumable YouTube upload (cab PC → YouTube)
+   └─ Server-pinned GitHub Release auto-updates (Ed25519-verified) + automatic rollback
+```
+
+- **Zero Google PII:** Sign-in requests `openid` only (never `email` or `profile`). Accounts are keyed by opaque Google `sub` identifiers, and players pick a display name per arcade.
+- **Clip length cap:** Custom clips are capped at **4 hours** inside the cab's retention window; the UI shows an amber warning above `14:55` because unverified YouTube accounts cap uploads at 15 minutes.
+- **Direct YouTube uploads:** OAuth `youtube.upload` tokens are encrypted at rest on the server and never touch the arcade PC. Each upload job receives a short-lived access token so the daemon streams raw MP4 bytes directly to YouTube as `unlisted`.
+
+## Cabinet Daemon Setup (Windows + OBS)
+
+1. In **`https://stream.cab/admin`**, create a cabinet.
+2. Copy the one-time **Cab Daemon Token** (rotatable anytime under **DANGER ZONE** on `/admin/<slug>`).
+3. On that cabinet's Windows OBS PC, run the installer in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/kevinmost/stream-cab/main/scripts/install-daemon.ps1 | iex
+```
+
+The installer downloads and verifies `stream-cab-daemon.exe` from GitHub Releases (SHA-256 + Ed25519 signature; pin a specific tag with `$env:STREAM_CAB_VERSION`), installs `ffmpeg` via `winget` if missing, runs the interactive DPAPI setup wizard (sealing `cab_token` and `obs_ws_password`), and registers a silent `conhost.exe --headless` startup Scheduled Task (`StreamCab-Daemon`).
+
+During setup, the daemon automatically:
+- **Detects or enables OBS WebSocket** by reading/updating OBS's `plugin_config/obs-websocket/config.json` (generating and sealing a password if needed).
+- **Inspects and configures your active OBS profile** over WebSocket v5: sets Output Mode to `Advanced`, Recording Format to `Matroska Video (.mkv)` (avoiding Hybrid MP4's time-splitting bug), Recording Type to `Standard`, and enables **Automatic File Splitting** by time (default `5` min). When migrating from Simple mode, it preserves your existing recording folder and selects `(Use stream encoder)` for zero extra encoding overhead.
+
+> **Existing cabs / profile switches:** Use **Apply recommended settings** under **Recording** on `/admin/<slug>`, or run `C:\stream-cab-daemon\stream-cab-daemon.exe configure-obs` on the PC, to inspect or re-apply recommended OBS DVR settings. The daemon also monitors your active OBS profile for drift and surfaces an amber **OBS Config Warning** on `/admin/<slug>` if settings change.
+
+<details>
+<summary>Manual OBS setup reference</summary>
+
+1. Open **Tools → WebSocket Server Settings** and enable the OBS WebSocket v5 server (default `ws://127.0.0.1:4455`).
+2. Open **Settings → Output**:
+   - **Output Mode:** `Advanced` → **Recording** tab
+   - **Recording Format:** `Matroska Video (.mkv)` (do **not** use Hybrid MP4)
+   - **Video Encoder:** `(Use stream encoder)` if already streaming
+   - **Automatic File Splitting:** Enable splitting by time (e.g., every 5 minutes)
+
+</details>
+
+### Daemon Defaults & Storage Guardrails
+
+- **Live view retention:** `6` hours (configurable `1–24` hours from `/admin/<slug>`)
+- **Saved clip retention:** `24` hours by default (`1–30` days, applied to new clips)
+- **Max clips per player per cab:** `50` (`10–500`)
+- **DVR chunk split interval:** `5` minutes
+- **Keep recording:** `ON` (starts OBS recording again whenever it stops)
+- **Auto-updates:** Locked to match the Stream Cab server's exact GitHub release tag, verified against the compiled-in Ed25519 release public key, with automatic `.old` rollback if the new binary fails startup health checks
+
+Values saved in **Storage** or **Recording** on `/admin/<slug>` override `daemon.json` on the cab PC.
+
+At a player's clip limit, a new automatic clip replaces their oldest automatic clip; manually saved clips are never evicted by the limit. To keep 10 GB free on the cab drive, the daemon shortens live view (down to 1 hour minimum) and then pauses automatic clips; it never deletes saved clips early for disk space.
+
+## Logs & Troubleshooting
+
+- **Server (Ubuntu VPS — `systemd` + Caddy):** Structured JSON logs are captured by `journald`, and `https://<your-domain>/healthz` reports `version`, `oauth_configured`, and `disk_ok`. Set `LOG_LEVEL=debug` for verbose output.
+  ```bash
+  mise run vps:logs                                 # last 100 stream-cab log lines over SSH
+  # Or directly on the VPS:
+  systemctl status stream-cab caddy --no-pager
+  journalctl -u stream-cab -n 100 --no-pager
+  journalctl -u caddy -n 100 --no-pager
+  ```
+- **Windows Cab Daemon:** Rotating structured logs are written to `C:\stream-cab-daemon\data-daemon\daemon.log` (backups `daemon.log.1`–`daemon.log.3`). Tail live logs in PowerShell:
+  ```powershell
+  Get-Content "C:\stream-cab-daemon\data-daemon\daemon.log" -Tail 50 -Wait
+  ```
+  You can also restart an online cab daemon remotely using **Restart Daemon** on `/admin/<slug>` (refuses safely if clips, uploads, or commands are active).
+
+## Self-Hosting Quickstart
+
+Stream Cab runs on an **Ubuntu VPS (`systemd` + Caddy with automatic ACME HTTPS) + Google Cloud Firestore**. **`mise` is the only local tool prerequisite**—it manages pinned `go`, `node`, `pnpm`, `fnox`, `age`, `jq`, `python`, and hermetic `gcloud` (under `.gcloud/`), while deployment settings and secrets stay `age`-encrypted in [`fnox.toml`](../fnox.toml):
+
+```bash
+mise install
+mise run secrets:keygen                    # save ~/.config/fnox/stream-cab-age.txt in your password manager
+fnox set HUB_GCP_PROJECT_ID
+fnox set HUB_BASE_URL                      # e.g. https://example.com
+fnox set HUB_CONTACT_EMAIL                 # public contact email for /privacy and /terms
+fnox set HUB_VPS_HOST                      # VPS hostname or IP (root SSH key login)
+fnox set HUB_VPS_TLS_MODE                  # acme (after DNS points to VPS), file, or internal
+mise run gcloud:auth
+mise run fnox:store-gcloud-api-credentials # Google OAuth client (openid + youtube.upload ONLY)
+mise run deploy                            # builds web UI + static linux/amd64 binary, installs via systemd + Caddy (`mise run vps:deploy` alias)
+
+# First-time super-admin bootstrap (zero PII):
+# Run `mise run vps:bootstrap-code` (or on the VPS: `journalctl -u stream-cab | grep bootstrap_invite_code`)
+# to get the one-time SA-XXXX-XXXX code, visit <BASE_URL>/super-admin, sign in with Google, and claim Super-Admin access.
+# From /super-admin you can create/manage arcades, mint AR-XXXX-XXXX arcade creation codes,
+# and mint SA-XXXX-XXXX super-admin invite codes. Arcade owners mint CO-XXXX-XXXX co-admin codes
+# inside their arcade's Admin Console (redeemed at <BASE_URL>/admin).
+```
+
+To offer a public demo that needs no cab, see [demo.md](demo.md).
+
+See [self-hosting.md](self-hosting.md) for the full VPS setup (Firestore + `stream-cab-vps` service account, Secret Manager encryption key, TLS modes, DNS cutover, rollback, and key rotation), Google OAuth verification checklist, and environment variable reference.
+
+## Local Development
+
+The web UI lives in `web/` (React 19, TypeScript, Vite, Tailwind CSS v4, managed with `pnpm`) and compiles into `internal/webui/dist/` (embedded by `cmd/server` via `internal/webui`).
+
+Install dependencies once after cloning:
+
+```bash
+mise install
+mise run web:install
+```
+
+Run the server locally (SQLite + local LRU disk cache, reading optional OAuth settings from `fnox`):
+
+```bash
+mise run dev
+```
+
+Or run the bare server without `fnox`:
+
+```bash
+export GOOGLE_CLIENT_ID="..."
+export GOOGLE_CLIENT_SECRET="..."
+mise run server:dev
+```
+
+Run the Vite HMR dev server alongside the backend:
+
+```bash
+mise run web:dev
+```
+
+Verify checks, tests, and static builds:
+
+```bash
+mise run lint
+mise run test
+mise run build
+```
