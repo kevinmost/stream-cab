@@ -315,6 +315,81 @@ func TestPollOnceRespectsRetryCooldown(t *testing.T) {
 	}
 }
 
+func TestPollOnceIgnoresServerReleaseRepoOverride(t *testing.T) {
+	srv := newHeartbeatServer(t, "v0.6.0", "attacker/evil")
+	done := make(chan string, 1)
+
+	ag := New(Config{
+		ServerURL:     srv.URL,
+		CabToken:      "tok",
+		DaemonVersion: "v0.5.0",
+		ReleaseRepo:   "kevinmost/stream-cab",
+		HTTPClient:    srv.Client(),
+		ApplyUpdate: func(_ context.Context, repo, _ string) error {
+			done <- repo
+			return nil
+		},
+	}, newFakeOBS(obs.Status{Connected: true, RecordingActive: true}), nil, nil)
+
+	if _, err := ag.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	select {
+	case repo := <-done:
+		if repo != "kevinmost/stream-cab" {
+			t.Fatalf("ApplyUpdate received repo %q, want local kevinmost/stream-cab", repo)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ApplyUpdate")
+	}
+}
+
+func TestPollOnceOnHeartbeatOKFiresOnce(t *testing.T) {
+	srv := newHeartbeatServer(t, "", "")
+	var count atomic.Int32
+
+	ag := New(Config{
+		ServerURL:     srv.URL,
+		CabToken:      "tok",
+		DaemonVersion: "v0.5.0",
+		HTTPClient:    srv.Client(),
+		OnHeartbeatOK: func() {
+			count.Add(1)
+		},
+	}, newFakeOBS(obs.Status{}), nil, nil)
+
+	for range 3 {
+		if _, err := ag.PollOnce(context.Background()); err != nil {
+			t.Fatalf("PollOnce: %v", err)
+		}
+	}
+	if got := count.Load(); got != 1 {
+		t.Fatalf("OnHeartbeatOK calls = %d, want 1", got)
+	}
+}
+
+func TestPollOnceSkipsBlockedRolledBackVersionAndProcessesWork(t *testing.T) {
+	h := newRestartHarness(t)
+	var updateCalls atomic.Int32
+	d := h.newDaemon(Config{
+		DaemonVersion: "v0.5.0",
+		IsBlockedVersion: func(tag string) bool {
+			return tag == "v0.6.0"
+		},
+		ApplyUpdate: func(context.Context, string, string) error {
+			updateCalls.Add(1)
+			return nil
+		},
+	})
+	h.serve("v0.6.0", true)
+	pollOnce(t, d)
+	h.expectUnordered(t, "claim clip-1", "claim job-1")
+	waitIdle(t, d)
+	if updateCalls.Load() != 0 {
+		t.Fatalf("expected 0 update calls for blocked version, got %d", updateCalls.Load())
+	}
+}
+
 func TestPollOnceSendsHeartbeatFields(t *testing.T) {
 	dvr, dvrDir, _, _ := newTestDVR(t, "")
 	writeFakeChunk(t, dvrDir, "2026-12-22 10-00-00.mkv", []byte("chunk1"), time.Now().Add(-5*time.Minute))
@@ -1443,7 +1518,7 @@ func TestRestartDispatchDuringVersionUpdate(t *testing.T) {
 		}
 	}
 
-	t.Run("failed update cooldown allows only restart", func(t *testing.T) {
+	t.Run("failed update cooldown resumes clips, jobs, and commands", func(t *testing.T) {
 		h := newRestartHarness(t)
 		d := h.newDaemon(Config{
 			DaemonVersion:  "v0.5.0",
@@ -1455,11 +1530,29 @@ func TestRestartDispatchDuringVersionUpdate(t *testing.T) {
 		})
 		d.nextUpdateAttempt = time.Now().Add(time.Hour)
 
-		// split_now comes first: had it been dispatched, the restart would be refused as busy.
+		h.serve("v0.6.0", true)
+		pollOnce(t, d)
+		h.expectUnordered(t, "claim clip-1", "claim job-1")
+		waitIdle(t, d)
+	})
+
+	t.Run("restart command takes priority over same-heartbeat work during cooldown", func(t *testing.T) {
+		h := newRestartHarness(t)
+		d := h.newDaemon(Config{
+			DaemonVersion:  "v0.5.0",
+			PrepareRestart: prepareFails(h),
+			ApplyUpdate: func(context.Context, string, string) error {
+				t.Error("update must not run during cooldown")
+				return nil
+			},
+		})
+		d.nextUpdateAttempt = time.Now().Add(time.Hour)
+
+		// split_now comes first: had it been dispatched before restart, the restart would be refused as busy.
 		h.serve("v0.6.0", true, "s1:split_now", "r1:restart")
 		pollOnce(t, d)
 		if work := activeWork(d); work[1] != 0 || work[2] != 0 {
-			t.Fatalf("clips and jobs dispatched during cooldown: %v", work)
+			t.Fatalf("clips and jobs dispatched during restart: %v", work)
 		}
 		h.expect(t, "r1 running", "prepare", "r1 failed")
 		waitIdle(t, d)

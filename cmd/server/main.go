@@ -118,6 +118,7 @@ func main() {
 		Logger:        logger,
 		ServerVersion: version,
 		ReleaseRepo:   releaseRepo,
+		CanaryCabID:   strings.TrimSpace(os.Getenv("DAEMON_CANARY_CAB_ID")),
 		ContactEmail:  contactEmail,
 		CacheDir:      cacheDir,
 		CacheMaxBytes: cacheMaxBytes,

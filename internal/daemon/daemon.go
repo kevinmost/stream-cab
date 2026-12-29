@@ -107,6 +107,8 @@ type Config struct {
 	OCREngine           gamedetect.OCREngine
 	ApplyUpdate         func(ctx context.Context, repo, targetTag string) error
 	OnUpdated           func(targetTag string)
+	OnHeartbeatOK       func()
+	IsBlockedVersion    func(tag string) bool
 	UpdateRetryCooldown time.Duration
 	// PrepareRestart does every step of a restart that can fail. The daemon keeps running
 	// unless it succeeds, after which finish is called once. Nil refuses restart commands.
@@ -180,11 +182,13 @@ type Daemon struct {
 	splitMinutes       int
 	keepRecording      bool
 	storage            *cloudstore.CabStorage // nil until first measured
-	updating           bool                   // set while a version update or restart is in progress; no new work starts
-	nextUpdateAttempt  time.Time
-	uploadSem          chan struct{}
-	syncTrigger        chan struct{}
-	bgWorkTrigger      chan struct{}
+	updating             bool                   // set while a version update or restart is progress; no new work starts
+	nextUpdateAttempt    time.Time
+	blockedVersionLogged string
+	heartbeatOKOnce      sync.Once
+	uploadSem            chan struct{}
+	syncTrigger          chan struct{}
+	bgWorkTrigger        chan struct{}
 }
 
 // New constructs an outbound Cab Daemon.
@@ -1487,6 +1491,11 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&hb); err != nil {
 		return 0, err
 	}
+	d.heartbeatOKOnce.Do(func() {
+		if d.cfg.OnHeartbeatOK != nil {
+			d.cfg.OnHeartbeatOK()
+		}
+	})
 
 	d.mu.Lock()
 	d.gameType = strings.TrimSpace(strings.ToLower(hb.GameType))
@@ -1494,12 +1503,32 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	d.lowBitratePreview = hb.LowBitratePreview
 	d.mu.Unlock()
 
+	if serverRepo := strings.TrimSpace(hb.ReleaseRepo); serverRepo != "" && serverRepo != d.cfg.ReleaseRepo {
+		d.logger.Warn("Ignoring server-supplied release_repo that differs from local config",
+			"server_repo", serverRepo,
+			"local_repo", d.cfg.ReleaseRepo,
+		)
+	}
+
 	d.applyRemoteSettings(ctx, hb)
 	d.deleteClips(hb.DeleteClipIDs)
 
 	versionMismatch := d.cfg.ApplyUpdate != nil && updater.IsValidTag(hb.DesiredVersion) && hb.DesiredVersion != d.cfg.DaemonVersion
 	if versionMismatch {
-		d.maybeStartUpdate(ctx, hb.DesiredVersion, hb.ReleaseRepo)
+		if d.cfg.IsBlockedVersion != nil && d.cfg.IsBlockedVersion(hb.DesiredVersion) {
+			d.mu.Lock()
+			firstLog := d.blockedVersionLogged != hb.DesiredVersion
+			d.blockedVersionLogged = hb.DesiredVersion
+			d.mu.Unlock()
+			if firstLog {
+				d.logger.Warn("Skipping previously rolled-back daemon version; continuing normal work",
+					"current_version", d.cfg.DaemonVersion,
+					"blocked_version", hb.DesiredVersion,
+				)
+			}
+		} else {
+			d.maybeStartUpdate(ctx, hb.DesiredVersion)
+		}
 	}
 
 	d.mu.Lock()
@@ -1507,14 +1536,23 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	d.mu.Unlock()
 
 	if !updating {
+		// Prioritize restart commands so accepted restarts synchronously set d.updating
+		// before other work in the same heartbeat can start.
 		for _, cmd := range hb.PendingCommands {
-			// An update that is cooling down or deferred must not block a restart.
-			if !versionMismatch || cmd.Type == restartCommandType {
+			if cmd.Type == restartCommandType {
 				d.dispatchCommand(ctx, cmd)
 			}
 		}
+		d.mu.Lock()
+		updating = d.updating
+		d.mu.Unlock()
 	}
-	if !updating && !versionMismatch {
+	if !updating {
+		for _, cmd := range hb.PendingCommands {
+			if cmd.Type != restartCommandType {
+				d.dispatchCommand(ctx, cmd)
+			}
+		}
 		for _, clip := range hb.PendingClips {
 			d.dispatchClip(ctx, clip)
 		}
@@ -1530,7 +1568,7 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	return time.Duration(sec) * time.Second, nil
 }
 
-func (d *Daemon) maybeStartUpdate(ctx context.Context, targetTag, releaseRepo string) {
+func (d *Daemon) maybeStartUpdate(ctx context.Context, targetTag string) {
 	d.mu.Lock()
 	if d.updating {
 		d.mu.Unlock()
@@ -1558,10 +1596,7 @@ func (d *Daemon) maybeStartUpdate(ctx context.Context, targetTag, releaseRepo st
 	d.updating = true
 	d.mu.Unlock()
 
-	repo := strings.TrimSpace(releaseRepo)
-	if repo == "" {
-		repo = d.cfg.ReleaseRepo
-	}
+	repo := d.cfg.ReleaseRepo
 	d.logger.Info("Starting server-directed daemon update",
 		"current_version", d.cfg.DaemonVersion,
 		"target_version", targetTag,

@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -249,8 +250,6 @@ func main() {
 		}
 	}
 
-	updater.CleanupOldBinary()
-
 	defaultConfigPath := os.Getenv("STREAM_CAB_CONFIG")
 	configPath := flag.String("config", defaultConfigPath, "Path to daemon.json config file")
 	logFileFlag := flag.String("log-file", "", "Path to rolling log file (defaults to <data_dir>/daemon.log; '-' disables file logging)")
@@ -261,6 +260,18 @@ func main() {
 	taskNameFlag := flag.String("task-name", defaultTaskName, "Windows Scheduled Task name to restart after server-directed update ('' disables auto-restart)")
 	disableAutoSync := flag.Bool("disable-auto-sync", false, "Disable server-directed lockstep binary updates")
 	flag.Parse()
+
+	exePath, _ := os.Executable()
+	taskName := strings.TrimSpace(*taskNameFlag)
+	if exePath != "" {
+		if rolledBack, badVer, rbErr := updater.BeginStartupCheck(exePath, 2); rbErr != nil {
+			fmt.Fprintf(os.Stderr, "startup rollback check error: %v\n", rbErr)
+		} else if rolledBack {
+			fmt.Fprintf(os.Stderr, "updated daemon %s failed to start repeatedly; rolled back to previous version\n", badVer)
+			scheduleSelfRestart(taskName, slog.Default())
+			return
+		}
+	}
 
 	logLevel := logging.ParseLevel(envOr("STREAM_CAB_LOG_LEVEL", "LOG_LEVEL"))
 	cfg, cfgErr := loadDaemonConfig(*configPath)
@@ -288,6 +299,14 @@ func main() {
 
 	if cfgErr != nil {
 		logger.Error("Daemon configuration error", "err", cfgErr)
+		if exePath != "" && updater.HasPendingUpdate(exePath) {
+			if badVer, rbErr := updater.Rollback(exePath); rbErr != nil {
+				logger.Error("Automatic rollback after config error failed", "err", rbErr)
+			} else {
+				logger.Warn("Rolled back pending daemon update after config error; restarting previous version", "bad_version", badVer)
+				scheduleSelfRestart(taskName, logger)
+			}
+		}
 		if closer != nil {
 			_ = closer.Close()
 		}
@@ -333,7 +352,19 @@ func main() {
 		ManualRecording:  !autoStart,
 		Logger:           logger,
 	}
-	taskName := strings.TrimSpace(*taskNameFlag)
+	healthyCh := make(chan struct{})
+	var healthyOnce sync.Once
+	daemonCfg.IsBlockedVersion = func(tag string) bool {
+		return exePath != "" && updater.IsRolledBackVersion(exePath, tag, time.Now().UTC())
+	}
+	daemonCfg.OnHeartbeatOK = func() {
+		healthyOnce.Do(func() { close(healthyCh) })
+		if exePath != "" {
+			if confirmed := updater.ConfirmHealthy(exePath, version); confirmed != "" {
+				logger.Info("Confirmed healthy daemon update; removed rollback binary", "version", confirmed)
+			}
+		}
+	}
 	daemonCfg.PrepareRestart = func() (func(), error) {
 		return prepareRestart(taskName, stop, logger)
 	}
@@ -392,6 +423,32 @@ func main() {
 		"auto_sync", !*disableAutoSync,
 		"task_name", *taskNameFlag,
 	)
+
+	if exePath != "" && updater.HasPendingUpdate(exePath) && !*disableAutoSync {
+		go func() {
+			timer := time.NewTimer(2 * time.Minute)
+			defer timer.Stop()
+			select {
+			case <-healthyCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				if !updater.HasPendingUpdate(exePath) {
+					return
+				}
+				logger.Error("Updated daemon did not complete a healthy heartbeat within 2m; rolling back", "version", version)
+				badVer, rbErr := updater.Rollback(exePath)
+				if rbErr != nil {
+					logger.Error("Automatic daemon rollback failed", "err", rbErr)
+					return
+				}
+				logger.Warn("Rolled back failed daemon update; restarting previous version", "bad_version", badVer)
+				scheduleSelfRestart(taskName, logger)
+				stop()
+			}
+		}()
+	}
 
 	dm.Run(ctx)
 }

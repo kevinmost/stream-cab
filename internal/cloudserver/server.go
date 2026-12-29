@@ -58,8 +58,6 @@ const (
 	inviteTTL              = 14 * 24 * time.Hour
 	maxTimelineHLSSegments = 24000 // 24 hours of 4-second segments, and some to spare
 	timelineCacheTTL       = 2 * time.Second
-	releaseCacheTTL        = 10 * time.Minute
-	releaseErrCacheTTL     = 5 * time.Minute
 	inviteCodeAlphabet     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 )
 
@@ -79,11 +77,10 @@ type Config struct {
 	ActivePollSec   int
 	ActiveWindow    time.Duration
 	Logger          *slog.Logger
-	ServerVersion   string
-	ReleaseRepo     string
-	ReleaseAPIBase  string
-	ReleaseCheckTTL time.Duration
-	TunnelRecheck   time.Duration // how often a live cab tunnel's token is re-validated
+	ServerVersion string
+	ReleaseRepo   string
+	CanaryCabID   string
+	TunnelRecheck time.Duration // how often a live cab tunnel's token is re-validated
 	ContactEmail    string
 	CacheDir        string // directory for bounded VPS LRU media cache (empty disables disk caching)
 	CacheMaxBytes   int64  // max bytes for VPS LRU media cache (defaults to DefaultCacheMaxBytes)
@@ -115,10 +112,9 @@ type Server struct {
 	timelineGen   map[string]uint64
 	timelineTTL   time.Duration
 
-	releaseMu        sync.Mutex
-	cachedLatestTag  string
-	cachedLatestTime time.Time
-	cachedLatestTTL  time.Duration
+	canaryMu            sync.Mutex
+	canarySelectedCabID string
+	canaryVerified      bool
 
 	autoSaveStampMu   sync.Mutex
 	autoSaveStamped   map[string]bool
@@ -152,9 +148,6 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 	}
 	if strings.TrimSpace(cfg.ReleaseRepo) == "" {
 		cfg.ReleaseRepo = defaultReleaseRepo
-	}
-	if cfg.ReleaseCheckTTL <= 0 {
-		cfg.ReleaseCheckTTL = releaseCacheTTL
 	}
 	if cfg.TunnelRecheck <= 0 {
 		cfg.TunnelRecheck = defaultTunnelRecheck
@@ -713,51 +706,52 @@ func slugifyFilename(title string) string {
 	return s
 }
 
-// --- Release tag cache ---
+// --- Release tag pinning & canary rollout ---
 
-func (s *Server) desiredDaemonVersion(ctx context.Context) string {
-	s.releaseMu.Lock()
-	if !s.cachedLatestTime.IsZero() && time.Since(s.cachedLatestTime) < s.cachedLatestTTL {
-		cached := s.cachedLatestTag
-		s.releaseMu.Unlock()
-		return cached
-	}
-	s.releaseMu.Unlock()
-
-	fallback := ""
+func (s *Server) desiredDaemonVersion() string {
 	if updater.IsValidTag(s.cfg.ServerVersion) {
-		fallback = s.cfg.ServerVersion
+		return s.cfg.ServerVersion
 	}
+	return ""
+}
 
-	// Only contact GitHub when an explicit API base is set (tests) or we are running a tagged release build.
-	if s.cfg.ReleaseAPIBase == "" && fallback == "" {
+// desiredDaemonVersionForCab returns the server's release tag for the canary cab first,
+// holding other cabs on their current version until one cab checks in healthy on the target tag.
+func (s *Server) desiredDaemonVersionForCab(cabID, reportedVersion string) string {
+	target := s.desiredDaemonVersion()
+	if target == "" {
 		return ""
 	}
+	s.canaryMu.Lock()
+	defer s.canaryMu.Unlock()
 
-	fetchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	gh := &updater.Updater{
-		Repo:       s.cfg.ReleaseRepo,
-		APIBaseURL: s.cfg.ReleaseAPIBase,
-		HTTPClient: &http.Client{Timeout: 2 * time.Second},
+	if reportedVersion == target {
+		if !s.canaryVerified {
+			s.canaryVerified = true
+			s.cfg.Logger.Info("Canary cab verified on target daemon version; opening rollout to all cabs",
+				"cab_id", cabID, "target_version", target)
+		}
+		return target
 	}
-	tag, err := gh.FetchLatestTag(fetchCtx)
-
-	s.releaseMu.Lock()
-	defer s.releaseMu.Unlock()
-	s.cachedLatestTime = time.Now()
-	if err == nil && updater.IsValidTag(tag) {
-		s.cachedLatestTag = tag
-		s.cachedLatestTTL = s.cfg.ReleaseCheckTTL
-		return tag
+	if s.canaryVerified {
+		return target
 	}
-	if err != nil {
-		s.cfg.Logger.Debug("Failed to refresh latest GitHub release tag; using fallback", "repo", s.cfg.ReleaseRepo, "fallback", fallback, "err", err)
+	if canary := strings.TrimSpace(s.cfg.CanaryCabID); canary != "" {
+		if cabID == canary {
+			return target
+		}
+		return ""
 	}
-	s.cachedLatestTag = fallback
-	s.cachedLatestTTL = releaseErrCacheTTL
-	return fallback
+	if s.canarySelectedCabID == "" {
+		s.canarySelectedCabID = cabID
+		s.cfg.Logger.Info("Selected canary cab for daemon rollout",
+			"cab_id", cabID, "target_version", target)
+		return target
+	}
+	if cabID == s.canarySelectedCabID {
+		return target
+	}
+	return ""
 }
 
 // --- Google OAuth (single central client, openid-only sign-in) ---
@@ -3448,7 +3442,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		"arcade":                 s.toAdminArcadeView(arcade),
 		"is_arcade_owner":        s.isArcadeOwner(r.Context(), arcade, u.GoogleSub),
 		"server_version":         s.cfg.ServerVersion,
-		"desired_daemon_version": s.desiredDaemonVersion(r.Context()),
+		"desired_daemon_version": s.desiredDaemonVersion(),
 		"public_url":             s.cfg.PublicBaseURL,
 		"supported_games":        gamedetect.SupportedGames(),
 		"players":                s.adminPlayers(r.Context(), arcade, profiles),
@@ -4251,7 +4245,7 @@ func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"delete_clip_ids":      s.takeClipDeletes(cab.ID),
 		"next_poll_sec":        nextPoll,
 		"server_version":       s.cfg.ServerVersion,
-		"desired_version":      s.desiredDaemonVersion(r.Context()),
+		"desired_version":      s.desiredDaemonVersionForCab(cab.ID, hb.DaemonVersion),
 		"release_repo":         s.cfg.ReleaseRepo,
 		"pending_commands":     pendingCmds,
 		"pending_clips":        pendingClips,

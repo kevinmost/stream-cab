@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -517,28 +516,19 @@ func TestMultiTenantAdminIsolationAndPlayers(t *testing.T) {
 	}
 }
 
-func TestHeartbeatDesiredVersionCached(t *testing.T) {
-	var hits atomic.Int32
-	fakeGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"tag_name":"v0.6.0"}`))
-	}))
-	defer fakeGH.Close()
-
+func TestHeartbeatDesiredVersionPinnedAndCanary(t *testing.T) {
 	h := newAdminTestHarness(t, func(cfg *Config) {
-		cfg.ServerVersion = "v0.5.0"
-		cfg.ReleaseAPIBase = fakeGH.URL
-		cfg.ReleaseCheckTTL = 10 * time.Minute
+		cfg.ServerVersion = "v0.6.0"
 	})
 	superCl := h.loginAs("super")
 	h.createArcade(superCl, `{"name":"Ver Arc","slug":"ver-arc"}`)
-	_, tok := h.createCab(superCl, "ver-arc", `{"id":"ver-cab","name":"Ver Cab"}`)
+	_, tok1 := h.createCab(superCl, "ver-arc", `{"id":"cab-1","name":"Cab 1"}`)
+	_, tok2 := h.createCab(superCl, "ver-arc", `{"id":"cab-2","name":"Cab 2"}`)
 
-	_, hb1 := h.daemonHeartbeat(tok, map[string]any{"daemon_version": "v0.5.0"})
-	_, hb2 := h.daemonHeartbeat(tok, map[string]any{"daemon_version": "v0.5.0"})
-	if hb1["desired_version"] != "v0.6.0" || hb2["desired_version"] != "v0.6.0" {
-		t.Fatalf("expected cached desired_version v0.6.0, got %v / %v", hb1["desired_version"], hb2["desired_version"])
+	// First cab checking in on old version is selected as automatic canary.
+	_, hb1 := h.daemonHeartbeat(tok1, map[string]any{"daemon_version": "v0.5.0"})
+	if hb1["desired_version"] != "v0.6.0" {
+		t.Fatalf("canary cab-1 desired_version = %v, want v0.6.0", hb1["desired_version"])
 	}
 	if _, ok := hb1["pending_commands"].([]any); !ok {
 		t.Fatalf("expected non-null pending_commands array, got %T", hb1["pending_commands"])
@@ -549,8 +539,52 @@ func TestHeartbeatDesiredVersionCached(t *testing.T) {
 	if _, ok := hb1["pending_jobs"].([]any); !ok {
 		t.Fatalf("expected non-null pending_jobs array, got %T", hb1["pending_jobs"])
 	}
-	if hits.Load() != 1 {
-		t.Fatalf("expected 1 cached GitHub release fetch, got %d", hits.Load())
+
+	// Second cab is held back until canary checks in healthy on v0.6.0.
+	_, hb2 := h.daemonHeartbeat(tok2, map[string]any{"daemon_version": "v0.5.0"})
+	if hb2["desired_version"] != "" {
+		t.Fatalf("non-canary cab-2 desired_version = %v, want empty", hb2["desired_version"])
+	}
+
+	// Once cab-1 checks in on v0.6.0, rollout opens to cab-2.
+	_, hb1OK := h.daemonHeartbeat(tok1, map[string]any{"daemon_version": "v0.6.0"})
+	if hb1OK["desired_version"] != "v0.6.0" {
+		t.Fatalf("verified cab-1 desired_version = %v, want v0.6.0", hb1OK["desired_version"])
+	}
+	_, hb2Open := h.daemonHeartbeat(tok2, map[string]any{"daemon_version": "v0.5.0"})
+	if hb2Open["desired_version"] != "v0.6.0" {
+		t.Fatalf("opened cab-2 desired_version = %v, want v0.6.0", hb2Open["desired_version"])
+	}
+
+	// Explicit CanaryCabID holds cab-1 until cab-2 reports v0.6.0.
+	hExp := newAdminTestHarness(t, func(cfg *Config) {
+		cfg.ServerVersion = "v0.7.0"
+		cfg.CanaryCabID = "cab-2"
+	})
+	superExp := hExp.loginAs("super")
+	hExp.createArcade(superExp, `{"name":"Exp Arc","slug":"exp-arc"}`)
+	_, expTok1 := hExp.createCab(superExp, "exp-arc", `{"id":"cab-1","name":"Cab 1"}`)
+	_, expTok2 := hExp.createCab(superExp, "exp-arc", `{"id":"cab-2","name":"Cab 2"}`)
+	if _, hb := hExp.daemonHeartbeat(expTok1, map[string]any{"daemon_version": "v0.6.0"}); hb["desired_version"] != "" {
+		t.Fatalf("explicit canary held cab-1 got %v, want empty", hb["desired_version"])
+	}
+	if _, hb := hExp.daemonHeartbeat(expTok2, map[string]any{"daemon_version": "v0.6.0"}); hb["desired_version"] != "v0.7.0" {
+		t.Fatalf("explicit canary cab-2 got %v, want v0.7.0", hb["desired_version"])
+	}
+	hExp.daemonHeartbeat(expTok2, map[string]any{"daemon_version": "v0.7.0"})
+	if _, hb := hExp.daemonHeartbeat(expTok1, map[string]any{"daemon_version": "v0.6.0"}); hb["desired_version"] != "v0.7.0" {
+		t.Fatalf("cab-1 after explicit canary verified got %v, want v0.7.0", hb["desired_version"])
+	}
+
+	// Dev server version returns empty desired_version.
+	hDev := newAdminTestHarness(t, func(cfg *Config) {
+		cfg.ServerVersion = "dev"
+	})
+	superDev := hDev.loginAs("super")
+	hDev.createArcade(superDev, `{"name":"Dev Arc","slug":"dev-arc"}`)
+	_, devTok := hDev.createCab(superDev, "dev-arc", `{"id":"cab-d","name":"Cab D"}`)
+	if _, hb := hDev.daemonHeartbeat(devTok, map[string]any{"daemon_version": "v0.6.0"}); hb["desired_version"] != "" {
+		t.Fatalf("dev server desired_version = %v, want empty", hb["desired_version"])
 	}
 }
 
