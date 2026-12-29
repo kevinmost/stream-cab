@@ -163,13 +163,13 @@ func (m *DVRManager) renderStoryboard(ctx context.Context, safeID, srcPath strin
 			"-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
 			"-skip_frame", "nokey", "-i", srcPath,
 			"-vf", filter,
-			"-frames:v", "1", "-q:v", "7", tmpPath,
+			"-strict", "unofficial", "-frames:v", "1", "-q:v", "7", tmpPath,
 		},
 		{
 			"-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
 			"-i", srcPath,
 			"-vf", filter,
-			"-frames:v", "1", "-q:v", "7", tmpPath,
+			"-strict", "unofficial", "-frames:v", "1", "-q:v", "7", tmpPath,
 		},
 	}
 

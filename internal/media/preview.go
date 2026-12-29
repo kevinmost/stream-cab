@@ -28,13 +28,17 @@ func (m *DVRManager) SaveSongPreview(songStart time.Time, img image.Image) (stri
 	if m.spritesDir == "" || img == nil || songStart.IsZero() {
 		return "", nil
 	}
+	name := SongPreviewFilename(songStart)
+	outPath := filepath.Join(m.spritesDir, name)
+	toEncode := downscaleBox(img, songPreviewMaxWidth, songPreviewMaxHeight)
+
+	// Serialize writes per target filename so concurrent saves do not collide on Windows rename.
+	unlock := m.lockKey("preview:" + name)
+	defer unlock()
+
 	if err := os.MkdirAll(m.spritesDir, 0o755); err != nil {
 		return "", fmt.Errorf("create sprites dir: %w", err)
 	}
-	name := SongPreviewFilename(songStart)
-	outPath := filepath.Join(m.spritesDir, name)
-
-	toEncode := downscaleBox(img, songPreviewMaxWidth, songPreviewMaxHeight)
 
 	f, err := os.CreateTemp(m.spritesDir, name+".*.tmp")
 	if err != nil {

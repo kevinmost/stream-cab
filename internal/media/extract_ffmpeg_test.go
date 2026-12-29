@@ -331,9 +331,15 @@ func TestExtractFromHLSMultiGenerationAndDedup(t *testing.T) {
 	}
 	base := time.Now().Add(-120 * time.Second).UTC().Truncate(time.Second)
 
-	makeGen := func(gen string, startSec, durSec int) []HLSSegment {
-		mkvPath := filepath.Join(dataDir, gen+".mkv")
-		cutCopyMKV(t, ffmpegBin, srcPath, mkvPath, startSec, durSec)
+	segPattern := filepath.Join(dataDir, "part-%d.mkv")
+	runTool(t, ffmpegBin,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-i", srcPath, "-c", "copy", "-map", "0",
+		"-f", "segment", "-segment_time", "16", "-reset_timestamps", "1",
+		segPattern,
+	)
+
+	makeGen := func(gen, mkvPath string, startSec int) []HLSSegment {
 		initFile := fmt.Sprintf("init-%s.mp4", gen)
 		segPattern := fmt.Sprintf("seg-%s-%%06d.m4s", gen)
 		m3u8Name := fmt.Sprintf("gen-%s.m3u8", gen)
@@ -350,10 +356,10 @@ func TestExtractFromHLSMultiGenerationAndDedup(t *testing.T) {
 		return entriesToSegments(gen, initFile, base.Add(time.Duration(startSec)*time.Second), entries)
 	}
 
-	g1 := makeGen("g1", 0, 16)
-	g2 := makeGen("g2", 16, 16)
-	g3 := makeGen("g3", 32, 16)
-	g2dup := makeGen("g2dup", 16, 16)
+	g1 := makeGen("g1", filepath.Join(dataDir, "part-0.mkv"), 0)
+	g2 := makeGen("g2", filepath.Join(dataDir, "part-1.mkv"), 16)
+	g3 := makeGen("g3", filepath.Join(dataDir, "part-2.mkv"), 32)
+	g2dup := makeGen("g2dup", filepath.Join(dataDir, "part-1.mkv"), 16)
 	all := append(append(append([]HLSSegment(nil), g1...), g2...), g3...)
 
 	mgr := NewDVRManager("", 6*time.Hour, filepath.Join(dataDir, "clips"), filepath.Join(dataDir, "sprites"), filepath.Join(dataDir, "tmp"), "", ffmpegBin, ffprobeBin, nil)
