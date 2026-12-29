@@ -529,6 +529,7 @@ func TestPlaylistSnapshotMonotonicSeqAndUnlockBackfillWindow(t *testing.T) {
 	}
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
 	dvr.SetHLSDir(hlsDir)
+	beforeEpoch := time.Now().UTC().Unix()
 	hls := NewHLSManager(dvr)
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -553,7 +554,6 @@ func TestPlaylistSnapshotMonotonicSeqAndUnlockBackfillWindow(t *testing.T) {
 	})
 	hls.mu.Unlock()
 
-	beforeEpoch := time.Now().UTC().Unix()
 	vis, mseq, dseq, epoch := hls.PlaylistSnapshot()
 	if len(vis) != 3 || mseq != 0 || dseq != 0 || epoch < beforeEpoch {
 		t.Fatalf("initial snapshot: len=%d mseq=%d dseq=%d epoch=%d (want >=%d)", len(vis), mseq, dseq, epoch, beforeEpoch)
