@@ -10,6 +10,13 @@ import {
   useRef,
   useState,
 } from "react";
+import {
+  DEFAULT_SONG_FILTER,
+  type SongFilterState,
+  type SongOutcome,
+  filterTimelineSongs,
+  hasActiveSongFilter,
+} from "../lib/filters";
 import { formatClockTime, formatDuration, formatScoreShort, formatSpanDuration, gradeForScore, scrollBehavior, songClipTitle } from "../lib/hub";
 import type {
   CabView,
@@ -136,6 +143,11 @@ export function DvrTimeline({
       leftPct: number;
       widthPct: number;
       isMe: boolean;
+      title: string;
+      chart: string;
+      playerLabel: string;
+      plate: string;
+      songOutcome: SongOutcome;
       pillLabel: string;
       clipTitle: string;
       tooltip: string;
@@ -248,6 +260,15 @@ export function DvrTimeline({
         const tipDetails = [p?.label, p?.chart, exactScore || scoreK, gradeForScore(p?.score)].filter(Boolean).join(" ");
         const plate = p?.plate ? `${p.plate} GAME` : "";
         const tooltip = [baseTitle || "Song", tipDetails, plate, resultLabel].filter(Boolean).join(" — ");
+        const isFailed = song.outcome === "failed" || p?.result === "failed";
+        const isEndedEarly = song.outcome === "ended_early";
+        const songOutcome: SongOutcome = isFailed
+          ? "failed"
+          : isEndedEarly
+            ? "ended_early"
+            : p?.result === "passed" || (p?.score ?? 0) > 0
+              ? "passed"
+              : "";
 
         lanes[laneIdx].songs.push({
           key: `s${s}-song-${song.start_time}-${idx}`,
@@ -257,6 +278,11 @@ export function DvrTimeline({
           leftPct,
           widthPct,
           isMe: Boolean(p?.is_me),
+          title: baseTitle,
+          chart: p?.chart?.trim() || "",
+          playerLabel: p?.label?.trim() || "",
+          plate: p?.plate?.trim() || "",
+          songOutcome,
           pillLabel,
           clipTitle,
           tooltip,
@@ -272,6 +298,11 @@ export function DvrTimeline({
     return { sideLanes: visibleLanes, mySets: mine };
   }, [annotations, maxEndMs, minStartMs, songs, spanMs]);
   const [mySetCursor, setMySetCursor] = useState(0);
+  const [songFilter, setSongFilter] = useState<SongFilterState>(DEFAULT_SONG_FILTER);
+
+  useEffect(() => {
+    setSongFilter(DEFAULT_SONG_FILTER);
+  }, [cab.id]);
 
   const [startMs, setStartMs] = useState(0);
   const [endMs, setEndMs] = useState(0);
@@ -1267,9 +1298,40 @@ export function DvrTimeline({
     seekVideoToWallMs(song.seekMs);
     zoomToSelection(nextStart, nextEnd);
   };
-  const songsInTimeline = sideLanes
-    .flatMap((lane) => lane.songs.map((song) => ({ laneLabel: lane.label, song })))
-    .sort((a, b) => b.song.startMs - a.song.startMs);
+  const songsInTimeline = useMemo(
+    () =>
+      sideLanes
+        .flatMap((lane) =>
+          lane.songs.map((song) => ({
+            laneLabel: lane.label,
+            song,
+            title: song.title,
+            chart: song.chart,
+            playerLabel: song.playerLabel,
+            plate: song.plate,
+            outcome: song.songOutcome,
+            pillLabel: song.pillLabel,
+            isMe: song.isMe,
+          })),
+        )
+        .sort((a, b) => b.song.startMs - a.song.startMs),
+    [sideLanes],
+  );
+  const songFilterActive = hasActiveSongFilter(songFilter);
+  const filteredSongsInTimeline = useMemo(
+    () => filterTimelineSongs(songsInTimeline, songFilter),
+    [songsInTimeline, songFilter],
+  );
+  const hasMySongs = useMemo(() => songsInTimeline.some((s) => s.isMe), [songsInTimeline]);
+  const hasSDCharts = useMemo(
+    () => songsInTimeline.some((s) => /^[SD]\d/i.test(s.chart)),
+    [songsInTimeline],
+  );
+  const hasSongOutcomes = useMemo(
+    () => songsInTimeline.some((s) => s.outcome === "passed" || s.outcome === "failed"),
+    [songsInTimeline],
+  );
+  const showSongFilterHeader = songsInTimeline.length > 1 || songFilterActive;
 
   return (
     <div className="space-y-4">
@@ -1880,29 +1942,181 @@ export function DvrTimeline({
           {songsInTimeline.length > 0 ? (
             <details className="rounded-xl border border-border bg-bg/50">
               <summary className="flex min-h-11 cursor-pointer items-center justify-between px-3.5 text-xs font-semibold text-muted transition hover:text-ink">
-                <span>Songs in timeline ({songsInTimeline.length})</span>
+                <span>
+                  {songFilterActive
+                    ? `Songs in timeline (${filteredSongsInTimeline.length} of ${songsInTimeline.length})`
+                    : `Songs in timeline (${songsInTimeline.length})`}
+                </span>
               </summary>
+              {showSongFilterHeader ? (
+                <div className="space-y-2 border-t border-border/60 bg-surface/60 p-2.5">
+                  <div className="relative">
+                    <input
+                      type="search"
+                      aria-label="Filter timeline songs"
+                      placeholder="Search song, chart, or player…"
+                      value={songFilter.query}
+                      onChange={(e) =>
+                        setSongFilter((prev) => ({ ...prev, query: e.target.value }))
+                      }
+                      className="min-h-11 w-full rounded-lg border border-border-strong bg-bg px-3 pr-11 text-base text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:min-h-9 sm:pr-9 sm:text-sm"
+                    />
+                    {songFilter.query ? (
+                      <button
+                        type="button"
+                        aria-label="Clear song search"
+                        onClick={() => setSongFilter((prev) => ({ ...prev, query: "" }))}
+                        className="absolute inset-y-0 right-0 inline-flex min-w-11 items-center justify-center rounded-r-lg text-sm font-semibold text-subtle transition hover:text-ink sm:min-w-9"
+                      >
+                        ×
+                      </button>
+                    ) : null}
+                  </div>
+                  {hasMySongs ||
+                  songFilter.onlyMine ||
+                  hasSDCharts ||
+                  songFilter.chartMode !== "all" ||
+                  hasSongOutcomes ||
+                  songFilter.outcome !== "all" ||
+                  songFilterActive ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {hasMySongs || songFilter.onlyMine ? (
+                        <button
+                          type="button"
+                          aria-pressed={songFilter.onlyMine}
+                          onClick={() =>
+                            setSongFilter((prev) => ({ ...prev, onlyMine: !prev.onlyMine }))
+                          }
+                          className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition sm:min-h-8 ${
+                            songFilter.onlyMine
+                              ? "border-sky-400/65 bg-sky-500/20 text-sky-100"
+                              : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
+                          }`}
+                        >
+                          Mine
+                        </button>
+                      ) : null}
+                      {hasSDCharts || songFilter.chartMode !== "all" ? (
+                        <div
+                          role="group"
+                          aria-label="Filter songs by chart mode"
+                          className="inline-flex items-center gap-1"
+                        >
+                          {(
+                            [
+                              ["singles", "S", "Singles"],
+                              ["doubles", "D", "Doubles"],
+                            ] as const
+                          ).map(([mode, shortLabel, label]) => {
+                            const active = songFilter.chartMode === mode;
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                aria-pressed={active}
+                                aria-label={label}
+                                title={label}
+                                onClick={() =>
+                                  setSongFilter((prev) => ({
+                                    ...prev,
+                                    chartMode: prev.chartMode === mode ? "all" : mode,
+                                  }))
+                                }
+                                className={`min-h-11 min-w-11 rounded-lg border px-2.5 text-xs font-semibold transition sm:min-h-8 sm:min-w-8 ${
+                                  active
+                                    ? "border-accent/65 bg-accent/20 text-ink"
+                                    : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
+                                }`}
+                              >
+                                {shortLabel}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                      {hasSongOutcomes || songFilter.outcome !== "all" ? (
+                        <div
+                          role="group"
+                          aria-label="Filter songs by outcome"
+                          className="inline-flex items-center gap-1"
+                        >
+                          {(
+                            [
+                              ["passed", "Passed"],
+                              ["failed", "Failed"],
+                            ] as const
+                          ).map(([value, label]) => {
+                            const active = songFilter.outcome === value;
+                            return (
+                              <button
+                                key={value}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() =>
+                                  setSongFilter((prev) => ({
+                                    ...prev,
+                                    outcome: prev.outcome === value ? "all" : value,
+                                  }))
+                                }
+                                className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition sm:min-h-8 ${
+                                  active
+                                    ? "border-accent/65 bg-accent/20 text-ink"
+                                    : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
+                                }`}
+                              >
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                      {songFilterActive ? (
+                        <button
+                          type="button"
+                          onClick={() => setSongFilter(DEFAULT_SONG_FILTER)}
+                          className="ml-auto min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 text-xs font-semibold text-ink transition hover:bg-border sm:min-h-8"
+                        >
+                          Clear
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
               <div className="max-h-64 divide-y divide-border/60 overflow-y-auto border-t border-border/60">
-                {songsInTimeline.map(({ laneLabel, song }) => (
-                  <button
-                    key={`list-${song.key}`}
-                    type="button"
-                    onClick={() => selectSong(song)}
-                    className="flex min-h-11 w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition hover:bg-elevated/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
-                  >
-                    <span className="min-w-0 flex-1">
-                      <span className="mr-1.5 font-mono text-[10px] font-semibold text-subtle">
-                        {laneLabel}
+                {filteredSongsInTimeline.length === 0 ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3 text-xs text-muted">
+                    <span>No songs match your filters.</span>
+                    <button
+                      type="button"
+                      onClick={() => setSongFilter(DEFAULT_SONG_FILTER)}
+                      className="min-h-11 rounded-lg border border-border-strong bg-elevated px-3 text-xs font-semibold text-ink transition hover:bg-border sm:min-h-8"
+                    >
+                      Clear filters
+                    </button>
+                  </div>
+                ) : (
+                  filteredSongsInTimeline.map(({ laneLabel, song }) => (
+                    <button
+                      key={`list-${song.key}`}
+                      type="button"
+                      onClick={() => selectSong(song)}
+                      className="flex min-h-11 w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition hover:bg-elevated/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="mr-1.5 font-mono text-[10px] font-semibold text-subtle">
+                          {laneLabel}
+                        </span>
+                        <span className={song.isMe ? "font-semibold text-sky-200" : "font-medium text-ink"}>
+                          {song.pillLabel}
+                        </span>
                       </span>
-                      <span className={song.isMe ? "font-semibold text-sky-200" : "font-medium text-ink"}>
-                        {song.pillLabel}
+                      <span className="shrink-0 font-mono text-[11px] text-subtle">
+                        {formatClockTime(song.startMs, timezone, false)}
                       </span>
-                    </span>
-                    <span className="shrink-0 font-mono text-[11px] text-subtle">
-                      {formatClockTime(song.startMs, timezone, false)}
-                    </span>
-                  </button>
-                ))}
+                    </button>
+                  ))
+                )}
               </div>
             </details>
           ) : null}

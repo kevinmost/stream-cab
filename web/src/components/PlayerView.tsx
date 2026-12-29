@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { APIError, type ArcadeAPI } from "../lib/api";
+import {
+  type ClipFilterState,
+  DEFAULT_CLIP_FILTER,
+  clipIsFailed,
+  filterClips,
+  hasActiveClipFilter,
+} from "../lib/filters";
 import { arcadeLoginURL, scrollBehavior, upsertByID } from "../lib/hub";
 import { clipRetentionText, clipsFullMessage } from "../lib/storage";
 import type { CabView, ClipItem, JobItem, PlayerAccess } from "../types";
@@ -62,9 +69,23 @@ export function PlayerView({
 }: PlayerViewProps) {
   const { confirm, dialog: confirmDialog } = useConfirmDialog();
   const [activeClipID, setActiveClipID] = useState<string | null>(null);
+  const [clipFilter, setClipFilter] = useState<ClipFilterState>(DEFAULT_CLIP_FILTER);
   const [visibleClipCount, setVisibleClipCount] = useState(CLIPS_PAGE_SIZE);
   const [uploadingClipIDs, setUploadingClipIDs] = useState<Set<string>>(() => new Set());
   const [deletingClipIDs, setDeletingClipIDs] = useState<Set<string>>(() => new Set());
+
+  const updateClipFilter = useCallback(
+    (updater: ClipFilterState | ((prev: ClipFilterState) => ClipFilterState)) => {
+      setClipFilter(updater);
+      setVisibleClipCount(CLIPS_PAGE_SIZE);
+    },
+    [],
+  );
+
+  const resetClipFilter = useCallback(() => {
+    setClipFilter(DEFAULT_CLIP_FILTER);
+    setVisibleClipCount(CLIPS_PAGE_SIZE);
+  }, []);
 
   const mountedRef = useRef(true);
   const clipsSectionRef = useRef<HTMLElement | null>(null);
@@ -106,10 +127,28 @@ export function PlayerView({
     [clips],
   );
 
+  const filteredClips = useMemo(
+    () => filterClips(sortedClips, clipFilter),
+    [sortedClips, clipFilter],
+  );
+  const clipFilterActive = hasActiveClipFilter(clipFilter);
+  const hasAutoSavedClips = useMemo(
+    () => sortedClips.some((c) => Boolean(c.auto_saved)),
+    [sortedClips],
+  );
+  const hasFailedClips = useMemo(
+    () => sortedClips.some((c) => clipIsFailed(c)),
+    [sortedClips],
+  );
+  const showSourceFilter = hasAutoSavedClips || clipFilter.source !== "all";
+  const showOutcomeFilter = hasFailedClips || hasAutoSavedClips || clipFilter.outcome !== "all";
+  const showCabFilter = cabs.length > 1 || Boolean(clipFilter.cabID);
+  const showClipFilterBar = sortedClips.length > 1 || clipFilterActive;
+
   // Keep the playing clip mounted when newer clips push it past the visible count.
-  const activeClipIndex = sortedClips.findIndex((c) => c.id === activeClipID);
-  const visibleClips = sortedClips.slice(0, Math.max(visibleClipCount, activeClipIndex + 1));
-  const hiddenClipCount = sortedClips.length - visibleClips.length;
+  const activeClipIndex = filteredClips.findIndex((c) => c.id === activeClipID);
+  const visibleClips = filteredClips.slice(0, Math.max(visibleClipCount, activeClipIndex + 1));
+  const hiddenClipCount = filteredClips.length - visibleClips.length;
 
   const cabByID = useMemo(() => new Map(cabs.map((c) => [c.id, c])), [cabs]);
 
@@ -262,9 +301,148 @@ export function PlayerView({
           </p>
         ) : null}
 
+        {showClipFilterBar ? (
+          <div className="space-y-2.5 rounded-2xl border border-border bg-surface/70 p-3">
+            <div className="relative">
+              <input
+                type="search"
+                aria-label="Search clips"
+                placeholder="Search clips (song, chart, cab)…"
+                value={clipFilter.query}
+                onChange={(e) => updateClipFilter((prev) => ({ ...prev, query: e.target.value }))}
+                className="min-h-11 w-full rounded-xl border border-border-strong bg-bg px-3.5 pr-12 text-base text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:min-h-9 sm:pr-10 sm:text-sm"
+              />
+              {clipFilter.query ? (
+                <button
+                  type="button"
+                  aria-label="Clear clip search"
+                  onClick={() => updateClipFilter((prev) => ({ ...prev, query: "" }))}
+                  className="absolute inset-y-0 right-0 inline-flex min-w-11 items-center justify-center rounded-r-xl text-sm font-semibold text-subtle transition hover:text-ink sm:min-w-9"
+                >
+                  ×
+                </button>
+              ) : null}
+            </div>
+
+            {showSourceFilter || showOutcomeFilter || showCabFilter || clipFilterActive ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {showSourceFilter ? (
+                  <div
+                    role="group"
+                    aria-label="Filter clips by source"
+                    className="inline-flex flex-wrap items-center gap-1"
+                  >
+                    {(
+                      [
+                        ["all", "All"],
+                        ["auto", "Auto"],
+                        ["manual", "Manual"],
+                      ] as const
+                    ).map(([value, label]) => {
+                      const active = clipFilter.source === value;
+                      return (
+                        <button
+                          key={value}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => updateClipFilter((prev) => ({ ...prev, source: value }))}
+                          className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition sm:min-h-8 ${
+                            active
+                              ? "border-accent/65 bg-accent/20 text-ink"
+                              : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {showOutcomeFilter ? (
+                  <div
+                    role="group"
+                    aria-label="Filter clips by outcome"
+                    className="inline-flex flex-wrap items-center gap-1"
+                  >
+                    {(
+                      [
+                        ["all", "All"],
+                        ["passed", "Passed"],
+                        ["failed", "Failed"],
+                      ] as const
+                    ).map(([value, label]) => {
+                      const active = clipFilter.outcome === value;
+                      return (
+                        <button
+                          key={value}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => updateClipFilter((prev) => ({ ...prev, outcome: value }))}
+                          className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition sm:min-h-8 ${
+                            active
+                              ? "border-accent/65 bg-accent/20 text-ink"
+                              : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {showCabFilter ? (
+                  <select
+                    aria-label="Filter by cabinet"
+                    value={clipFilter.cabID}
+                    onChange={(e) =>
+                      updateClipFilter((prev) => ({ ...prev, cabID: e.target.value }))
+                    }
+                    className="min-h-11 rounded-lg border border-border-strong bg-bg px-2.5 text-base text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:min-h-8 sm:text-sm"
+                  >
+                    <option value="">All cabs</option>
+                    {cabs.map((cab) => (
+                      <option key={cab.id} value={cab.id}>
+                        {cab.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+
+                {clipFilterActive ? (
+                  <div className="ml-auto flex flex-wrap items-center gap-2">
+                    <span role="status" className="text-xs text-muted">
+                      Showing {filteredClips.length} of {sortedClips.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={resetClipFilter}
+                      className="min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 text-xs font-semibold text-ink transition hover:bg-border sm:min-h-8"
+                    >
+                      Clear filters
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
         {sortedClips.length === 0 ? (
           <div className="rounded-2xl border border-border bg-surface px-5 py-8 text-center text-sm text-muted">
             {noticeMessage || "Songs you play show up here automatically."}
+          </div>
+        ) : filteredClips.length === 0 ? (
+          <div className="rounded-2xl border border-border bg-surface px-5 py-8 text-center">
+            <p className="text-sm text-muted">No clips match your filters.</p>
+            <button
+              type="button"
+              onClick={resetClipFilter}
+              className="mt-3 inline-flex min-h-11 items-center justify-center rounded-xl border border-border-strong bg-elevated px-4 text-sm font-semibold text-ink transition hover:bg-border sm:min-h-9"
+            >
+              Clear filters
+            </button>
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
