@@ -10,7 +10,8 @@ export type Job =
   | "configure"
   | "launch_obs"
   | "restart_obs"
-  | "install_ffmpeg";
+  | "install_ffmpeg"
+  | "send_logs";
 
 export interface JobState {
   running: boolean;
@@ -102,6 +103,12 @@ function finishedJob(kind: Job, command: CommandStatus): JobState {
         running: false,
         tone: "ok",
         message: command.status_detail || "FFmpeg is installed and ready.",
+      };
+    case "send_logs":
+      return {
+        running: false,
+        tone: "ok",
+        message: command.status_detail || "The cab sent its recent logs.",
       };
     case "split":
       return {

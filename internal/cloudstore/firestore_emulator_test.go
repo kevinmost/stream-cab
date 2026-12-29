@@ -133,4 +133,6 @@ func TestFirestoreEmulatorConformance(t *testing.T) {
 			t.Fatalf("expected %s kept, got %v", id, err)
 		}
 	}
+
+	testLogsAndReports(t, NewCachedStore(st, CacheConfig{}), slug)
 }

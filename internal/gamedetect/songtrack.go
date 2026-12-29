@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/events"
 )
 
 // Tunable song range offsets.
@@ -95,6 +96,7 @@ func (t *AnnotationTracker) RecordSelection(at time.Time, sel DetectedSongResult
 	t.selectionAt = at
 	if t.open != nil && at.Before(t.open.FirstStage) {
 		t.open.Title, t.open.Players = t.preSongInfoLocked(t.open.FirstStage)
+		t.logOpenSongLocked(events.SongUpdated)
 		t.saveLocked()
 	}
 }
@@ -174,6 +176,7 @@ func (t *AnnotationTracker) correctChartsLocked(now time.Time, side int, charts 
 		if p.Chart != charts[i] {
 			p.Chart = charts[i]
 			changed = true
+			t.logSongLocked(events.SongUpdated, songs[i], nil)
 		}
 	}
 	return changed
@@ -245,6 +248,7 @@ func (t *AnnotationTracker) dropDemoSongLocked(now time.Time) bool {
 	if now.Sub(t.open.LastStage) > stageResumeGrace {
 		return t.endOpenSongEarlyLocked()
 	}
+	t.logDroppedLocked("demo_play")
 	t.open = nil
 	t.saveLocked()
 	return false
@@ -276,6 +280,7 @@ func (t *AnnotationTracker) recordBasicLocked(now time.Time, screen Screen) bool
 	}
 	// The result belongs to the open song, so that was played in Basic Mode.
 	start := t.open.FirstStage
+	t.logDroppedLocked("basic_mode")
 	t.open = nil
 	t.saveLocked()
 	return t.extendBasicSpanLocked(start, now)
@@ -360,6 +365,7 @@ func (t *AnnotationTracker) recordStageLocked(now time.Time) bool {
 	t.pendingStageAt = time.Time{}
 	title, players := t.preSongInfoLocked(first)
 	t.open = &openSong{FirstStage: first, LastStage: now, Title: title, Players: players}
+	t.logOpenSongLocked(events.SongStarted)
 	t.openSavedAt = now
 	t.saveLocked()
 	return changed
@@ -444,6 +450,7 @@ func (t *AnnotationTracker) recordOutcomeLocked(now time.Time, outcome string, s
 			next.Title, next.Players = t.open.Title, t.open.chosenPlayers()
 		}
 		next.StartTime = t.songStartLocked(t.open.FirstStage)
+		t.logSongLocked(events.SongEnded, next, t.open)
 		t.open = nil
 		t.appendSongLocked(next)
 		return true
@@ -461,6 +468,7 @@ func (t *AnnotationTracker) recordOutcomeLocked(now time.Time, outcome string, s
 					next.Title, next.Players = last.Title, last.Players
 				}
 				*last = next
+				t.logSongLocked(events.SongUpdated, next, nil)
 				return true
 			case last.Outcome == cloudstore.SongOutcomeFinished && outcome == cloudstore.SongOutcomeFailed:
 				// The first outcome screen decides how the song ended.
@@ -471,11 +479,16 @@ func (t *AnnotationTracker) recordOutcomeLocked(now time.Time, outcome string, s
 				last.EndTime = next.EndTime
 				last.TailSec = next.TailSec
 			}
-			if len(title) > len(last.Title) {
+			longerTitle := len(title) > len(last.Title)
+			if longerTitle {
 				last.Title = title
 			}
-			if mergeSongPlayers(last, players) && hasScore(players) {
+			merged := mergeSongPlayers(last, players)
+			if merged && hasScore(players) {
 				last.ResultAt = now
+			}
+			if merged || longerTitle {
+				t.logSongLocked(events.ResultRead, *last, nil)
 			}
 			return true
 		}
@@ -491,6 +504,7 @@ func (t *AnnotationTracker) recordOutcomeLocked(now time.Time, outcome string, s
 	if outcome == cloudstore.SongOutcomeFailed {
 		next.Title, next.Players = t.preSongInfoLocked(next.StartTime)
 	}
+	t.logSongLocked(events.SongEnded, next, nil)
 	t.appendSongLocked(next)
 	return true
 }
@@ -533,18 +547,22 @@ func (t *AnnotationTracker) markPlayersWithoutPlateLocked(now time.Time, song *D
 // was barely played. It returns true if a song was published.
 func (t *AnnotationTracker) endOpenSongEarlyLocked() bool {
 	o := t.open
-	t.open = nil
 	if o.LastStage.Sub(o.FirstStage) < minEndedEarlyPlay {
+		t.logDroppedLocked("barely_played")
+		t.open = nil
 		t.saveLocked()
 		return false
 	}
-	t.appendSongLocked(cloudstore.DVRSongAnnotation{
+	t.open = nil
+	song := cloudstore.DVRSongAnnotation{
 		StartTime: t.songStartLocked(o.FirstStage),
 		EndTime:   o.LastStage,
 		Outcome:   cloudstore.SongOutcomeEndedEarly,
 		Title:     o.Title,
 		Players:   o.chosenPlayers(),
-	})
+	}
+	t.logSongLocked(events.SongEnded, song, o)
+	t.appendSongLocked(song)
 	t.saveLocked()
 	return true
 }

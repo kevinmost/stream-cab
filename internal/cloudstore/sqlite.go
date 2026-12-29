@@ -129,6 +129,7 @@ CREATE TABLE IF NOT EXISTS cabs (
 	max_clips_per_user INTEGER NOT NULL DEFAULT 0,
 	split_minutes INTEGER NOT NULL DEFAULT 0,
 	keep_recording INTEGER,
+	log_upload INTEGER NOT NULL DEFAULT 0,
 	report_json TEXT NOT NULL DEFAULT '',
 	daemon_token_hash TEXT NOT NULL,
 	join_pin_hash TEXT NOT NULL DEFAULT '',
@@ -233,7 +234,7 @@ CREATE TABLE IF NOT EXISTS commands (
 );
 CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, created_at ASC);
 `
-	if _, err := s.db.Exec(schema); err != nil {
+	if _, err := s.db.Exec(schema + logsSchema); err != nil {
 		return err
 	}
 	alters := []string{
@@ -260,6 +261,7 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE cabs ADD COLUMN max_clips_per_user INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN split_minutes INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN keep_recording INTEGER`,
+		`ALTER TABLE cabs ADD COLUMN log_upload INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE cabs ADD COLUMN report_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE cab_timelines ADD COLUMN hls_generations_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE cab_timelines ADD COLUMN hls_media_sequence INTEGER NOT NULL DEFAULT 0`,
@@ -709,6 +711,9 @@ func (s *SQLiteStore) DeleteArcade(ctx context.Context, slug string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM commands WHERE arcade_slug = ?`, key); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM problem_reports WHERE arcade_slug = ?`, key); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -840,12 +845,12 @@ func (s *SQLiteStore) UpsertCab(ctx context.Context, c Cab) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO cabs (
 	id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, low_bitrate_preview, setup_game_skipped,
-	live_retention_hours, clip_retention_days, max_clips_per_user, split_minutes, keep_recording, report_json, daemon_token_hash,
+	live_retention_hours, clip_retention_days, max_clips_per_user, split_minutes, keep_recording, log_upload, report_json, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
 	obs_version, daemon_version, last_seen_at, active_until, last_split_at, created_at, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	arcade_slug=excluded.arcade_slug, name=excluded.name,
 	game_type=excluded.game_type, obs_capture_source=excluded.obs_capture_source,
@@ -853,10 +858,11 @@ ON CONFLICT(id) DO UPDATE SET
 	setup_game_skipped=excluded.setup_game_skipped,
 	live_retention_hours=excluded.live_retention_hours, clip_retention_days=excluded.clip_retention_days,
 	max_clips_per_user=excluded.max_clips_per_user, split_minutes=excluded.split_minutes, keep_recording=excluded.keep_recording,
+	log_upload=excluded.log_upload,
 	daemon_token_hash=excluded.daemon_token_hash,
 	updated_at=excluded.updated_at`,
 		c.ID, c.ArcadeSlug, c.Name, c.GameType, c.OBSCaptureSource, sourcesJSON, boolToInt(c.AutoSaveDisabled), boolToInt(c.LowBitratePreview), boolToInt(c.SetupGameSkipped),
-		c.LiveRetentionHours, c.ClipRetentionDays, c.MaxClipsPerUser, c.SplitMinutes, c.KeepRecording, marshalCabReport(c.Report), c.DaemonTokenHash,
+		c.LiveRetentionHours, c.ClipRetentionDays, c.MaxClipsPerUser, c.SplitMinutes, c.KeepRecording, boolToInt(c.LogUpload), marshalCabReport(c.Report), c.DaemonTokenHash,
 		boolToInt(c.OBSConnected), boolToInt(c.RecordingActive), boolToInt(c.SplitSupported), c.RecordingError,
 		c.DVRRetentionHours, c.DVRChunkCount, c.DVRSpanSec,
 		c.OBSVersion, c.DaemonVersion, unixNanoOrZero(c.LastSeenAt), unixNanoOrZero(c.ActiveUntil), unixNanoOrZero(c.LastSplitAt),
@@ -874,11 +880,11 @@ UPDATE cabs SET
 	setup_game_skipped=COALESCE(?, setup_game_skipped),
 	live_retention_hours=COALESCE(?, live_retention_hours), clip_retention_days=COALESCE(?, clip_retention_days),
 	max_clips_per_user=COALESCE(?, max_clips_per_user), split_minutes=COALESCE(?, split_minutes),
-	keep_recording=COALESCE(?, keep_recording),
+	keep_recording=COALESCE(?, keep_recording), log_upload=COALESCE(?, log_upload),
 	updated_at=?
 WHERE id=?`,
 		settings.Name, settings.GameType, settings.OBSCaptureSource, settings.AutoSaveDisabled, settings.LowBitratePreview, settings.SetupGameSkipped,
-		settings.LiveRetentionHours, settings.ClipRetentionDays, settings.MaxClipsPerUser, settings.SplitMinutes, settings.KeepRecording,
+		settings.LiveRetentionHours, settings.ClipRetentionDays, settings.MaxClipsPerUser, settings.SplitMinutes, settings.KeepRecording, settings.LogUpload,
 		unixNanoOrZero(time.Now().UTC()), cabID)
 	if err != nil {
 		return err
@@ -910,7 +916,7 @@ func (s *SQLiteStore) SetCabTokenHash(ctx context.Context, cabID, hash string) e
 }
 
 const cabSelectCols = `id, arcade_slug, name, game_type, obs_capture_source, obs_sources_json, auto_save_disabled, low_bitrate_preview, setup_game_skipped,
-	live_retention_hours, clip_retention_days, max_clips_per_user, split_minutes, keep_recording, report_json, daemon_token_hash,
+	live_retention_hours, clip_retention_days, max_clips_per_user, split_minutes, keep_recording, log_upload, report_json, daemon_token_hash,
 	obs_connected, recording_active, split_supported, recording_error,
 	dvr_retention_hours, dvr_chunk_count, dvr_span_sec,
 	obs_version, daemon_version, last_seen_at, active_until, last_split_at, created_at, updated_at`
@@ -1524,6 +1530,7 @@ func (s *SQLiteStore) DeleteUser(ctx context.Context, userSub string) ([]Clip, e
 		`DELETE FROM sessions WHERE user_sub = ?`,
 		`DELETE FROM clips WHERE user_sub = ?`,
 		`DELETE FROM jobs WHERE user_sub = ?`,
+		`DELETE FROM problem_reports WHERE user_sub = ?`,
 		`DELETE FROM arcade_profiles WHERE user_sub = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt, userSub); err != nil {
@@ -1595,6 +1602,7 @@ func (s *SQLiteStore) PurgeExpired(ctx context.Context, now time.Time) (int64, e
 		`DELETE FROM auto_save_claims WHERE expires_at > 0 AND expires_at < ?`,
 		`DELETE FROM clips WHERE expires_at > 0 AND expires_at < ?`,
 		`DELETE FROM commands WHERE expires_at > 0 AND expires_at < ?`,
+		`DELETE FROM problem_reports WHERE expires_at < ?`,
 		`DELETE FROM invite_codes WHERE redeemed_by_sub = '' AND expires_at > 0 AND expires_at < ?`,
 		`DELETE FROM jobs WHERE status IN ('done', 'failed') AND expires_at > 0 AND expires_at < ?`,
 	}
@@ -2218,7 +2226,7 @@ func scanSQLiteCab(sc rowScanner) (Cab, error) {
 	)
 	err := sc.Scan(
 		&c.ID, &c.ArcadeSlug, &c.Name, &c.GameType, &c.OBSCaptureSource, &obsSourcesJSON, &autoSaveDisabled, &lowBitratePreview, &setupGameSkip,
-		&c.LiveRetentionHours, &c.ClipRetentionDays, &c.MaxClipsPerUser, &c.SplitMinutes, &c.KeepRecording, &reportJSON, &c.DaemonTokenHash,
+		&c.LiveRetentionHours, &c.ClipRetentionDays, &c.MaxClipsPerUser, &c.SplitMinutes, &c.KeepRecording, &c.LogUpload, &reportJSON, &c.DaemonTokenHash,
 		&obsConn, &recAct, &splitSup, &c.RecordingError,
 		&c.DVRRetentionHours, &c.DVRChunkCount, &c.DVRSpanSec,
 		&c.OBSVersion, &c.DaemonVersion, &lastSeen, &activeUntil, &lastSplit, &created, &updated,

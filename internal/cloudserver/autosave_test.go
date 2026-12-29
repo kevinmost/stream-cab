@@ -20,6 +20,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/auth"
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/logging"
 	"github.com/kevinmost/stream-cab/internal/tunnel"
 )
 
@@ -33,6 +34,8 @@ type autoSaveTestEnv struct {
 	cabToken string
 	ownerCl  *http.Client
 	aliceCl  *http.Client
+	diag     *Diagnostics
+	logDir   string
 }
 
 func newAutoSaveTestEnv(t *testing.T) *autoSaveTestEnv {
@@ -92,6 +95,13 @@ func newAutoSaveTestEnv(t *testing.T) *autoSaveTestEnv {
 		t.Fatalf("UpsertCab: %v", err)
 	}
 
+	logDir := filepath.Join(dir, "logs")
+	diag, err := OpenDiagnostics(DiagnosticsConfig{Dir: logDir, Version: "v1.2.3"})
+	if err != nil {
+		t.Fatalf("OpenDiagnostics: %v", err)
+	}
+	t.Cleanup(diag.Close)
+	logger = slog.New(diag.Handler(logger.Handler()))
 	srv := New(st, googleClient, Config{
 		PublicBaseURL: "http://cloud.local",
 		SessionTTL:    24 * time.Hour,
@@ -99,8 +109,10 @@ func newAutoSaveTestEnv(t *testing.T) *autoSaveTestEnv {
 		ActivePollSec: 2,
 		Logger:        logger,
 		CacheDir:      filepath.Join(dir, "cache"),
+		Diagnostics:   diag,
 	})
-	ts := httptest.NewServer(srv)
+	srv.loadLogSettings(ctx)
+	ts := httptest.NewServer(logging.HTTPMiddleware(logger, srv, srv.RecordHTTPError))
 	t.Cleanup(ts.Close)
 
 	ownerCl, _ := loginClient(t, ts.URL, "owner-a", "return_to=/admin")
@@ -116,6 +128,8 @@ func newAutoSaveTestEnv(t *testing.T) *autoSaveTestEnv {
 		cabToken: cabToken,
 		ownerCl:  ownerCl,
 		aliceCl:  aliceCl,
+		diag:     diag,
+		logDir:   logDir,
 	}
 }
 

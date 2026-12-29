@@ -113,6 +113,14 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
     - **Clip limit:** per player and cab. A new clip replaces the oldest auto-saved one; manual saves return 409 `clip_limit_replace` until the player confirms that exact clip with `replace_clip_id`. Manual clips and clips with an unfinished YouTube upload are skipped.
     - **Clip deletion:** the server sends deleted clip IDs in the heartbeat reply. Every 3 hours the daemon also posts its clip IDs to `/daemon/v1/clips/reconcile` and deletes only the ones the server names, so an unreachable server never causes deletions.
 
+13. **Diagnostic Log Without Personal Data (`internal/events`):**
+    - The log exists to answer "they played at 5 PM and the clip is wrong", so it records decisions with their reason, not every request. `mise run logs` merges the server's and the cabs' events into one timeline in the arcade's time zone.
+    - **Allow list, checked twice:** an event is dropped, or loses a field, unless `schema.go` lists that field with a matching format. The cab checks before it writes and the server checks what it receives, so an old or changed cab cannot send more. Raw error messages stay in the cab's own `daemon.log`. Players appear only as a keyed hash per arcade, which only the server can make.
+    - **Free to run:** gzip files on the VPS disk, one per cab and day, for 14 days and at most 5 GB. When full, the cab that uses the most loses its oldest day. No other service is involved. Files could move to object storage later without changing the format.
+    - **Consent:** cabs record locally but upload only while an arcade admin allows it. A super-admin can turn off each area or everything; cabs hear about it in their next heartbeat reply.
+    - **Reading:** `GET /logs` on a Unix socket in `DATA_DIR` that only root and the server can open. There is no web page or public API for log contents.
+    - **Problem reports** live in the database, not in the log, because they hold the player's account and note. They keep a copy of the matching events, so they still work after a cab's log is deleted.
+
 ## Repo Layout
 
 ```text
@@ -125,6 +133,7 @@ stream-cab/
 │   ├── webui/              # go:embed wrapper for Vite output in internal/webui/dist/
 │   ├── cloudstore/         # Firestore + SQLite stores
 │   ├── cloudserver/        # HTTP, openid/youtube OAuth, invites, HLS relay + LRU cache, clips, daemon API
+│   ├── events/             # Diagnostic log: allowed events and fields, recorder, file store
 │   ├── demo/               # Loops recorded footage as a pretend live cab (public demo, docs/demo.md)
 │   ├── daemon/             # Outbound daemon sync, live HLS tailer, clip extraction & YT uploader
 │   ├── auth/               # Google OAuth2 (PKCE, state, openid + youtube.upload, token refresh)

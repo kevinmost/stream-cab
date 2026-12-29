@@ -222,14 +222,9 @@ function PrivacyPage() {
             that arcade&apos;s capture PC until they expire or are deleted.
           </p>
           <p>
-            Server HTTP request logs record client IP addresses, request paths, status codes, and
-            diagnostic error context (which may include opaque account identifiers), kept for up to
-            14 days for security and operations.
-          </p>
-          <p>
             Opaque account identifiers, invite codes, per-arcade display names and admin lists,
             per-arcade access and permissions, timeline manifests (including low-resolution audio
-            waveform peak arrays for timeline scrubbing), clip metadata, and upload job history are
+            waveform peak arrays for timeline scrubbing), clip metadata, problem reports, and upload job history are
             stored in Google Cloud Firestore.
           </p>
           <p>
@@ -240,6 +235,49 @@ function PrivacyPage() {
             channel remain on YouTube). We keep your account identifier until you delete your
             account or ask us to delete it.
           </p>
+        </section>
+
+        <section className="space-y-2.5">
+          <h2 className="text-base font-semibold text-ink">Logs &amp; problem reports</h2>
+          <p>
+            We keep logs to find out why a recording, clip, or upload went wrong, and to keep the
+            service secure. Only the people who run this Stream Cab server can read them, and they
+            may use automated tools, including AI assistants, to look into problems. The server
+            deletes all of it after 14 days. Backups of its database can hold a problem report for
+            some weeks longer.
+          </p>
+          <ul className="list-disc space-y-2 pl-5">
+            <li>
+              <strong className="font-semibold text-ink">Diagnostic logs</strong> say what the
+              server and the cabs did: which arcade and cab, when a song was played, its title and
+              chart, whether the P1 or P2 side could be read, and whether a clip was saved or why
+              not. They never contain your display name, game tag, Google account identifier, IP
+              address, scores, clip titles, video, or audio. The server can record that two events
+              were about the same player by using a scrambled code that is different at each arcade.
+              Only the server has the key to that code.
+            </li>
+            <li>
+              <strong className="font-semibold text-ink">Logs from capture PCs</strong> reach the
+              server only if an arcade admin turns that on for a cab, or sends them once. They
+              follow the same rules, which are checked on the capture PC and again on the server.
+              Each capture PC also keeps its own technical log, which that arcade&apos;s admins can
+              open. It can contain opaque account identifiers and the titles of clips. That log is
+              limited by size instead of age: the oldest entries go once it reaches about 40 MB.
+            </li>
+            <li>
+              <strong className="font-semibold text-ink">Server request logs</strong> are separate.
+              They record IP addresses, request paths, status codes, and errors, for security and
+              operations.
+            </li>
+            <li>
+              <strong className="font-semibold text-ink">Problem reports</strong> exist only if you
+              send one. A report stores what you chose and wrote, details of the clip or cab, and
+              the diagnostic log entries from around that time. It also stores your account
+              identifier, so that your reports can be deleted with your account, but whoever looks up
+              a report does not see it. The code you get does not show the report to anyone else:
+              only the people who run the server can look it up.
+            </li>
+          </ul>
         </section>
 
         <section className="space-y-2">

@@ -4,18 +4,21 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"time"
 )
 
 // HTTPMiddleware wraps an http.Handler with panic recovery and structured request logging.
-// It logs 5xx at ERROR, 4xx at WARN, /healthz 2xx at DEBUG, and other 2xx/3xx at INFO,
+// It logs 5xx at ERROR, 4xx at WARN, successful routine requests at DEBUG, and other 2xx/3xx at INFO,
 // while preserving http.Flusher, http.Hijacker, and http.ResponseController Unwrap support.
-func HTTPMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
+// onError, if not nil, also hears about every 5xx, and where in the code it came from if it was a panic.
+func HTTPMiddleware(logger *slog.Logger, next http.Handler, onError func(r *http.Request, status int, took time.Duration, panicAt string)) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -55,6 +58,9 @@ func HTTPMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 					"duration_ms", time.Since(start).Milliseconds(),
 					"client_ip", clientIP,
 				)
+				if onError != nil {
+					onError(r, http.StatusInternalServerError, time.Since(start), panicLocation())
+				}
 			}
 		}()
 
@@ -77,7 +83,10 @@ func HTTPMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 			)
 			return
 		}
-		level := requestLogLevel(r.URL.Path, status)
+		if status >= 500 && onError != nil {
+			onError(r, status, time.Since(start), "")
+		}
+		level := requestLogLevel(r.Method, r.URL.Path, status)
 		logger.Log(r.Context(), level, "HTTP request",
 			"method", r.Method,
 			"path", r.URL.Path,
@@ -89,13 +98,38 @@ func HTTPMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	})
 }
 
-func requestLogLevel(path string, status int) slog.Level {
+// panicLocation returns the file and line in this repository that panicked. Call it from a deferred function.
+func panicLocation() string {
+	pcs := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for panicked := false; ; {
+		f, more := frames.Next()
+		if panicked && strings.HasPrefix(f.Function, "github.com/kevinmost/stream-cab/") {
+			file := strings.ReplaceAll(f.File, `\`, "/")
+			if i := strings.LastIndex(file, "/internal/"); i >= 0 {
+				return fmt.Sprintf("%s:%d", file[i+1:], f.Line)
+			}
+		}
+		panicked = panicked || f.Function == "runtime.gopanic"
+		if !more {
+			return ""
+		}
+	}
+}
+
+// isRoutine reports whether a request comes every few seconds from each cab, or from the uptime check.
+func isRoutine(method, path string) bool {
+	return path == "/healthz" || (method == http.MethodPost &&
+		(path == "/daemon/v1/heartbeat" || path == "/daemon/v1/dvr/timeline" || path == "/daemon/v1/events"))
+}
+
+func requestLogLevel(method, path string, status int) slog.Level {
 	switch {
 	case status >= 500:
 		return slog.LevelError
 	case status >= 400:
 		return slog.LevelWarn
-	case path == "/healthz" && status >= 200 && status < 300:
+	case isRoutine(method, path) && status >= 200 && status < 300:
 		return slog.LevelDebug
 	default:
 		return slog.LevelInfo

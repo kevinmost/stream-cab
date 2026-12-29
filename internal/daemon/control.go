@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/events"
 	"github.com/kevinmost/stream-cab/internal/media"
 	"github.com/kevinmost/stream-cab/internal/obs"
 )
@@ -156,6 +157,7 @@ func (d *Daemon) applyRemoteSettings(ctx context.Context, hb heartbeatResponse) 
 	}
 	if want := time.Duration(next.LiveRetentionHours) * time.Hour; want > 0 && d.dvr != nil && want != d.dvr.ConfiguredRetention() {
 		d.logger.Info("Live view retention changed by an admin", "hours", next.LiveRetentionHours)
+		d.events.Record(events.SettingChanged, events.F{"setting": "live_retention", "hours": next.LiveRetentionHours})
 		d.dvr.SetRetention(want)
 		d.NotifyDVRChanged()
 	}
@@ -166,10 +168,12 @@ func (d *Daemon) applyRemoteSettings(ctx context.Context, hb heartbeatResponse) 
 	}
 	if keepChanged {
 		d.logger.Info("Keep recording changed by an admin", "on", keep)
+		d.events.Record(events.SettingChanged, events.F{"setting": "keep_recording", "on": keep})
 		ctl.SetAutoStartRecording(keep)
 	}
 	if splitChanged {
 		d.logger.Info("Split length changed by an admin", "minutes", next.SplitMinutes)
+		d.events.Record(events.SettingChanged, events.F{"setting": "split_length", "minutes": next.SplitMinutes})
 		ctl.SetTargetChunkMinutes(next.SplitMinutes)
 	}
 	if !splitChanged && !next.StopPending {
@@ -337,6 +341,19 @@ func (d *Daemon) updateStorage(ctx context.Context) {
 	if st.LowSpace != wasLow || st.AutoSavePaused != wasPaused {
 		d.logger.Warn("Disk space state changed", "low_space", st.LowSpace, "auto_save_paused", st.AutoSavePaused,
 			"live_hours", st.LiveHours, "recordings_free_bytes", recDisk.FreeBytes, "data_free_bytes", dataDisk.FreeBytes)
+		d.events.Record(events.DiskState, events.F{"low_space": st.LowSpace, "auto_save_paused": st.AutoSavePaused,
+			"live_hours": st.LiveHours, "recordings_free_bytes": recDisk.FreeBytes, "data_free_bytes": dataDisk.FreeBytes})
+	}
+}
+
+func obsStateOf(st obs.Status) string {
+	switch {
+	case st.State != "":
+		return st.State
+	case st.Connected:
+		return cloudstore.OBSStateConnected
+	default:
+		return cloudstore.OBSStateNotRunning
 	}
 }
 
@@ -344,24 +361,17 @@ func (d *Daemon) updateStorage(ctx context.Context) {
 func (d *Daemon) cabReport(st obs.Status) *cloudstore.CabReport {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	obsState := st.State
-	if obsState == "" {
-		if st.Connected {
-			obsState = cloudstore.OBSStateConnected
-		} else {
-			obsState = cloudstore.OBSStateNotRunning
-		}
-	}
 	report := &cloudstore.CabReport{
 		SplitMinutes:       d.splitMinutes,
 		KeepRecording:      d.keepRecording,
 		Storage:            d.storage,
-		OBSState:           obsState,
+		OBSState:           obsStateOf(st),
 		OBSRunning:         st.OBSRunning || st.Connected,
 		OBSDetail:          st.Detail,
 		OBSRestartRequired: st.RestartRequired,
 		FFmpegAvailable:    d.ffmpegAvailable,
 		WingetAvailable:    d.wingetAvailable,
+		EventLog:           d.logUpload != nil,
 	}
 	if st.Connected && st.ProfileChecked {
 		for _, ch := range st.ProfileChanges {

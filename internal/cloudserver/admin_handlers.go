@@ -778,7 +778,7 @@ func (s *Server) handleAdminRestartCab(w http.ResponseWriter, r *http.Request) {
 				"arcade", arcade.Slug,
 				"cab_id", cab.ID,
 				"cmd_id", existing.ID,
-				"requested_by_sub", u.GoogleSub,
+				"requested_by", s.playerLogID(arcade.Slug, u.GoogleSub),
 			)
 			if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil && !isRequestCanceled(r, err) {
 				s.cfg.Logger.Warn("TouchCabActivity failed for restart", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
@@ -808,7 +808,7 @@ func (s *Server) handleAdminRestartCab(w http.ResponseWriter, r *http.Request) {
 		"arcade", arcade.Slug,
 		"cab_id", cab.ID,
 		"cmd_id", cmd.ID,
-		"requested_by_sub", u.GoogleSub,
+		"requested_by", s.playerLogID(arcade.Slug, u.GoogleSub),
 	)
 	if err := s.store.TouchCabActivity(r.Context(), cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil && !isRequestCanceled(r, err) {
 		s.cfg.Logger.Warn("TouchCabActivity failed for restart", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
@@ -855,7 +855,7 @@ func (s *Server) handleAdminSetGameTag(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.SetArcadeProfileGameTag(r.Context(), arcade.Slug, userSub, gameType, tag); err != nil {
-		s.cfg.Logger.Error("SetArcadeProfileGameTag failed", "arcade", arcade.Slug, "user_sub", userSub, "game_type", gameType, "err", err)
+		s.cfg.Logger.Error("SetArcadeProfileGameTag failed", "arcade", arcade.Slug, "player", s.playerLogID(arcade.Slug, userSub), "game_type", gameType, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save game tag mapping."})
 		return
 	}
@@ -952,13 +952,13 @@ func (s *Server) handleAdminUpdatePlayer(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Approve this player first."})
 		return
 	case err != nil:
-		s.cfg.Logger.Error("UpdateArcadeProfileAccess failed", "arcade", arcade.Slug, "user_sub", sub, "err", err)
+		s.cfg.Logger.Error("UpdateArcadeProfileAccess failed", "arcade", arcade.Slug, "player", s.playerLogID(arcade.Slug, sub), "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update player."})
 		return
 	}
 	p, err := s.store.GetArcadeProfile(r.Context(), arcade.Slug, sub)
 	if err != nil {
-		s.cfg.Logger.Error("GetArcadeProfile failed after player update", "arcade", arcade.Slug, "user_sub", sub, "err", err)
+		s.cfg.Logger.Error("GetArcadeProfile failed after player update", "arcade", arcade.Slug, "player", s.playerLogID(arcade.Slug, sub), "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load player."})
 		return
 	}
@@ -990,7 +990,7 @@ func (s *Server) handleAdminRemovePlayer(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if err != nil {
-		s.cfg.Logger.Error("Removing player failed", "arcade", arcade.Slug, "user_sub", sub, "err", err)
+		s.cfg.Logger.Error("Removing player failed", "arcade", arcade.Slug, "player", s.playerLogID(arcade.Slug, sub), "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to remove player."})
 		return
 	}

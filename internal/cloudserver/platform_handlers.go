@@ -655,6 +655,7 @@ func (s *Server) handlePlatformDeleteArcade(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to delete arcade."})
 		return
 	}
+	s.deleteArcadeLogs(slug)
 	s.cfg.Logger.Info("Deleted arcade", "slug", slug)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

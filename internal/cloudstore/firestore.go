@@ -606,7 +606,7 @@ func (s *FirestoreStore) DeleteArcade(ctx context.Context, slug string) error {
 			return err
 		}
 	}
-	for _, coll := range []string{"invite_codes", "cabs", "cab_timelines", "clips", "jobs", "commands"} {
+	for _, coll := range []string{"invite_codes", "cabs", "cab_timelines", "clips", "jobs", "commands", "problem_reports"} {
 		if err := s.deleteDocsByField(ctx, coll, "arcade_slug", key); err != nil {
 			return err
 		}
@@ -975,6 +975,9 @@ func (s *FirestoreStore) UpdateCabSettings(ctx context.Context, cabID string, se
 	}
 	if settings.KeepRecording != nil {
 		updates = append(updates, firestore.Update{Path: "keep_recording", Value: *settings.KeepRecording})
+	}
+	if settings.LogUpload != nil {
+		updates = append(updates, firestore.Update{Path: "log_upload", Value: *settings.LogUpload})
 	}
 	_, err := s.client.Collection("cabs").Doc(cabID).Update(ctx, updates)
 	if isNotFoundErr(err) {
@@ -1434,7 +1437,7 @@ func (s *FirestoreStore) DeleteUser(ctx context.Context, userSub string) ([]Clip
 	}
 	clipIt.Stop()
 
-	for _, coll := range []string{"jobs", "sessions"} {
+	for _, coll := range []string{"jobs", "sessions", "problem_reports"} {
 		if err := s.deleteDocsByField(ctx, coll, "user_sub", userSub); err != nil {
 			return nil, err
 		}
@@ -1471,7 +1474,7 @@ func (s *FirestoreStore) PurgeExpired(ctx context.Context, now time.Time) (int64
 	cutoff := now.UTC()
 	minTS := time.Unix(1, 0).UTC()
 	var total int64
-	for _, coll := range []string{"sessions", "auto_save_claims", "clips", "commands", "invite_codes", "jobs"} {
+	for _, coll := range []string{"sessions", "auto_save_claims", "clips", "commands", "invite_codes", "jobs", "problem_reports"} {
 		it := s.client.Collection(coll).
 			Where("expires_at", ">", minTS).
 			Where("expires_at", "<", cutoff).

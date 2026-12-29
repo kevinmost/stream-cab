@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestParseLevel(t *testing.T) {
@@ -213,7 +215,7 @@ func TestHTTPMiddlewareStatusLevelsAndFields(t *testing.T) {
 		http.Error(w, "fail", http.StatusInternalServerError)
 	})
 
-	handler := HTTPMiddleware(logger, mux)
+	handler := HTTPMiddleware(logger, mux, nil)
 
 	cases := []struct {
 		path         string
@@ -275,9 +277,11 @@ func TestHTTPMiddlewarePanicRecovery(t *testing.T) {
 	var buf bytes.Buffer
 	logger := NewCloudLogger(&buf, slog.LevelInfo)
 
+	var panicAt string
+	var panicStatus int
 	handler := HTTPMiddleware(logger, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		panic("kaboom")
-	}))
+	}), func(r *http.Request, status int, took time.Duration, at string) { panicAt, panicStatus = at, status })
 
 	req := httptest.NewRequest(http.MethodPost, "/api/test", nil)
 	req.RemoteAddr = "198.51.100.7:5555"
@@ -309,6 +313,46 @@ func TestHTTPMiddlewarePanicRecovery(t *testing.T) {
 	if !strings.Contains(stack, "TestHTTPMiddlewarePanicRecovery") {
 		t.Errorf("stack trace missing caller frame: %q", stack)
 	}
+	if !strings.HasPrefix(panicAt, "internal/logging/logging_test.go:") || panicStatus != http.StatusInternalServerError {
+		t.Errorf("reported %d at %q", panicStatus, panicAt)
+	}
+}
+
+func TestSystemLogLeavesOutAccountsAndCheckIns(t *testing.T) {
+	var buf bytes.Buffer
+	logger := NewCloudLogger(&buf, slog.LevelInfo)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	})
+	handler := HTTPMiddleware(logger, mux, nil)
+	send := func(method, path, auth string) string {
+		buf.Reset()
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", auth)
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+		return buf.String()
+	}
+
+	for _, path := range []string{"/daemon/v1/heartbeat", "/daemon/v1/dvr/timeline", "/daemon/v1/events"} {
+		if got := send("POST", path, "Bearer x"); got != "" {
+			t.Errorf("a routine check-in was logged: %s", got)
+		}
+		if got := send("POST", path, ""); !strings.Contains(got, "WARNING") {
+			t.Errorf("a refused check-in was not logged: %q", got)
+		}
+	}
+	const account = "109876543210987654321"
+	if got := send("PUT", "/api/arcades/club/admin/players/"+account, "Bearer x"); strings.Contains(got, account) || !strings.Contains(got, "/players/[account]") {
+		t.Errorf("request log = %s", got)
+	}
+	buf.Reset()
+	logger.Warn("failed", "err", errors.New("no document users/"+account), slog.Group("g", "id", account), "bytes", int64(12345678901234567))
+	if got := buf.String(); strings.Contains(got, account) || strings.Count(got, "[account]") != 2 || !strings.Contains(got, "12345678901234567") {
+		t.Errorf("log = %s", got)
+	}
 }
 
 type nonFlusherWriter struct {
@@ -333,7 +377,7 @@ func TestHTTPMiddlewarePreservesFlusher(t *testing.T) {
 			fl.Flush()
 		}
 		_, _ = w.Write([]byte("stream"))
-	}))
+	}), nil)
 
 	// httptest.ResponseRecorder implements http.Flusher.
 	rec := httptest.NewRecorder()
@@ -365,7 +409,7 @@ func TestHTTPMiddlewareCanceledRequests(t *testing.T) {
 	mux.HandleFunc("/real-err", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusInternalServerError)
 	})
-	handler := HTTPMiddleware(logger, mux)
+	handler := HTTPMiddleware(logger, mux, nil)
 
 	cases := []struct {
 		name         string

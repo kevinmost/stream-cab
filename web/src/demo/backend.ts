@@ -68,6 +68,7 @@ function normalizeAccess(a: PlayerAccess): PlayerAccess {
 const DAY_MS = 24 * 60 * 60_000;
 const INVITE_LIFETIME_MS = 14 * 24 * 60 * 60_000;
 const PAIR_CODE_LIFETIME_MS = 15 * 60_000;
+const REPORT_LIFETIME_MS = 14 * DAY_MS;
 const GB = 1024 ** 3;
 const ZERO_TIME = "0001-01-01T00:00:00Z";
 const YOUTUBE_ERROR = "Available in non-demo mode";
@@ -355,6 +356,8 @@ export class DemoBackend {
       case "POST 3:clips":
         if (p2 === "upload") throw new HTTPError(403, YOUTUBE_ERROR);
         break;
+      case "POST 1:reports":
+        return this.createReport(ctx, body);
       case "POST 2:jobs":
         if (p1 === "archive-all") return { body: { archived_count: 0 } };
         break;
@@ -427,6 +430,13 @@ export class DemoBackend {
             return this.updateCabStorage(ctx, cab, body);
           case "PUT recording":
             return this.updateCabRecording(ctx, cab, body);
+          case "PUT log-upload":
+            if (typeof body.on !== "boolean") throw new HTTPError(400, "Invalid JSON body.");
+            cab.logUpload = body.on;
+            return { body: { ok: true } };
+          case "POST send-logs":
+            this.requireOnline(cab, ctx.now);
+            return this.queue(ctx, cab, "send_logs");
           case "POST configure-obs":
             this.requireOnline(cab, ctx.now);
             cab.obsFixedAt ??= ctx.now + COMMAND_DONE_MS;
@@ -698,6 +708,8 @@ export class DemoBackend {
       obs_changes: fixed
         ? []
         : [{ label: "Recording Format", current: "hybrid_mp4", desired: "mkv" }],
+      log_upload: cab.logUpload,
+      logs_supported: diagnosticsReported,
       ...(cab.feed ? { storage: this.storage() } : {}),
     };
   }
@@ -1147,6 +1159,11 @@ export class DemoBackend {
         "Installing FFmpeg via winget…",
         "FFmpeg installed and ready.",
       ],
+      send_logs: [
+        "Waiting for the cab to send its logs…",
+        "Sending logs…",
+        "The demo sends no logs. A real cab would have sent its last 14 days.",
+      ],
     }[cmd.type];
     const stage = age < COMMAND_RUNNING_MS ? 0 : age < COMMAND_DONE_MS ? 1 : 2;
     const ttl =
@@ -1198,6 +1215,24 @@ export class DemoBackend {
       is_stage_result: Boolean(song),
       ...(song ? { song: { title: song.title, players: song.players ?? [] } } : {}),
     });
+  }
+
+  /** The code finds nothing: the demo has nobody to look into problems. */
+  private createReport(ctx: Context, body: Body): Reply {
+    const { store, sub, now } = ctx;
+    if (this.access(store, sub).status !== "approved") throw new HTTPError(403, "Arcade access is required.");
+    if (!str(body.problem)) throw new HTTPError(400, "Choose what went wrong.");
+    if (runes(str(body.note)) > 500) throw new HTTPError(400, "The note must be 500 characters or fewer.");
+    if (body.clip_id) {
+      if (!store.clips.some((c) => c.id === body.clip_id && c.sub === sub)) throw new HTTPError(404, "Clip not found.");
+    } else {
+      const at = Date.parse(str(body.time));
+      if (!(at <= now + 5 * 60_000 && now - at <= REPORT_LIFETIME_MS)) {
+        throw new HTTPError(400, "Choose when you played, within the last 14 days.");
+      }
+      if (!store.cabs.some((c) => c.id === body.cab_id)) throw new HTTPError(404, "Cab not found.");
+    }
+    return { status: 201, body: { code: "SC-DEMO", expires_at: iso(now + REPORT_LIFETIME_MS) } };
   }
 
   private split(ctx: Context, cab: StoredCab): Reply {

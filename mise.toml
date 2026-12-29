@@ -188,13 +188,29 @@ depends = ["web:install"]
 run = "fnox exec -- bash deploy/vps/deploy-vps.sh"
 
 [tasks."vps:logs"]
-description = "Read the last 100 stream-cab service log lines from the VPS"
+description = "Read the last 100 stream-cab service log lines from the VPS (for bugs, use `mise run logs`)"
 run = '''
 fnox exec -- sh -c '
   HOST="${HUB_VPS_HOST:?Set HUB_VPS_HOST in fnox.toml or the environment}"
   exec ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "root@${HOST}" "journalctl -u stream-cab -n 100 --no-pager"
 '
 '''
+
+[tasks.logs]
+description = "Read the diagnostic log of an arcade or cab, or a player's problem report"
+usage = '''
+flag "--report <code>" help="A problem report's code, for example SC-7F3K"
+flag "--arcade <arcade>" help="The arcade's name or slug. Without it, lists the arcades and cabs"
+flag "--cab <cab>" help="The cab's name or ID. Without it, shows every cab of the arcade"
+flag "--at <time>" help="When it happened in the arcade's time zone, for example 5pm or 17:05"
+flag "--date <date>" help="The day, for example yesterday or 2026-12-29"
+flag "--window <duration>" help="How much to show on each side of --at, for example 2h (default 30m)"
+flag "--area <area>" help="Only one area: recording, songs, clips, uploads, connection, or website"
+flag "--errors" help="Only warnings and errors"
+flag "--json" help="Print the events as JSON lines"
+flag "--local" help="Ask the server from `mise run dev` in place of the VPS"
+'''
+run = "fnox exec -- bash deploy/vps/logs.sh"
 
 [tasks."vps:bootstrap-code"]
 description = "Fetch the one-time bootstrap super-admin invite code from VPS service logs"

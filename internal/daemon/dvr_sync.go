@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/events"
 	"github.com/kevinmost/stream-cab/internal/gamedetect"
 	"github.com/kevinmost/stream-cab/internal/media"
 )
@@ -329,9 +330,15 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 	frame, err := d.captureGameFrame(ctx, sourceName, width, height)
 	if err != nil {
 		d.logger.Debug("Game detection sample failed", "game_type", gameType, "source", sourceName, "err", err)
+		if d.problemDue("screenshot") {
+			d.events.Problem(events.AreaSongs, err)
+		}
 		return
 	}
 	screen := det.Screen(frame)
+	if screen != g.lastScreen {
+		d.events.Record(events.ScreenChanged, events.F{"screen": screenName(screen), "was": screenName(g.lastScreen)})
+	}
 	if d.annotations.RecordScreen(now, screen) {
 		if screen == gamedetect.ScreenResult || screen == gamedetect.ScreenFail {
 			d.markSongActivity(now)
@@ -421,8 +428,16 @@ func (d *Daemon) readSongSelection(ctx context.Context, at time.Time, title imag
 }
 
 func (d *Daemon) logGameOCRError(err error) {
-	if !errors.Is(err, gamedetect.ErrOCRUnavailable) {
-		d.logger.Debug("Game OCR failed", "err", err)
+	due := d.problemDue("ocr")
+	if errors.Is(err, gamedetect.ErrOCRUnavailable) {
+		if due {
+			d.events.Problem(events.AreaSongs, err) // This PC has no text recognition.
+		}
+		return
+	}
+	d.logger.Debug("Game OCR failed", "err", err)
+	if due {
+		d.events.Problem(events.AreaSongs, err)
 	}
 }
 
@@ -529,7 +544,12 @@ func (d *Daemon) splitActiveChunk(ctx context.Context) (string, error) {
 	if d.obs == nil {
 		return "", errors.New("OBS controller is not configured")
 	}
+	started := time.Now()
 	closedPath, err := d.obs.SplitRecordFile(ctx)
+	if ctx.Err() == nil {
+		d.events.Record(events.RecordingSplit, events.F{
+			"ok": err == nil, "took_ms": time.Since(started).Milliseconds()}.AddOBSError(err))
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			obsSt := d.obs.Status()
@@ -857,6 +877,7 @@ func (d *Daemon) SyncDVR(ctx context.Context) {
 		d.logger.Warn("Failed to scan DVR directory", "dir", dir, "err", err)
 		return
 	}
+	d.logNewChunks(chunks, time.Now())
 
 	now := time.Now()
 	needsBGWork := false

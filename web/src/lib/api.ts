@@ -9,10 +9,13 @@ import type {
   CreateCabRequest,
   CreateCabResponse,
   CreateInviteResponse,
+  CreateReportRequest,
+  CreateReportResponse,
   DirectoryEntry,
   ExtractClipRequest,
   JobItem,
   JoinResponse,
+  LogSettings,
   MeResponse,
   PairingCodeResponse,
   PlatformMeResponse,
@@ -27,6 +30,7 @@ import type {
   UpdateCabRequest,
   UpdateCabResponse,
   UpdateCabStorageRequest,
+  UpdateLogSettingsRequest,
   UpdatePlayerRequest,
   UpdatePlayerResponse,
 } from "../types";
@@ -143,6 +147,18 @@ export const platformAPI = {
   deleteArcade(slug: string): Promise<{ ok: boolean }> {
     return fetchJSON<{ ok: boolean }>(`/api/platform/arcades/${encodeURIComponent(slug)}`, {
       method: "DELETE",
+    });
+  },
+
+  getLogSettings(): Promise<LogSettings> {
+    return fetchJSON<LogSettings>("/api/platform/logs");
+  },
+
+  updateLogSettings(payload: UpdateLogSettingsRequest): Promise<LogSettings> {
+    return fetchJSON<LogSettings>("/api/platform/logs", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
     });
   },
 
@@ -274,6 +290,14 @@ export function createArcadeAPI(slug: string) {
       });
     },
 
+    createReport(payload: CreateReportRequest): Promise<CreateReportResponse> {
+      return fetchJSON<CreateReportResponse>(`${base}/reports`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    },
+
     getAdminOverview(): Promise<AdminOverviewResponse> {
       return fetchJSON<AdminOverviewResponse>(`${base}/admin/overview`);
     },
@@ -354,6 +378,24 @@ export function createArcadeAPI(slug: string) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         },
+      );
+    },
+
+    updateCabLogUpload(cabID: string, on: boolean): Promise<{ ok: boolean }> {
+      return fetchJSON<{ ok: boolean }>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/log-upload`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ on }),
+        },
+      );
+    },
+
+    sendCabLogs(cabID: string): Promise<{ command: CommandStatus }> {
+      return fetchJSON<{ command: CommandStatus }>(
+        `${base}/admin/cabs/${encodeURIComponent(cabID)}/send-logs`,
+        { method: "POST" },
       );
     },
 

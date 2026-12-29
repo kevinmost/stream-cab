@@ -11,6 +11,7 @@ import (
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/events"
 	"github.com/kevinmost/stream-cab/internal/gamedetect"
 )
 
@@ -160,6 +161,58 @@ func (s *Server) rememberAutoSaveClaim(claimID string, expiresAt, now time.Time)
 	s.autoSaveClaimed[claimID] = expiresAt
 }
 
+// playerWithTag returns the player that a linked game tag belongs to, or nil.
+func playerWithTag(players []cloudstore.DVRSongPlayer, tag string) *cloudstore.DVRSongPlayer {
+	for i := range players {
+		if players[i].RawTag != "" && gamedetect.TagsMatch(tag, players[i].RawTag) {
+			return &players[i]
+		}
+	}
+	return nil
+}
+
+// logUnmatchedPlayers records why nobody on a side of the cab gets this song.
+func (s *Server) logUnmatchedPlayers(cab cloudstore.Cab, cand autoSaveSongCandidate, eligible, notAllowed []cloudstore.ArcadeProfile) {
+	owner := func(profiles []cloudstore.ArcadeProfile, p cloudstore.DVRSongPlayer) string {
+		for _, prof := range profiles {
+			if gamedetect.TagsMatch(prof.GameTags[cab.GameType], p.RawTag) {
+				return prof.UserSub
+			}
+		}
+		return ""
+	}
+	for i := range cand.players {
+		p := &cand.players[i]
+		if p.RawTag == "" {
+			s.logSkippedSong(cab, cand.song, "tag_not_read", "", p)
+		} else if owner(eligible, *p) != "" {
+			continue
+		} else if sub := owner(notAllowed, *p); sub != "" {
+			s.logSkippedSong(cab, cand.song, "no_permission", sub, p)
+		} else {
+			s.logSkippedSong(cab, cand.song, "tag_not_linked", "", p)
+		}
+	}
+}
+
+func (s *Server) logSavedSong(cab cloudstore.Cab, clip cloudstore.Clip, cand autoSaveSongCandidate, matched cloudstore.DVRSongPlayer, profiles []cloudstore.ArcadeProfile) {
+	if s.cfg.Diagnostics == nil {
+		return
+	}
+	var names []string
+	for _, p := range profiles {
+		names = append(names, p.DisplayName, p.GameTags[cab.GameType])
+	}
+	for _, p := range cand.players {
+		names = append(names, p.RawTag)
+	}
+	f := clipEventFields(clip)
+	f["player"], f["side"], f["chart"] = s.playerLogID(cab.ArcadeSlug, clip.UserSub), sideCode(matched.Side), matched.Chart
+	f["song"], f["outcome"] = events.SongTitle(cand.song.Title, names...), outcomeCode(cand.song.Outcome)
+	f["song_start"], f["song_end"] = cand.song.StartTime, cand.song.EndTime
+	s.logCab(cab, events.AutoSaved, f)
+}
+
 type timeSpan struct {
 	start time.Time
 	end   time.Time
@@ -257,6 +310,7 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 	if len(spans) > 0 {
 		for _, song := range tl.Songs {
 			if song.Outcome == cloudstore.SongOutcomeEndedEarly {
+				s.logSkippedSong(cab, song, "song_ended_early", "", nil)
 				continue
 			}
 			players := resolveAutoSaveSongPlayers(song, tl.Annotations)
@@ -287,6 +341,7 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 						clipEnd = span.end
 					}
 				} else {
+					s.logSkippedSong(cab, song, "footage_missing", "", nil)
 					continue
 				}
 			} else {
@@ -297,6 +352,7 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 				clipStart = span.start
 			}
 			if clipEnd.Sub(clipStart) < time.Second {
+				s.logSkippedSong(cab, song, "too_short", "", nil)
 				continue
 			}
 			candidates = append(candidates, autoSaveSongCandidate{
@@ -329,6 +385,9 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 		linked = append(linked, p)
 	}
 	if len(linked) == 0 {
+		for _, cand := range candidates {
+			s.logSkippedSong(cab, cand.song, "no_linked_players", "", nil)
+		}
 		if needsStampPass {
 			s.markCabAutoSaveStamped(cab.ID)
 		}
@@ -346,9 +405,11 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 	}
 	superAdmins := s.superAdminSubs(ctx)
 	eligible := make([]cloudstore.ArcadeProfile, 0, len(linked))
+	var notAllowed []cloudstore.ArcadeProfile
 	stampFailed := false
 	for _, p := range linked {
 		if !p.Access.CanAutoSave() && !arcade.CanAdmin(p.UserSub, superAdmins) {
+			notAllowed = append(notAllowed, p)
 			continue
 		}
 		if p.GameTagLinkedAt[cab.GameType].IsZero() {
@@ -358,7 +419,7 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 			}
 			effective, err := s.store.EnsureArcadeProfileGameTagLinkedAt(ctx, cab.ArcadeSlug, p.UserSub, cab.GameType, stampAt)
 			if err != nil {
-				s.cfg.Logger.Warn("EnsureArcadeProfileGameTagLinkedAt failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "user_sub", p.UserSub, "err", err)
+				s.cfg.Logger.Warn("EnsureArcadeProfileGameTagLinkedAt failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "player", s.playerLogID(cab.ArcadeSlug, p.UserSub), "err", err)
 				stampFailed = true
 				continue
 			}
@@ -374,10 +435,19 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 	if needsStampPass && !stampFailed {
 		s.markCabAutoSaveStamped(cab.ID)
 	}
-	if len(candidates) == 0 || len(eligible) == 0 {
+	if len(candidates) == 0 {
+		return 0
+	}
+	if len(eligible) == 0 {
+		for _, cand := range candidates {
+			s.logUnmatchedPlayers(cab, cand, nil, notAllowed)
+		}
 		return 0
 	}
 	if st := cabStorage(cab); st != nil && st.AutoSavePaused {
+		for _, cand := range candidates {
+			s.logSkippedSong(cab, cand.song, "cab_low_space", "", nil)
+		}
 		return 0 // Songs that are still in the recording once there is space again get saved then.
 	}
 
@@ -392,24 +462,21 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 	for _, cand := range candidates {
 		players := cand.players
 		if len(players) == 0 {
+			s.logSkippedSong(cab, cand.song, "no_players_read", "", nil)
 			continue
 		}
+		s.logUnmatchedPlayers(cab, cand, eligible, notAllowed)
 		songStart := cand.song.StartTime
 		songEnd := cand.song.EndTime
 
 		for _, prof := range eligible {
-			linkedAt := prof.GameTagLinkedAt[cab.GameType]
-			if linkedAt.IsZero() || !songEnd.After(linkedAt.Add(clockSkew)) {
+			matched := playerWithTag(players, prof.GameTags[cab.GameType])
+			if matched == nil {
 				continue
 			}
-			var matched *cloudstore.DVRSongPlayer
-			for i := range players {
-				if players[i].RawTag != "" && gamedetect.TagsMatch(prof.GameTags[cab.GameType], players[i].RawTag) {
-					matched = &players[i]
-					break
-				}
-			}
-			if matched == nil {
+			linkedAt := prof.GameTagLinkedAt[cab.GameType]
+			if linkedAt.IsZero() || !songEnd.After(linkedAt.Add(clockSkew)) {
+				s.logSkippedSong(cab, cand.song, "linked_after_song", prof.UserSub, matched)
 				continue
 			}
 			claimID := autoSaveClaimID(cab.ID, prof.UserSub, songStart)
@@ -450,7 +517,8 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 				claimExp := now.Add(claimTTL)
 				claimed, err := s.store.RecordAutoSaveClaim(ctx, item.claimID, claimExp)
 				if err != nil {
-					s.cfg.Logger.Warn("RecordAutoSaveClaim failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "user_sub", userSub, "err", err)
+					s.logSkippedSong(cab, item.cand.song, "store_error", userSub, &item.matched)
+					s.cfg.Logger.Warn("RecordAutoSaveClaim failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "player", s.playerLogID(cab.ArcadeSlug, userSub), "err", err)
 					continue
 				}
 				if !claimed {
@@ -465,7 +533,7 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 
 				if shelf == nil {
 					if shelf, err = s.loadClipShelf(ctx, userSub, cab, now); err != nil {
-						s.cfg.Logger.Warn("Counting clips failed during auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "user_sub", userSub, "err", err)
+						s.cfg.Logger.Warn("Counting clips failed during auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "player", s.playerLogID(cab.ArcadeSlug, userSub), "err", err)
 						unclaim()
 						continue
 					}
@@ -474,6 +542,7 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 				if len(shelf.clips) >= cab.ClipLimit() {
 					if replaced = shelf.oldestAutoSaved(); replaced == nil {
 						unclaim() // The song is saved later if the player makes room while it is still recorded.
+						s.logSkippedSong(cab, item.cand.song, "clip_limit", userSub, &item.matched)
 						continue
 					}
 				}
@@ -504,8 +573,9 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 				}
 				created++
 				s.rememberAutoSaveClaim(item.claimID, claimExp, now)
+				s.logSavedSong(cab, clip, item.cand, item.matched, profiles)
 				if replaced != nil {
-					if err := s.deleteClip(ctx, *replaced); err != nil {
+					if err := s.deleteClip(ctx, *replaced, "replaced"); err != nil {
 						s.cfg.Logger.Warn("Deleting the oldest auto-saved clip failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "clip_id", replaced.ID, "err", err)
 					}
 				}

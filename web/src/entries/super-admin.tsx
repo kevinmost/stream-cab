@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 
 import { BrandHeader } from "../components/BrandHeader";
 import { useConfirmDialog } from "../components/ConfirmDialog";
+import { LoggingSettings } from "../components/LoggingSettings";
 import {
   AUTH_ERROR_MESSAGES,
   ArcadeCard,
@@ -791,6 +792,9 @@ function SuperAdminApp() {
                   )}
                 </div>
               </section>
+
+              {/* Section 3: Logging */}
+              <LoggingSettings />
             </>
           )}
         </div>

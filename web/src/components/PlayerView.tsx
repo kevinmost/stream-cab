@@ -15,6 +15,7 @@ import { ClipCard } from "./ClipCard";
 import { useConfirmDialog } from "./ConfirmDialog";
 import { LiveView } from "./LiveView";
 import { LowSpaceBanner } from "./LowSpaceBanner";
+import { ReportDialog } from "./ReportDialog";
 
 export interface PlayerViewProps {
   api: ArcadeAPI;
@@ -73,6 +74,8 @@ export function PlayerView({
   const [visibleClipCount, setVisibleClipCount] = useState(CLIPS_PAGE_SIZE);
   const [uploadingClipIDs, setUploadingClipIDs] = useState<Set<string>>(() => new Set());
   const [deletingClipIDs, setDeletingClipIDs] = useState<Set<string>>(() => new Set());
+  /** Set while a problem report is open. Without a clip, it is about a cab. */
+  const [report, setReport] = useState<{ clip?: ClipItem } | null>(null);
 
   const updateClipFilter = useCallback(
     (updater: ClipFilterState | ((prev: ClipFilterState) => ClipFilterState)) => {
@@ -279,9 +282,20 @@ export function PlayerView({
   const clipsSection =
     approved || sortedClips.length > 0 ? (
       <section ref={clipsSectionRef} className="space-y-3">
-        <div className="space-y-0.5">
-          <h2 className="text-base font-semibold text-ink">Clips</h2>
-          {retentionText ? <p className="text-xs text-subtle">{retentionText}</p> : null}
+        <div className="flex items-end justify-between gap-3">
+          <div className="min-w-0 space-y-0.5">
+            <h2 className="text-base font-semibold text-ink">Clips</h2>
+            {retentionText ? <p className="text-xs text-subtle">{retentionText}</p> : null}
+          </div>
+          {approved && cabs.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setReport({})}
+              className="min-h-11 shrink-0 rounded-xl border border-border-strong bg-elevated px-3.5 text-xs font-semibold text-ink transition hover:bg-border"
+            >
+              Report a problem
+            </button>
+          ) : null}
         </div>
 
         {fullCabs.map(({ cab, message }) => (
@@ -467,6 +481,7 @@ export function PlayerView({
                   onPlay={(clipID) => setActiveClipID(clipID)}
                   onUpload={(c) => void handleUploadClip(c)}
                   onDelete={(c) => void handleDeleteClip(c)}
+                  onReport={approved ? (c) => setReport({ clip: c }) : undefined}
                   onRetryJob={onRetryJob}
                 />
               );
@@ -527,6 +542,15 @@ export function PlayerView({
       {clipsSection}
 
       {confirmDialog}
+      {report ? (
+        <ReportDialog
+          api={api}
+          timezone={timezone}
+          cabs={cabs}
+          clip={report.clip}
+          onClose={() => setReport(null)}
+        />
+      ) : null}
     </div>
   );
 }

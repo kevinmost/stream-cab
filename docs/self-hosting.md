@@ -183,6 +183,7 @@ To remove the 100-user cap, hide the warning screen, and support YouTube Brand A
 
 ```bash
 mise run deploy            # build and deploy the committed release to the VPS (`mise run vps:deploy` alias)
+mise run logs              # list arcades and cabs, or with options read their diagnostic log
 mise run vps:logs          # read the last 100 stream-cab log lines from the VPS
 mise run vps:bootstrap-code # fetch the one-time SA-XXXX-XXXX bootstrap code from VPS logs
 mise run secrets:check     # verify fnox secrets resolve cleanly
@@ -331,7 +332,7 @@ Run these on the server:
 systemctl status stream-cab caddy --no-pager
 curl http://127.0.0.1:8080/healthz
 readlink /opt/stream-cab/current                  # live release
-journalctl -u stream-cab -n 100 --no-pager        # app log
+journalctl -u stream-cab -n 100 --no-pager        # app log (no routine cab check-ins)
 journalctl -u caddy -n 100 --no-pager             # Caddy and certificate log
 tail -n 50 "$(ls -t /var/log/stream-cab/install-*.log | head -n 1)"   # latest install
 systemctl list-units "stream-cab-install-*"       # is an install running?
@@ -339,9 +340,11 @@ systemctl list-units "stream-cab-install-*"       # is an install running?
 
 The [first-super-admin code](#bootstrapping-your-first-super-admin) is logged only while the database has no super-admin, so a database already in use with Cloud Run normally prints none. To look for it, run `journalctl -u stream-cab | grep bootstrap_invite_code`.
 
+To find out why a recording or clip went wrong, use the [diagnostic log](technical-guide.md#diagnostic-log) instead: `mise run logs`. It takes at most 5 GB in `<DATA_DIR>/logs`.
+
 The VPS installer caps systemd journal retention at 14 days and 500 MB via `/etc/systemd/journald.conf.d/stream-cab.conf`, and installs a Caddy systemd hardening drop-in at `/etc/systemd/system/caddy.service.d/stream-cab-hardening.conf`.
 
-For Firestore deployments, the server periodically purges expired rows on startup (+5 minutes) and every 6 hours. You can optionally enable native Firestore TTL policies on the `expires_at` field of `sessions`, `clips`, `commands`, `auto_save_claims`, and `invite_codes` (unredeemed invites only — note that Firestore TTL deletes *any* document with a past `expires_at`, so skip `invite_codes` if you want to keep redeemed invite audit history).
+For Firestore deployments, the server periodically purges expired rows on startup (+5 minutes) and every 6 hours. You can optionally enable native Firestore TTL policies on the `expires_at` field of `sessions`, `clips`, `commands`, `auto_save_claims`, `problem_reports`, and `invite_codes` (unredeemed invites only — note that Firestore TTL deletes *any* document with a past `expires_at`, so skip `invite_codes` if you want to keep redeemed invite audit history).
 
 ### Production Hardening & Backups
 
@@ -440,9 +443,9 @@ To use a browser, add `203.0.113.10 example.com` to your computer's hosts file. 
   openssl x509 -in /path/to/fullchain.pem -noout -serial
   ```
 - [ ] Keep the Cloud Run service so that you can roll DNS back by restoring the old records.
-- [ ] Keep Cloud Run running until the VPS log shows the cabs' `/daemon/v1/heartbeat` requests. A running cab may stay connected to Cloud Run until its connection drops or the Stream Cab program on the cab is restarted. To count heartbeat lines in the last 1000 lines of the app log, run on the server:
+- [ ] Keep Cloud Run running until the VPS log shows that every cab connected to it. A running cab may stay connected to Cloud Run until its connection drops or the Stream Cab program on the cab is restarted. To list the cabs that connected since yesterday, run on the server:
   ```bash
-  journalctl -u stream-cab -n 1000 --no-pager | grep -c /daemon/v1/heartbeat
+  journalctl -u stream-cab --since yesterday -o cat --no-pager | grep "Cab tunnel connected"
   ```
 
 Cab tunnels are held in one server's memory, and cabs reconnect after a restart. A cab already connected to Cloud Run can stay there until its connection drops (Cloud Run limits a request to 60 minutes). Restarting the daemon on each cab should move it sooner (untested). It is also untested how long Cloud Run's Google-managed certificate stays valid for a DNS rollback.

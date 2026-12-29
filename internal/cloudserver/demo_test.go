@@ -288,7 +288,12 @@ func mergeShapes(a, b any) any {
 }
 
 func TestDemoContractGolden(t *testing.T) {
-	h := newAdminTestHarness(t, nil)
+	diag, err := OpenDiagnostics(DiagnosticsConfig{Dir: t.TempDir(), Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(diag.Close)
+	h := newAdminTestHarness(t, func(cfg *Config) { cfg.Diagnostics = diag })
 	ctx := context.Background()
 	must := func(err error) {
 		t.Helper()
@@ -322,6 +327,7 @@ func TestDemoContractGolden(t *testing.T) {
 			OBSRestartRequired: true,
 			FFmpegAvailable:    true,
 			WingetAvailable:    true,
+			EventLog:           true,
 		},
 	}))
 	logDir := t.TempDir()
@@ -344,6 +350,7 @@ func TestDemoContractGolden(t *testing.T) {
 		},
 	})
 	cloudSrv := h.server.Config.Handler.(*Server)
+	cloudSrv.loadLogSettings(ctx)
 	go tc.Run(tunnelCtx)
 	t.Cleanup(func() {
 		cancelTunnel()
@@ -435,6 +442,8 @@ func TestDemoContractGolden(t *testing.T) {
 	call(alice, "setJobArchived", "POST", arcade+"/jobs/none/archive", `{"archived":true}`)
 	call(alice, "archiveAllJobs", "POST", arcade+"/jobs/archive-all", "")
 	call(alice, "disconnectYouTube", "DELETE", arcade+"/youtube", "")
+	call(alice, "createReport", "POST", arcade+"/reports", `{"problem":"cut_short","clip_id":"clip-ready","note":"Too short"}`)
+	call(alice, "createReport", "POST", arcade+"/reports", fmt.Sprintf(`{"problem":"missing_clip","cab_id":"full-cab","time":%q}`, now.Format(time.RFC3339)))
 
 	setAccess(t, h.store, slug, "sub-coadmin", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, RequestedAt: now})
 	call(owner, "getAdminOverview", "GET", admin+"/overview", "")
@@ -458,6 +467,8 @@ func TestDemoContractGolden(t *testing.T) {
 	call(owner, "restartCab", "POST", adminCab+"/restart", "")
 	call(owner, "updateCabStorage", "PUT", adminCab+"/storage", `{"live_retention_hours":6,"clip_retention_days":1,"max_clips_per_user":50}`)
 	call(owner, "updateCabRecording", "PUT", adminCab+"/recording", `{"keep_recording":true}`)
+	call(owner, "updateCabLogUpload", "PUT", adminCab+"/log-upload", `{"on":true}`)
+	call(owner, "sendCabLogs", "POST", adminCab+"/send-logs", "")
 	call(owner, "configureOBS", "POST", adminCab+"/configure-obs", "")
 	call(owner, "createCabPairingCode", "POST", adminCab+"/pairing-code", "")
 	call(owner, "launchOBS", "POST", adminCab+"/obs/launch", "")

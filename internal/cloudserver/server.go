@@ -32,6 +32,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
 	"github.com/kevinmost/stream-cab/internal/demo"
+	"github.com/kevinmost/stream-cab/internal/events"
 	"github.com/kevinmost/stream-cab/internal/gamedetect"
 	"github.com/kevinmost/stream-cab/internal/media"
 	"github.com/kevinmost/stream-cab/internal/tunnel"
@@ -91,6 +92,7 @@ type Config struct {
 	CacheMaxBytes int64                                     // max bytes for VPS LRU media cache (defaults to DefaultCacheMaxBytes)
 	DiskCheckDir  string                                    // directory whose filesystem free space is checked by /healthz
 	DiskUsageFn   func(dir string) (media.DiskUsage, error) // defaults to media.DiskUsageOf
+	Diagnostics   *Diagnostics                              // the diagnostic log (nil keeps none)
 }
 
 type cachedTimeline struct {
@@ -122,8 +124,10 @@ type Server struct {
 	mux         *http.ServeMux
 	handler     http.Handler
 	stateMACKey []byte
-	tunnels     *tunnel.Hub
-	cache       *TunnelCache
+	// playerLogKey scrambles account IDs in logs.
+	playerLogKey []byte
+	tunnels      *tunnel.Hub
+	cache        *TunnelCache
 
 	authLimiter           *ipRateLimiter
 	directoryLimiter      *ipRateLimiter
@@ -150,6 +154,12 @@ type Server struct {
 	clipLimitLocks map[string]*keyedMutexEntry
 	clipDeletesMu  sync.Mutex
 	clipDeletes    map[string][]string // by cab
+
+	logSettingsMu sync.Mutex // held while the log settings change
+	logNotesMu    sync.Mutex // guards what was last logged about each cab
+	cabStates     map[string]string
+	cabSkews      map[string]time.Duration
+	skipNotes     map[string]time.Time
 
 	demo atomic.Pointer[demo.Bundle] // nil until the public demo's footage is ready
 }
@@ -216,6 +226,7 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 		cfg:                   cfg,
 		mux:                   http.NewServeMux(),
 		stateMACKey:           stateKey,
+		playerLogKey:          newPlayerLogKey(cfg.SigningSecret),
 		tunnels:               tunnel.NewHub(tunnel.HubConfig{Logger: cfg.Logger}),
 		cache:                 cache,
 		authLimiter:           newIPRateLimiter(30, 20),
@@ -231,6 +242,9 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 		autoSaveClaimed:       make(map[string]time.Time),
 		clipLimitLocks:        make(map[string]*keyedMutexEntry),
 		clipDeletes:           make(map[string][]string),
+		cabStates:             make(map[string]string),
+		cabSkews:              make(map[string]time.Duration),
+		skipNotes:             make(map[string]time.Time),
 	}
 	s.registerRoutes()
 	csrf := http.NewCrossOriginProtection()
@@ -483,6 +497,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/platform/redeem-coadmin", s.handlePlatformRedeemCoAdmin)
 	s.mux.HandleFunc("DELETE /api/platform/super-admins/{sub}", s.handlePlatformRemoveSuperAdmin)
 	s.mux.HandleFunc("DELETE /api/platform/arcades/{slug}", s.handlePlatformDeleteArcade)
+	s.mux.HandleFunc("GET /api/platform/logs", s.handlePlatformGetLogs)
+	s.mux.HandleFunc("PUT /api/platform/logs", s.handlePlatformUpdateLogs)
 
 	// Arcade Player APIs (multi-tenant, strictly scoped by slug).
 	s.mux.HandleFunc("GET /api/arcades/{slug}/me", s.handleArcadeMe)
@@ -503,6 +519,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/arcades/{slug}/jobs/{jobId}/retry", s.handleRetryJob)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/jobs/{jobId}/archive", s.handleSetJobArchived)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/jobs/archive-all", s.handleArchiveAllJobs)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/reports", s.handleCreateReport)
 
 	// Arcade Admin APIs (multi-tenant, strictly scoped by slug).
 	s.mux.HandleFunc("GET /api/arcades/{slug}/admin/overview", s.handleAdminOverview)
@@ -523,6 +540,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/install-ffmpeg", s.handleAdminInstallFFmpeg)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/pairing-code", s.handleAdminCreatePairingCode)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/admin/cabs/{cabId}/logs", s.handleAdminCabLogs)
+	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}/log-upload", s.handleAdminUpdateCabLogUpload)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/send-logs", s.handleAdminSendCabLogs)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/game-tags", s.handleAdminSetGameTag)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/players/{userSub}", s.handleAdminUpdatePlayer)
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/players/{userSub}", s.handleAdminRemovePlayer)
@@ -534,6 +553,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /daemon/v1/heartbeat", s.handleDaemonHeartbeat)
 	s.mux.HandleFunc("GET "+tunnel.Path, s.handleDaemonTunnel)
 	s.mux.HandleFunc("POST /daemon/v1/dvr/timeline", s.handleDaemonUploadDVRTimeline)
+	s.mux.HandleFunc("POST /daemon/v1/events", s.handleDaemonEvents)
 	s.mux.HandleFunc("POST /daemon/v1/commands/{cmdId}/result", s.handleDaemonCommandResult)
 	s.mux.HandleFunc("POST /daemon/v1/commands/{cmdId}", s.handleDaemonCommandResult)
 	s.mux.HandleFunc("POST /daemon/v1/clips/reconcile", s.handleDaemonReconcileClips)
@@ -973,7 +993,7 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 				s.redirectAuthError(w, r, returnTo, "invalid_arcade")
 				return
 			}
-			s.cfg.Logger.Error("GetArcade failed during YouTube OAuth start", "arcade", arcadeSlug, "err", err)
+			s.cfg.Logger.Error("GetArcade failed during YouTube OAuth start", "slug", arcadeSlug, "err", err)
 			s.redirectAuthError(w, r, returnTo, "store_failed")
 			return
 		}
@@ -1404,6 +1424,7 @@ func (s *Server) loadArcade(w http.ResponseWriter, r *http.Request) (cloudstore.
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load arcade."})
 		return cloudstore.Arcade{}, false
 	}
+	s.cfg.Diagnostics.knowArcade(arcade.Slug)
 	return arcade, true
 }
 
@@ -1618,7 +1639,7 @@ func (s *Server) authorizeLiveView(r *http.Request) cabAuthResult {
 		if isRequestCanceled(r, err) {
 			return cabAuthResult{canceled: true}
 		}
-		s.cfg.Logger.Error("GetArcade failed during cab authorization", "arcade", slug, "err", err)
+		s.cfg.Logger.Error("GetArcade failed during cab authorization", "slug", slug, "err", err)
 		return cabAuthResult{statusCode: http.StatusInternalServerError, errMsg: "Failed to load arcade."}
 	}
 
@@ -2777,8 +2798,11 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue clip extraction."})
 		return
 	}
+	requested := clipEventFields(clip)
+	requested["player"] = s.playerLogID(clip.ArcadeSlug, clip.UserSub)
+	s.logCab(authRes.cab, events.ClipRequested, requested)
 	if replaced != nil {
-		if err := s.deleteClip(r.Context(), *replaced); err != nil {
+		if err := s.deleteClip(r.Context(), *replaced, "replaced"); err != nil {
 			s.cfg.Logger.Warn("Deleting the replaced clip failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "clip_id", replaced.ID, "err", err)
 		}
 	}
@@ -2896,7 +2920,7 @@ func (s *Server) handleDeleteClip(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": msg})
 		return
 	}
-	if err := s.deleteClip(r.Context(), clip); err != nil {
+	if err := s.deleteClip(r.Context(), clip, "by_player"); err != nil {
 		if errors.Is(err, cloudstore.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "Clip not found."})
 			return
@@ -3001,6 +3025,8 @@ func (s *Server) handleUploadClip(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to queue YouTube upload."})
 		return
 	}
+	s.logCabID(arcade.Slug, job.CabID, events.UploadRequested, events.F{
+		"job_id": job.ID, "clip_id": job.ClipID, "player": s.playerLogID(arcade.Slug, u.GoogleSub)})
 	if err := s.store.TouchCabActivity(r.Context(), clip.CabID, now.Add(s.cfg.ActiveWindow)); err != nil {
 		s.cfg.Logger.Warn("TouchCabActivity failed after CreateJob", "arcade", arcade.Slug, "cab_id", clip.CabID, "job_id", job.ID, "err", err)
 	}
@@ -3065,6 +3091,8 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to retry job."})
 		return
 	}
+	s.logCabID(arcade.Slug, job.CabID, events.UploadRequested, events.F{
+		"job_id": job.ID, "clip_id": job.ClipID, "player": s.playerLogID(arcade.Slug, u.GoogleSub), "retry": true})
 	if err := s.store.TouchCabActivity(r.Context(), job.CabID, time.Now().UTC().Add(s.cfg.ActiveWindow)); err != nil {
 		s.cfg.Logger.Warn("TouchCabActivity failed during retry", "arcade", arcade.Slug, "cab_id", job.CabID, "job_id", job.ID, "err", err)
 	}

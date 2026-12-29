@@ -12,6 +12,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/auth"
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/events"
 	"github.com/kevinmost/stream-cab/internal/gamedetect"
 )
 
@@ -100,6 +101,7 @@ func (s *Server) authenticateDaemon(w http.ResponseWriter, r *http.Request) (clo
 		}
 		return fail()
 	}
+	s.cfg.Diagnostics.knowCab(cab.ArcadeSlug, cab.ID)
 	return cab, true
 }
 
@@ -120,6 +122,7 @@ func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.UpdateCabHeartbeat(r.Context(), cab.ID, hb); err != nil {
 		s.cfg.Logger.Warn("UpdateCabHeartbeat failed", "cab_id", cab.ID, "err", err)
 	}
+	s.logHeartbeat(cab, hb)
 	if n, err := s.store.RequeueStaleExtractingClips(r.Context(), cab.ID, now.Add(-staleUploadRetryAfter), now); err != nil {
 		s.cfg.Logger.Warn("RequeueStaleExtractingClips failed", "cab_id", cab.ID, "err", err)
 	} else if n > 0 {
@@ -168,6 +171,8 @@ func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 		"split_minutes":        cab.SplitMinutes,
 		"keep_recording":       cab.KeepRecording,
 		"delete_clip_ids":      s.takeClipDeletes(cab.ID),
+		"log_upload":           s.logUploadAnswer(cab),
+		"log_levels":           s.cfg.Diagnostics.levels(),
 		"next_poll_sec":        nextPoll,
 		"has_viewers":          now.Before(cab.ActiveUntil),
 		"server_version":       s.cfg.ServerVersion,
@@ -452,6 +457,7 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 			parsed = parsed.UTC()
 			if diff := parsed.Sub(tl.UpdatedAt); diff >= -24*time.Hour && diff <= 24*time.Hour {
 				cabNow = parsed
+				s.logClockSkew(cab, diff)
 			}
 		}
 	}
@@ -537,6 +543,8 @@ func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Reques
 				detail = "Detection test completed."
 			case configureOBSCommandType:
 				detail = "OBS settings changed."
+			case sendLogsCommandType:
+				detail = "Logs sent."
 			case "restart":
 				detail = "Restart started; the cab daemon should reconnect shortly."
 			default:
@@ -563,6 +571,7 @@ func (s *Server) handleDaemonCommandResult(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update command."})
 		return
 	}
+	s.logCab(cab, events.CommandRun, events.F{"cmd_id": cmd.ID, "command": cmd.Type, "status": string(cmd.Status)})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -626,6 +635,7 @@ func (s *Server) handleDaemonClaimClip(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to claim clip."})
 		return
 	}
+	s.logClipStatus(clip, true)
 	resp := map[string]any{
 		"clip_id":    clip.ID,
 		"start_time": clip.StartTime,
@@ -682,6 +692,7 @@ func (s *Server) handleDaemonClipProgress(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	prevStatus := clip.Status
 	if req.Status == cloudstore.ClipStatusQueued {
 		if clip.Status == cloudstore.ClipStatusReady || clip.Status == cloudstore.ClipStatusFailed {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "Cannot requeue a completed or failed clip."})
@@ -720,6 +731,9 @@ func (s *Server) handleDaemonClipProgress(w http.ResponseWriter, r *http.Request
 		s.cfg.Logger.Error("UpdateClip failed during daemon progress", "cab_id", cab.ID, "clip_id", clip.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update clip."})
 		return
+	}
+	if clip.Status != prevStatus {
+		s.logClipStatus(clip, true)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -763,6 +777,7 @@ func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
 		if updErr := s.store.UpdateJob(r.Context(), job); updErr != nil {
 			s.cfg.Logger.Error("UpdateJob failed after token error", "cab_id", cab.ID, "job_id", job.ID, "err", updErr)
 		}
+		s.logUploadStatus(job)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": job.ErrorMessage})
 		return
 	}
@@ -775,6 +790,7 @@ func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to claim job."})
 		return
 	}
+	s.logUploadStatus(job)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"job_id":       job.ID,
@@ -871,6 +887,9 @@ func (s *Server) updateDaemonJob(w http.ResponseWriter, r *http.Request, forcedS
 		s.cfg.Logger.Error("UpdateJob failed during daemon update", "cab_id", cab.ID, "job_id", job.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update job."})
 		return
+	}
+	if job.Status != prevStatus {
+		s.logUploadStatus(job)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

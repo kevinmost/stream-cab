@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -41,6 +43,18 @@ func main() {
 	}
 
 	dataDir := envOr("DATA_DIR", "./data-server")
+	diag, err := cloudserver.OpenDiagnostics(cloudserver.DiagnosticsConfig{
+		Dir:      filepath.Join(dataDir, "logs"),
+		MaxBytes: envInt64("LOG_STORE_MAX_BYTES", cloudserver.DefaultLogStoreMaxBytes),
+		Version:  version,
+		Logger:   logger,
+	})
+	if err != nil {
+		logger.Error("Failed to open the diagnostic log; running without it", "err", err)
+	}
+	defer diag.Close()
+	logger = slog.New(diag.Handler(logger.Handler()))
+
 	encKeyHex := strings.TrimSpace(os.Getenv("ENCRYPTION_KEY_HEX"))
 	key, err := crypto.LoadOrCreateKey(encKeyHex, filepath.Join(dataDir, "secret.key"))
 	if err != nil {
@@ -125,7 +139,9 @@ func main() {
 		CacheDir:      cacheDir,
 		CacheMaxBytes: cacheMaxBytes,
 		DiskCheckDir:  dataDir,
+		Diagnostics:   diag,
 	})
+	go srv.RunDiagnostics(ctx)
 
 	if _, _, err := srv.EnsureBootstrapSuperAdminInvite(ctx); err != nil {
 		logger.Error("Failed to ensure bootstrap super-admin invite", "err", err)
@@ -148,7 +164,7 @@ func main() {
 
 	httpSrv := &http.Server{
 		Addr:              listenAddr + ":" + port,
-		Handler:           logging.HTTPMiddleware(logger, srv),
+		Handler:           logging.HTTPMiddleware(logger, srv, srv.RecordHTTPError),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -164,11 +180,39 @@ func main() {
 	)
 
 	startExpiredPurgeLoop(ctx, st, logger)
+	startOpsServer(ctx, filepath.Join(dataDir, "ops.sock"), srv.OpsHandler(), logger)
 
 	if err := serveWithShutdown(ctx, httpSrv, httpSrv.ListenAndServe, logger, 10*time.Second, srv.CloseTunnels); err != nil {
 		logger.Error("HTTP server failed", "err", err)
 		os.Exit(1)
 	}
+}
+
+// startOpsServer answers `mise run logs` on a Unix socket, which only this program's user and root can open.
+func startOpsServer(ctx context.Context, path string, handler http.Handler, logger *slog.Logger) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		logger.Warn("Removing the old ops socket failed", "err", err)
+	}
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		logger.Warn("Opening the ops socket failed; `mise run logs` will not work", "err", err)
+		return
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		logger.Warn("Restricting the ops socket failed; `mise run logs` will not work", "err", err)
+		_ = ln.Close()
+		return
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Warn("The ops socket stopped", "err", err)
+		}
+	}()
 }
 
 func startExpiredPurgeLoop(ctx context.Context, st cloudstore.Store, logger *slog.Logger) {

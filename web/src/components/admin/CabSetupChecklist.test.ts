@@ -29,6 +29,8 @@ function baseCab(overrides: Partial<AdminCabSummary> = {}): AdminCabSummary {
     split_minutes: 5,
     keep_recording: true,
     obs_changes: [],
+    log_upload: false,
+    logs_supported: true,
     game_type: "piu_phoenix_2",
     obs_capture_source: "Game Capture",
     ...overrides,

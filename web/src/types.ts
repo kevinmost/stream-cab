@@ -440,6 +440,10 @@ export interface AdminCabSummary extends CabLimits {
   keep_recording: boolean;
   obs_changes: OBSChange[];
   storage?: CabStorage;
+  /** The cab may send its diagnostic log to Stream Cab. */
+  log_upload: boolean;
+  /** The cab's version keeps a diagnostic log. */
+  logs_supported: boolean;
   id: string;
   name: string;
   game_type?: string;
@@ -543,6 +547,65 @@ export interface UpdateCabStorageRequest {
 export interface UpdateCabRecordingRequest {
   split_minutes?: number;
   keep_recording?: boolean;
+}
+
+/** Like ReportProblems in internal/events/schema.go. */
+export type ReportProblem =
+  | "missing_clip"
+  | "wrong_song"
+  | "cut_short"
+  | "wrong_player"
+  | "bad_video"
+  | "wont_play"
+  | "upload_failed"
+  | "other";
+
+/** What went wrong, with either a clip or a cab and roughly when they played there. */
+export type CreateReportRequest = { problem: ReportProblem; note: string } & (
+  | { clip_id: string }
+  | { cab_id: string; time: string }
+);
+
+export interface CreateReportResponse {
+  /** Finds the report, for example SC-7F3K. */
+  code: string;
+  expires_at: string;
+}
+
+export type LogArea = "recording" | "songs" | "clips" | "uploads" | "connection" | "website";
+export type LogLevel = "off" | "errors" | "all";
+
+export interface LogUsage {
+  arcade: string;
+  /** Empty for what the server logs about the arcade itself. */
+  cab: string;
+  arcade_name?: string;
+  cab_name?: string;
+  bytes: number;
+  days: number;
+  oldest: string;
+  newest: string;
+  /** The cab's admin lets it send its log. */
+  upload: boolean;
+}
+
+export type LogSettings =
+  | { available: false }
+  | {
+      available: true;
+      enabled: boolean;
+      areas: Record<LogArea, LogLevel>;
+      usage: LogUsage[];
+      total_bytes: number;
+      max_bytes: number;
+      /** The first day that is still stored, for example 2026-12-16. Empty if nothing is. */
+      oldest: string;
+      retention_days: number;
+    };
+
+export interface UpdateLogSettingsRequest {
+  enabled?: boolean;
+  areas?: Partial<Record<LogArea, LogLevel>>;
 }
 
 export interface UpdateCabResponse {

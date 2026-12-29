@@ -82,6 +82,7 @@ export interface StoredCab {
   maxClips: number;
   splitMinutes: number;
   keepRecording: boolean;
+  logUpload: boolean;
   /** When OBS has its recommended settings. Absent if it still needs them. */
   obsFixedAt?: number;
   obsState?: OBSState;
@@ -122,7 +123,8 @@ export interface StoredCommand {
     | "configure_obs"
     | "launch_obs"
     | "restart_obs"
-    | "install_ffmpeg";
+    | "install_ffmpeg"
+    | "send_logs";
   sub: string;
   createdAt: number;
 }
@@ -160,6 +162,7 @@ export const CAB_DEFAULTS = {
   maxClips: 50,
   splitMinutes: 5,
   keepRecording: true,
+  logUpload: false,
 };
 
 export const NO_ACCESS: PlayerAccess = {

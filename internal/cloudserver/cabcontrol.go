@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/events"
 	"github.com/kevinmost/stream-cab/internal/tunnel"
 )
 
@@ -78,6 +79,9 @@ type cabControlView struct {
 	KeepRecording       bool                   `json:"keep_recording"`
 	OBSChanges          []cloudstore.OBSChange `json:"obs_changes"`
 	Storage             *cloudstore.CabStorage `json:"storage,omitempty"`
+	// LogUpload is whether the cab may send its diagnostic log, and LogsSupported whether it can.
+	LogUpload     bool `json:"log_upload"`
+	LogsSupported bool `json:"logs_supported"`
 }
 
 func toCabControlView(c cloudstore.Cab) cabControlView {
@@ -86,6 +90,8 @@ func toCabControlView(c cloudstore.Cab) cabControlView {
 		LiveRetentionHours: c.LiveHours(),
 		SplitMinutes:       c.SplitLength(),
 		KeepRecording:      c.KeepsRecording(),
+		LogUpload:          c.LogUpload,
+		LogsSupported:      c.Report != nil && c.Report.EventLog,
 		OBSChanges:         []cloudstore.OBSChange{},
 		Storage:            cabStorage(c),
 	}
@@ -130,22 +136,24 @@ func (s *Server) authorizeOnlineCabAdmin(w http.ResponseWriter, r *http.Request)
 	return arcade, cab, true
 }
 
-func (s *Server) saveCabControl(w http.ResponseWriter, r *http.Request, arcade cloudstore.Arcade, cab cloudstore.Cab, settings cloudstore.CabSettings) {
+// saveCabControl saves settings, answers the request, and reports whether it worked.
+func (s *Server) saveCabControl(w http.ResponseWriter, r *http.Request, arcade cloudstore.Arcade, cab cloudstore.Cab, settings cloudstore.CabSettings) bool {
 	err := s.store.UpdateCabSettings(r.Context(), cab.ID, settings)
 	if errors.Is(err, cloudstore.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Cab not found."})
-		return
+		return false
 	}
 	if err != nil {
 		s.cfg.Logger.Error("UpdateCabSettings failed", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update cab."})
-		return
+		return false
 	}
 	// The cab then checks in often, so that it picks the change up quickly.
 	if err := s.store.TouchCabActivity(r.Context(), cab.ID, time.Now().UTC().Add(s.cfg.ActiveWindow)); err != nil {
 		s.cfg.Logger.Warn("TouchCabActivity failed after a settings change", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	return true
 }
 
 func (s *Server) handleAdminUpdateCabStorage(w http.ResponseWriter, r *http.Request) {
@@ -456,7 +464,7 @@ func (c *clipShelf) replace(removed *cloudstore.Clip, added cloudstore.Clip) {
 
 // deleteClip removes a clip everywhere. The cab deletes its files at its next heartbeat, or later if
 // it is offline or still uploading them.
-func (s *Server) deleteClip(ctx context.Context, clip cloudstore.Clip) error {
+func (s *Server) deleteClip(ctx context.Context, clip cloudstore.Clip, reason string) error {
 	uploading, err := s.uploadingClips(ctx, clip.UserSub, clip.ArcadeSlug)
 	if err != nil {
 		return err
@@ -464,6 +472,7 @@ func (s *Server) deleteClip(ctx context.Context, clip cloudstore.Clip) error {
 	if err := s.store.DeleteClip(ctx, clip.ID); err != nil {
 		return err
 	}
+	s.logCabID(clip.ArcadeSlug, clip.CabID, events.ClipDeleted, events.F{"clip_id": clip.ID, "reason": reason})
 	s.forgetClipPreview(clip.CabID, clip.ID)
 	if !uploading[clip.ID] {
 		s.queueClipDelete(clip.CabID, clip.ID)

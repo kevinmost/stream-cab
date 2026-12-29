@@ -25,6 +25,8 @@ export interface ClipCardProps {
   onPlay: (clipID: string) => void;
   onUpload: (clip: ClipItem) => void;
   onDelete: (clip: ClipItem) => void;
+  /** Absent for players who cannot report problems. */
+  onReport?: (clip: ClipItem) => void;
   onRetryJob: (jobID: string) => void;
 }
 
@@ -62,6 +64,7 @@ export function ClipCard({
   onPlay,
   onUpload,
   onDelete,
+  onReport,
   onRetryJob,
 }: ClipCardProps) {
   const [thumbFailed, setThumbFailed] = useState(false);
@@ -329,7 +332,16 @@ export function ClipCard({
             <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-red-200">
               {clip.error_message || "Clip extraction failed."}
             </div>
-            <div className="flex justify-end">
+            <div className="flex flex-wrap justify-end gap-2">
+              {onReport ? (
+                <button
+                  type="button"
+                  onClick={() => onReport(clip)}
+                  className="inline-flex min-h-11 items-center justify-center rounded-xl border border-border-strong bg-elevated px-4 text-xs font-semibold text-ink transition hover:bg-border"
+                >
+                  Report a problem
+                </button>
+              ) : null}
               <button
                 type="button"
                 disabled={isDeleting}
@@ -419,6 +431,20 @@ export function ClipCard({
                     onClose={closeMenu}
                     className="absolute right-0 bottom-full z-20 mb-1.5 min-w-36 rounded-xl border border-border-strong bg-elevated p-1 shadow-xl shadow-black/50"
                   >
+                    {onReport ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        tabIndex={-1}
+                        onClick={() => {
+                          closeMenu(true);
+                          onReport(clip);
+                        }}
+                        className="flex min-h-11 w-full items-center rounded-lg px-3 text-left text-xs font-semibold whitespace-nowrap text-ink transition hover:bg-border"
+                      >
+                        Report a problem
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       role="menuitem"
@@ -476,6 +502,20 @@ export function ClipCard({
                   onClose={closeMenu}
                   className="absolute right-0 bottom-full z-20 mb-1.5 min-w-36 rounded-xl border border-border-strong bg-elevated p-1 shadow-xl shadow-black/50"
                 >
+                  {onReport ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      tabIndex={-1}
+                      onClick={() => {
+                        closeMenu(true);
+                        onReport(clip);
+                      }}
+                      className="flex min-h-11 w-full items-center rounded-lg px-3 text-left text-xs font-semibold whitespace-nowrap text-ink transition hover:bg-border"
+                    >
+                      Report a problem
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     role="menuitem"

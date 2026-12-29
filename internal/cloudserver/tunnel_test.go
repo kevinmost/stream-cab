@@ -38,7 +38,7 @@ func newTunnelEnv(t *testing.T) *tunnelEnv {
 	e := &tunnelEnv{autoSaveTestEnv: newAutoSaveTestEnv(t)}
 	e.srv.cfg.IdlePollSec = 1
 	e.srv.cfg.TunnelRecheck = 50 * time.Millisecond
-	inner := logging.HTTPMiddleware(slog.New(slog.DiscardHandler), e.srv)
+	inner := logging.HTTPMiddleware(slog.New(slog.DiscardHandler), e.srv, e.srv.RecordHTTPError)
 	e.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/daemon/v1/heartbeat":

@@ -27,6 +27,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/kevinmost/stream-cab/internal/daemon"
+	"github.com/kevinmost/stream-cab/internal/events"
 	"github.com/kevinmost/stream-cab/internal/logging"
 	"github.com/kevinmost/stream-cab/internal/media"
 	"github.com/kevinmost/stream-cab/internal/obs"
@@ -360,8 +361,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	evlog := openEventLog(cfg.DataDir, logger)
+	defer evlog.rec.Close()
+	logger = evlog.logger(logger)
+
 	autoStart := autoStartEnabled(cfg)
-	ffmpegBin, ffprobeBin, _ := media.ResolveFFmpegPaths(cfg.FFmpegPath, cfg.FFprobePath)
+	ffmpegBin, ffprobeBin, ffmpegOK := media.ResolveFFmpegPaths(cfg.FFmpegPath, cfg.FFprobePath)
+	evlog.rec.Record(events.DaemonStarted, events.F{
+		"ffmpeg_ok": ffmpegOK, "update_pending": exePath != "" && updater.HasPendingUpdate(exePath)})
 	if ffmpegBin == "" {
 		ffmpegBin = cfg.FFmpegPath
 	}
@@ -421,6 +428,8 @@ func main() {
 		DVRChunkInterval: time.Duration(cfg.DVRChunkMinutes) * time.Minute,
 		ManualRecording:  !autoStart,
 		Logger:           logger,
+		Events:           evlog.rec,
+		EventStore:       evlog.store,
 	}
 	healthyCh := make(chan struct{})
 	var healthyOnce sync.Once
@@ -436,7 +445,14 @@ func main() {
 		}
 	}
 	daemonCfg.PrepareRestart = func() (func(), error) {
-		return prepareRestart(taskName, stop, logger)
+		finish, err := prepareRestart(taskName, stop, logger)
+		if err != nil {
+			return nil, err
+		}
+		return func() {
+			evlog.stopping("restart")
+			finish()
+		}, nil
 	}
 	if !*disableAutoSync {
 		daemonCfg.ApplyUpdate = func(updateCtx context.Context, repo, targetTag string) error {
@@ -451,6 +467,7 @@ func main() {
 			return nil
 		}
 		daemonCfg.OnUpdated = func(targetTag string) {
+			evlog.stopping("update")
 			scheduleSelfRestart(taskName, logger)
 			stop()
 		}
@@ -591,6 +608,7 @@ func main() {
 					return
 				}
 				logger.Warn("Rolled back failed daemon update; restarting previous version", "bad_version", badVer)
+				evlog.stopping("rollback")
 				scheduleSelfRestart(taskName, logger)
 				stop()
 			}
@@ -598,6 +616,7 @@ func main() {
 	}
 
 	dm.Run(ctx)
+	evlog.stopping("shutdown")
 }
 
 // restartableExecutable returns the running binary's path after confirming it can be started again.

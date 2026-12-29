@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/events"
 )
 
 // DefaultBridgeWindow merges consecutive sightings of the same player(s) up to 8 minutes
@@ -43,6 +44,8 @@ type AnnotationTracker struct {
 
 	// Warn, if set before use, logs unexpected tracking conditions.
 	Warn func(msg string, args ...any)
+	// Events, if set before use, is the diagnostic log.
+	Events *events.Recorder
 
 	// STAGE-based song tracking; see songtrack.go.
 	open           *openSong

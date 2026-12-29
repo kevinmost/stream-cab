@@ -1726,6 +1726,7 @@ func cabReportMeaningfullyChanged(prev, next *CabReport) bool {
 		prev.OBSRestartRequired != next.OBSRestartRequired ||
 		prev.FFmpegAvailable != next.FFmpegAvailable ||
 		prev.WingetAvailable != next.WingetAvailable ||
+		prev.EventLog != next.EventLog ||
 		!slices.Equal(prev.OBSChanges, next.OBSChanges) {
 		return true
 	}

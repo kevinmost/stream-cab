@@ -46,6 +46,8 @@ type DVRExtractResult struct {
 	ChunkCount  int     `json:"chunk_count"`
 	DurationSec float64 `json:"duration_sec"`
 	SizeBytes   int64   `json:"size_bytes"`
+	// Slices is the footage that the clip was cut from. It is also set if cutting failed.
+	Slices []ChunkSlice `json:"-"`
 }
 
 // DVRManager discovers continuous OBS recording chunks, extracts lossless multi-chunk MP4 clips,
@@ -62,12 +64,17 @@ type DVRManager struct {
 	ffprobePath   string
 	logger        *slog.Logger
 
+	// OnFileIgnored, if set before use, hears about each recent video in the recording folder that is not
+	// part of the recording.
+	OnFileIgnored func(replay bool, modTime time.Time, sizeBytes int64)
+
 	mu          sync.RWMutex
 	retention   time.Duration // what was asked for
 	limit       time.Duration // a shorter time while disk space is low, or zero
 	detectedDir string
 	durCache    map[string]float64
 	tracked     map[string]bool
+	ignored     map[string]bool // file names that OnFileIgnored does not need to hear about again
 
 	workMu    sync.Mutex
 	workLocks map[string]*workLockEntry
@@ -360,6 +367,7 @@ func (m *DVRManager) ListChunks(ctx context.Context, activePath string) ([]DVRCh
 		}
 		fullPath := filepath.Join(dir, name)
 		if !m.isManagedChunk(name, fullPath, tracked) {
+			m.noteIgnored(name, fullPath)
 			continue
 		}
 		if activeKey != "" && normalizeTrackKey(fullPath) == activeKey {
@@ -668,6 +676,7 @@ func (m *DVRManager) ExtractRange(ctx context.Context, activePath string, startT
 	if err != nil {
 		return DVRExtractResult{}, err
 	}
+	failed := DVRExtractResult{Slices: slices}
 	var durationSec float64
 	sliceDesc := make([]string, len(slices))
 	for i, s := range slices {
@@ -736,7 +745,7 @@ func (m *DVRManager) ExtractRange(ctx context.Context, activePath string, startT
 	}
 	if lastErr != nil {
 		_ = os.Remove(tmpPath)
-		return DVRExtractResult{}, lastErr
+		return failed, lastErr
 	}
 
 	if err := os.Rename(tmpPath, outPath); err != nil {
@@ -761,6 +770,7 @@ func (m *DVRManager) ExtractRange(ctx context.Context, activePath string, startT
 		ChunkCount:  len(slices),
 		DurationSec: outDur,
 		SizeBytes:   outSize,
+		Slices:      slices,
 	}, nil
 }
 
@@ -1075,6 +1085,27 @@ func (m *DVRManager) isManagedChunk(name, fullPath string, tracked map[string]bo
 		return true
 	}
 	return tracked[normalizeTrackKey(fullPath)] || isOBSRecordingChunkName(name)
+}
+
+func (m *DVRManager) noteIgnored(name, fullPath string) {
+	if m.OnFileIgnored == nil {
+		return
+	}
+	m.mu.Lock()
+	known := m.ignored[name]
+	if !known {
+		if m.ignored == nil {
+			m.ignored = map[string]bool{}
+		}
+		m.ignored[name] = true
+	}
+	m.mu.Unlock()
+	if known {
+		return
+	}
+	if info, err := os.Stat(fullPath); err == nil && time.Since(info.ModTime()) < time.Hour {
+		m.OnFileIgnored(isOBSReplayName(name), info.ModTime().UTC(), info.Size())
+	}
 }
 
 // SamePath reports whether a and b refer to the same path after trimming whitespace,

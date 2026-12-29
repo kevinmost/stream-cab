@@ -3,12 +3,14 @@ package cloudserver
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/events"
 	"github.com/kevinmost/stream-cab/internal/tunnel"
 )
 
@@ -45,6 +47,11 @@ func (s *Server) handleDaemonTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	defer session.Close()
 	s.cfg.Logger.Info("Cab tunnel connected", "cab_id", cab.ID)
+	connectedAt := time.Now()
+	s.logCab(cab, events.CabConnected, events.F{"cab_version": cab.DaemonVersion})
+	defer func() {
+		s.logCab(cab, events.CabDisconnected, events.F{"dur_sec": math.Round(time.Since(connectedAt).Seconds())})
+	}()
 
 	// The first check closes the gap between authenticating and attaching. Later ones catch
 	// changes made through another instance or by deleting the arcade.

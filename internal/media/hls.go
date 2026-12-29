@@ -1646,6 +1646,7 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 	// Build one temporary fMP4 per contiguous generation (init + m4s bytes), then concat with ffmpeg.
 	var genFiles []string
 	var genDurs []float64
+	var slices []ChunkSlice
 	defer func() {
 		for _, p := range genFiles {
 			_ = os.Remove(p)
@@ -1666,6 +1667,7 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 			return DVRExtractResult{}, fmt.Errorf("copy HLS init: %w", err)
 		}
 		var genDur float64
+		genStart := selected[i].StartTime
 		for i < len(selected) && selected[i].Generation == gen {
 			seg := selected[i]
 			if _, err := copyFileToWriter(outF, filepath.Join(hlsDir, seg.MediaFile)); err != nil {
@@ -1676,6 +1678,12 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 			i++
 		}
 		genDurs = append(genDurs, genDur)
+		genEnd := genStart.Add(time.Duration(genDur * float64(time.Second)))
+		slices = append(slices, ChunkSlice{
+			Chunk:  DVRChunk{StartTime: genStart, EndTime: genEnd, DurationSec: genDur},
+			InSec:  max(0, startTime.Sub(genStart).Seconds()),
+			OutSec: min(genDur, endTime.Sub(genStart).Seconds()),
+		})
 		if err := outF.Close(); err != nil {
 			return DVRExtractResult{}, fmt.Errorf("close temp HLS part: %w", err)
 		}
@@ -1724,7 +1732,7 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		_ = os.Remove(tmpPath)
-		return DVRExtractResult{}, fmt.Errorf("ffmpeg HLS extract: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		return DVRExtractResult{Slices: slices}, fmt.Errorf("ffmpeg HLS extract: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	info, err := os.Stat(tmpPath)
 	if err != nil || info.Size() <= 0 {
@@ -1753,6 +1761,7 @@ func (m *DVRManager) ExtractFromHLS(ctx context.Context, segments []HLSSegment, 
 		ChunkCount:  len(selected),
 		DurationSec: outDur,
 		SizeBytes:   info.Size(),
+		Slices:      slices,
 	}, nil
 }
 

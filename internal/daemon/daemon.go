@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/events"
 	"github.com/kevinmost/stream-cab/internal/gamedetect"
 	"github.com/kevinmost/stream-cab/internal/media"
 	"github.com/kevinmost/stream-cab/internal/obs"
@@ -122,6 +123,9 @@ type Config struct {
 	InstallFFmpeg func(ctx context.Context) (ffmpegBin, ffprobeBin string, err error)
 	LaunchOBS     func(ctx context.Context) error
 	RestartOBS    func(ctx context.Context) error
+	// Events is the diagnostic log, which EventStore keeps on this cab. Nil logs nothing.
+	Events     *events.Recorder
+	EventStore *events.Store
 }
 
 type localSprite struct {
@@ -148,6 +152,10 @@ type Daemon struct {
 	logger      *slog.Logger
 	ocr         gamedetect.OCREngine
 	annotations *gamedetect.AnnotationTracker
+	events      *events.Recorder
+	logUpload   *logUploader // nil if no log is kept
+	// loggedChunks holds the recording files that are in the log. Guarded by syncMu.
+	loggedChunks map[string]struct{}
 	// notRecordingSamples counts consecutive detection samples with OBS not recording.
 	notRecordingSamples int
 	// gameSample is only used by the game detection loop.
@@ -209,6 +217,8 @@ type Daemon struct {
 	updating             bool                   // set while a version update or restart is progress; no new work starts
 	nextUpdateAttempt    time.Time
 	blockedVersionLogged string
+	polled               bool // whether the server has sent its settings
+	problemLoggedAt      map[string]time.Time
 	heartbeatOKOnce      sync.Once
 	uploadSem            chan struct{}
 	extractSem           chan struct{}
@@ -269,6 +279,16 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 
 	annotations := gamedetect.NewAnnotationTracker(annPath)
 	annotations.Warn = logger.Warn
+	annotations.Events = cfg.Events
+	if dvr != nil && cfg.Events != nil {
+		dvr.OnFileIgnored = func(replay bool, modTime time.Time, sizeBytes int64) {
+			reason := "not_a_recording"
+			if replay {
+				reason = "replay"
+			}
+			cfg.Events.Record(events.FileIgnored, events.F{"reason": reason, "chunk_end": modTime, "size_bytes": sizeBytes})
+		}
+	}
 
 	var hlsMgr *media.HLSManager
 	if dvr != nil {
@@ -286,6 +306,8 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		logger:            logger,
 		ocr:               ocrEngine,
 		annotations:       annotations,
+		events:            cfg.Events,
+		problemLoggedAt:   make(map[string]time.Time),
 		spriteCache:       make(map[string]localSprite),
 		spriteFailUntil:   make(map[string]time.Time),
 		waveformCache:     make(map[string]media.WaveformResult),
@@ -304,6 +326,9 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		syncTrigger:       make(chan struct{}, 1),
 		bgWorkTrigger:     make(chan struct{}, 1),
 		heartbeatWake:     make(chan struct{}, 1),
+	}
+	if cfg.EventStore != nil {
+		d.logUpload = newLogUploader(cfg.EventStore, cfg.Events, filepath.Join(cfg.DataDir, "events"), logger, d.postEvents)
 	}
 	d.loadRemoteSettings()
 	d.refreshFFmpegStatus()
@@ -377,6 +402,12 @@ func (d *Daemon) Run(ctx context.Context) {
 	go d.gameDetectionLoop(ctx)
 	go d.reconcileClipsLoop(ctx)
 	go d.ffmpegStatusLoop(ctx)
+	if d.events != nil {
+		go d.logOBSLoop(ctx)
+	}
+	if d.logUpload != nil {
+		go d.logUpload.run(ctx)
+	}
 
 	go func() {
 		ticker := time.NewTicker(defaultCachePruneInterval)
@@ -485,6 +516,8 @@ type heartbeatResponse struct {
 	LiveRetentionHours int                  `json:"live_retention_hours"`
 	SplitMinutes       int                  `json:"split_minutes"`
 	KeepRecording      *bool                `json:"keep_recording"`
+	LogUpload          *bool                `json:"log_upload"`
+	LogLevels          events.Levels        `json:"log_levels"`
 	DeleteClipIDs      []string             `json:"delete_clip_ids"`
 	NextPollSec        int                  `json:"next_poll_sec"`
 	HasViewers         *bool                `json:"has_viewers"`
@@ -596,9 +629,12 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 	})
 
 	d.mu.Lock()
+	polled, wasDetecting, wasLowBitrate := d.polled, d.gameType != "" && d.obsCaptureSource != "", d.lowBitratePreview
+	d.polled = true
 	d.gameType = strings.TrimSpace(strings.ToLower(hb.GameType))
 	d.obsCaptureSource = strings.TrimSpace(hb.OBSCaptureSource)
 	d.lowBitratePreview = hb.LowBitratePreview
+	detecting := d.gameType != "" && d.obsCaptureSource != ""
 	wokeViewers := false
 	if hb.HasViewers != nil {
 		if !d.hasViewers && *hb.HasViewers {
@@ -619,6 +655,13 @@ func (d *Daemon) PollOnce(ctx context.Context) (time.Duration, error) {
 		)
 	}
 
+	if polled && detecting != wasDetecting {
+		d.events.Record(events.SettingChanged, events.F{"setting": "detection", "on": detecting})
+	}
+	if polled && hb.LowBitratePreview != wasLowBitrate {
+		d.events.Record(events.SettingChanged, events.F{"setting": "low_bandwidth", "on": hb.LowBitratePreview})
+	}
+	d.logUpload.set(hb.LogUpload, hb.LogLevels)
 	d.applyRemoteSettings(ctx, hb)
 	d.deleteClips(hb.DeleteClipIDs)
 
@@ -711,6 +754,7 @@ func (d *Daemon) maybeStartUpdate(ctx context.Context, targetTag string) {
 		"target_version", targetTag,
 		"repo", repo,
 	)
+	d.events.Record(events.DaemonUpdating, events.F{"to_version": targetTag})
 
 	go func() {
 		updateCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
@@ -897,6 +941,10 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 	}
 	if cmd.Type == installFFmpegCommandType {
 		d.executeInstallFFmpeg(ctx, cmd)
+		return
+	}
+	if cmd.Type == sendLogsCommandType {
+		d.executeSendLogs(ctx, cmd)
 		return
 	}
 

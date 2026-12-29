@@ -92,6 +92,8 @@ type CabReport struct {
 	OBSRestartRequired bool        `json:"obs_restart_required,omitempty" firestore:"obs_restart_required,omitempty"`
 	FFmpegAvailable    bool        `json:"ffmpeg_available,omitempty" firestore:"ffmpeg_available,omitempty"`
 	WingetAvailable    bool        `json:"winget_available,omitempty" firestore:"winget_available,omitempty"`
+	// EventLog means that the cab keeps a diagnostic log and can send it.
+	EventLog bool `json:"event_log,omitempty" firestore:"event_log,omitempty"`
 }
 
 func orDefault(v, fallback int) int {

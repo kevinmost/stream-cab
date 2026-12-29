@@ -5,6 +5,7 @@ import { formatClipRetention, formatGB, lowDiskBytes } from "../../lib/storage";
 import type { AdminCabSummary, GameProfile } from "../../types";
 import { type Chip, cabStatus, CollapsibleCard } from "../CollapsibleCard";
 import { type ConfirmDialogOptions, useConfirmDialog } from "../ConfirmDialog";
+import { CabDiagnostics } from "./CabDiagnostics";
 import { CabLogViewer } from "./CabLogViewer";
 import { CabRecording } from "./CabRecording";
 import { CabSetupChecklist, installOneLiner } from "./CabSetupChecklist";
@@ -544,6 +545,8 @@ function CabCard({
           {job ? <Notice tone={job.tone}>{job.message}</Notice> : null}
           {job?.detection ? <DetectionResult result={job.detection} /> : null}
         </div>
+
+        <CabDiagnostics api={api} cab={cab} act={act} />
 
         <CabLogViewer api={api} cab={cab} />
       </div>

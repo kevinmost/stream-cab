@@ -234,6 +234,8 @@ type Cab struct {
 	MaxClipsPerUser    int   `json:"max_clips_per_user,omitempty" firestore:"max_clips_per_user,omitempty"`
 	SplitMinutes       int   `json:"split_minutes,omitempty" firestore:"split_minutes,omitempty"`
 	KeepRecording      *bool `json:"keep_recording,omitempty" firestore:"keep_recording,omitempty"`
+	// LogUpload lets the cab send its diagnostic log to the server.
+	LogUpload bool `json:"log_upload,omitempty" firestore:"log_upload,omitempty"`
 
 	Report            *CabReport `json:"report,omitempty" firestore:"report,omitempty"`
 	DaemonTokenHash   string     `json:"-" firestore:"daemon_token_hash"`
@@ -273,6 +275,7 @@ type CabSettings struct {
 	MaxClipsPerUser    *int
 	SplitMinutes       *int
 	KeepRecording      *bool
+	LogUpload          *bool
 }
 
 // DVRChunkMeta describes one local recording chunk (or live-edge snapshot) and its filmstrip metadata.
@@ -576,7 +579,7 @@ type Store interface {
 	GetUserBySession(ctx context.Context, rawToken string, ttl time.Duration) (User, error)
 	DeleteSession(ctx context.Context, rawToken string) error
 	// DeleteUser removes a user's sessions, profiles, clips (returned so cabs can delete files),
-	// jobs, co-admin memberships, and non-last super-admin entry. Returns ErrOwnsArcades if the
+	// jobs, problem reports, co-admin memberships, and non-last super-admin entry. Returns ErrOwnsArcades if the
 	// user owns any arcade or ErrLastSuperAdmin if they are the sole super-admin.
 	DeleteUser(ctx context.Context, userSub string) ([]Clip, error)
 
@@ -631,6 +634,15 @@ type Store interface {
 	GetCommand(ctx context.Context, cmdID string) (Command, error)
 	UpdateCommand(ctx context.Context, cmd Command) error
 	ListPendingCommandsByCab(ctx context.Context, cabID string, now time.Time) ([]Command, error)
+
+	// Diagnostic log and problem reports
+	// GetLogSettings returns the zero value if a super-admin never changed them.
+	GetLogSettings(ctx context.Context) (LogSettings, error)
+	SetLogSettings(ctx context.Context, ls LogSettings) error
+	// CreateProblemReport returns ErrAlreadyExists if the code is taken.
+	CreateProblemReport(ctx context.Context, r ProblemReport) error
+	GetProblemReport(ctx context.Context, code string) (ProblemReport, error)
+	CountProblemReports(ctx context.Context, userSub string, since time.Time) (int, error)
 
 	// Maintenance
 	PurgeExpired(ctx context.Context, now time.Time) (int64, error)

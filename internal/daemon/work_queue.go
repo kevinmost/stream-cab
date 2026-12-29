@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/events"
 	"github.com/kevinmost/stream-cab/internal/media"
 	"github.com/kevinmost/stream-cab/internal/youtube"
 )
@@ -359,6 +360,7 @@ func (d *Daemon) recoverInflightWork(ctx context.Context) {
 		if active {
 			continue
 		}
+		d.events.Record(events.UploadFailed, events.F{"job_id": jobID, "reason": "daemon_restarted"})
 		err := d.reportJobProgressWithRetry(ctx, jobID, map[string]any{
 			"status":        cloudstore.JobStatusFailed,
 			"status_detail": "Upload interrupted by cab restart",
@@ -419,9 +421,18 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 	}
 	d.recordInflightClip(clipID)
 	d.logger.Info("Claimed clip extraction", "clip_id", clipID, "start", claim.StartTime, "end", claim.EndTime, "title", claim.Title)
+	requestedSec := claim.EndTime.Sub(claim.StartTime).Seconds()
+	claimed := events.F{"clip_id": clipID, "clip_start": claim.StartTime, "clip_end": claim.EndTime, "want_sec": requestedSec}
+	if !clip.CreatedAt.IsZero() {
+		claimed["waited_ms"] = time.Since(clip.CreatedAt).Milliseconds()
+	}
+	d.events.Record(events.ClipClaimed, claimed)
 
-	fail := func(msg string) {
+	var finalizedChunks []media.DVRChunk
+	fail := func(reason, msg string, cause error) {
 		d.logger.Warn("Clip extraction failed", "clip_id", clipID, "err", msg)
+		d.events.Record(events.ClipFailed, events.F{"clip_id": clipID, "reason": reason, "chunks": len(finalizedChunks),
+			"footage_end": latestFinalizedChunkEnd(finalizedChunks)}.AddError(cause))
 		err := d.reportClipProgressWithRetry(ctx, clipID, map[string]any{
 			"status":        cloudstore.ClipStatusFailed,
 			"status_detail": "Clip failed",
@@ -433,11 +444,11 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 	}
 
 	if d.dvr == nil {
-		fail("DVR manager is not configured on this daemon.")
+		fail("other", "DVR manager is not configured on this daemon.", nil)
 		return
 	}
 	if claim.EndTime.Sub(claim.StartTime) > cloudstore.MaxClipDuration {
-		fail("Clip exceeds the 4-hour maximum length.")
+		fail("too_long", "Clip exceeds the 4-hour maximum length.", nil)
 		return
 	}
 
@@ -454,10 +465,9 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 		activePath = d.resolveActiveRecordPath(ctx, st)
 	}
 
-	requestedSec := claim.EndTime.Sub(claim.StartTime).Seconds()
 	// If the requested clip end extends past the latest finalized MKV chunk into the active
 	// recording, coalesce live-edge splits across concurrent clip workers so OBS only splits once.
-	activePath, finalizedChunks := d.ensureFinalizedForClip(ctx, clipID, claim.StartTime, claim.EndTime, activePath, recordingActive)
+	activePath, finalizedChunks = d.ensureFinalizedForClip(ctx, clipID, claim.StartTime, claim.EndTime, activePath, recordingActive)
 	if ctx.Err() != nil {
 		return
 	}
@@ -465,22 +475,37 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 	latestEnd := latestFinalizedChunkEnd(finalizedChunks)
 	mkvCovered := mkvChunksCoverRange(finalizedChunks, claim.StartTime, claim.EndTime)
 
+	logSource := func(method, reason string) {
+		d.events.Record(events.ClipSource, events.F{"clip_id": clipID, "method": method, "reason": reason,
+			"chunks": len(finalizedChunks), "footage_end": latestEnd, "recording_on": recordingActive})
+	}
 	var res media.DVRExtractResult
 	err = nil
+	reason := "" // why the clip could not be made so far
 	if mkvCovered {
+		logSource("recording", "")
+		started := time.Now()
 		res, err = d.dvr.ExtractRange(ctx, activePath, claim.StartTime, claim.EndTime, claim.ClipID)
-		if err == nil {
-			if durErr := validateClipDuration(res.DurationSec, requestedSec); durErr != nil {
-				_ = os.Remove(res.Path)
-				res = media.DVRExtractResult{}
-				err = durErr
-			}
+		d.logExtraction(clipID, "recording", requestedSec, res, err, started)
+		if err != nil {
+			reason = "extract_failed"
+		} else if durErr := validateClipDuration(res.DurationSec, requestedSec); durErr != nil {
+			_ = os.Remove(res.Path)
+			reason = clipDurationReason(res.DurationSec, requestedSec)
+			res = media.DVRExtractResult{}
+			err = durErr
 		}
 	} else if len(finalizedChunks) == 0 {
+		reason = "no_footage"
 		err = errors.New("no finalized DVR chunks cover requested clip range")
 	} else if claim.EndTime.After(latestEnd.Add(clipEndTolerance)) {
+		reason = "footage_ends_early"
 		err = fmt.Errorf("finalized DVR chunks only cover through %s (clip ends at %s)", latestEnd.UTC().Format(time.RFC3339), claim.EndTime.UTC().Format(time.RFC3339))
 	} else {
+		reason = "footage_gap"
+		if finalizedChunks[0].StartTime.After(claim.StartTime.Add(clipEndTolerance)) {
+			reason = "footage_starts_late"
+		}
 		err = fmt.Errorf("finalized DVR chunks do not continuously cover %s–%s", claim.StartTime.UTC().Format(time.RFC3339), claim.EndTime.UTC().Format(time.RFC3339))
 	}
 
@@ -491,21 +516,30 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 				err, claim.StartTime.UTC().Format(time.RFC3339), claim.EndTime.UTC().Format(time.RFC3339))
 		} else {
 			d.logger.Info("Falling back to HLS segments for clip extraction", "clip_id", clipID, "mkv_err", err)
-			if hlsRes, hlsErr := d.dvr.ExtractFromHLS(ctx, segs, claim.StartTime, claim.EndTime, claim.ClipID); hlsErr == nil {
+			logSource("live_view", reason)
+			started := time.Now()
+			hlsRes, hlsErr := d.dvr.ExtractFromHLS(ctx, segs, claim.StartTime, claim.EndTime, claim.ClipID)
+			d.logExtraction(clipID, "live_view", requestedSec, hlsRes, hlsErr, started)
+			if hlsErr == nil {
 				if durErr := validateClipDuration(hlsRes.DurationSec, requestedSec); durErr != nil {
 					_ = os.Remove(hlsRes.Path)
+					reason = clipDurationReason(hlsRes.DurationSec, requestedSec)
 					err = fmt.Errorf("MKV extract: %v; HLS fallback: %w", err, durErr)
 				} else {
 					res = hlsRes
 					err = nil
 				}
 			} else {
+				reason = "extract_failed"
 				err = fmt.Errorf("MKV extract: %v; HLS fallback: %w", err, hlsErr)
 			}
 		}
 	}
 	if err != nil {
-		fail(fmt.Sprintf("Failed to extract clip: %v", err))
+		if ctx.Err() != nil {
+			reason = "shutdown"
+		}
+		fail(reason, fmt.Sprintf("Failed to extract clip: %v", err), err)
 		return
 	}
 
@@ -688,8 +722,9 @@ func (d *Daemon) executeJob(ctx context.Context, job cloudstore.Job) {
 	d.recordInflightJob(jobID)
 	d.logger.Info("Claimed upload job", "job_id", jobID, "clip_id", claim.ClipID, "title", claim.Title)
 
-	fail := func(code, msg string) {
+	fail := func(code, msg string, cause error) {
 		d.logger.Warn("Upload job failed on daemon", "job_id", jobID, "clip_id", claim.ClipID, "code", code, "err", msg)
+		d.logUploadFailure(jobID, claim.ClipID, code, cause)
 		err := d.reportJobProgressWithRetry(ctx, jobID, map[string]any{
 			"status":        cloudstore.JobStatusFailed,
 			"status_detail": "Upload failed",
@@ -708,7 +743,7 @@ func (d *Daemon) executeJob(ctx context.Context, job cloudstore.Job) {
 	info, err := os.Stat(clipPath)
 	if clipPath == "" || err != nil || info.IsDir() || info.Size() <= 0 {
 		d.logger.Warn("Extracted clip file missing for upload job", "job_id", jobID, "clip_id", claim.ClipID, "path", clipPath, "err", err)
-		fail("missing_file", "The extracted clip file is no longer on the cab PC.")
+		fail("missing_file", "The extracted clip file is no longer on the cab PC.", err)
 		return
 	}
 
@@ -721,6 +756,8 @@ func (d *Daemon) executeJob(ctx context.Context, job cloudstore.Job) {
 		"size_bytes", info.Size(),
 		"duration_sec", durSec,
 	)
+	d.events.Record(events.UploadStarted, events.F{
+		"job_id": jobID, "clip_id": claim.ClipID, "size_bytes": info.Size(), "dur_sec": durSec})
 	_ = d.reportProgress(ctx, jobID, map[string]any{
 		"status":         cloudstore.JobStatusUploading,
 		"status_detail":  detail,
@@ -758,12 +795,14 @@ func (d *Daemon) executeJob(ctx context.Context, job cloudstore.Job) {
 			if code == "" {
 				code = fmt.Sprintf("http_%d", apiErr.HTTPStatus)
 			}
-			fail(code, apiErr.Error())
+			fail(code, apiErr.Error(), apiErr)
 			return
 		}
-		fail("upload_failed", err.Error())
+		fail("upload_failed", err.Error(), err)
 		return
 	}
+	d.events.Record(events.UploadFinished, events.F{"job_id": jobID, "clip_id": claim.ClipID,
+		"size_bytes": info.Size(), "took_ms": time.Since(uploadStart).Milliseconds()})
 
 	reportErr := d.reportJobProgressWithRetry(ctx, jobID, map[string]any{
 		"status":           cloudstore.JobStatusDone,

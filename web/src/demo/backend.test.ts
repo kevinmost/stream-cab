@@ -157,6 +157,10 @@ describe("replies match the real server", () => {
     updateCabStorage: ({ admin }) =>
       admin.updateCabStorage("demo-cab-1", { live_retention_hours: 2, clip_retention_days: 7, max_clips_per_user: 10 }),
     updateCabRecording: ({ admin }) => admin.updateCabRecording("demo-cab-1", { split_minutes: 10 }),
+    updateCabLogUpload: ({ admin }) => admin.updateCabLogUpload("demo-cab-1", true),
+    sendCabLogs: ({ admin }) => admin.sendCabLogs("demo-cab-1"),
+    createReport: ({ player }) =>
+      player.createReport({ problem: "missing_clip", note: "", cab_id: "demo-cab-1", time: new Date(now).toISOString() }),
     configureOBS: ({ admin }) => admin.configureOBS("demo-cab-2"),
     launchOBS: ({ admin }) => admin.launchOBS("demo-cab-1"),
     restartOBS: ({ admin }) => admin.restartOBS("demo-cab-1"),
@@ -396,6 +400,27 @@ describe("the demo arcade", () => {
     const dl = await backend.fetch(api.cabLogsDownloadURL("demo-cab-1"));
     expect(dl.headers.get("Content-Type")).toContain("text/plain");
     expect(await dl.text()).toContain("Stream Cab daemon started");
+  });
+
+  it("turns sending logs on and off, and takes reports", async () => {
+    const storage = memoryStorage();
+    const { api: admin } = visit("admin", storage);
+    const { api } = visit("player", storage);
+    const cab = async () => (await admin.getAdminOverview()).cabs[0];
+    expect(await cab()).toMatchObject({ log_upload: false, logs_supported: true });
+    await admin.updateCabLogUpload("demo-cab-1", true);
+    expect((await cab()).log_upload).toBe(true);
+    const { command } = await admin.sendCabLogs("demo-cab-1");
+    pass(3_000);
+    expect((await admin.getCommand(command.id)).command.status).toBe("done");
+
+    const clip = (await api.getMe()).clips![0];
+    expect((await api.createReport({ problem: "cut_short", note: "x", clip_id: clip.id })).code).toMatch(/^SC-/);
+    await expect(api.createReport({ problem: "other", note: "", clip_id: "nope" })).rejects.toMatchObject({ status: 404 });
+    const old = new Date(now - 15 * 86_400_000).toISOString();
+    await expect(
+      api.createReport({ problem: "missing_clip", note: "", cab_id: "demo-cab-1", time: old }),
+    ).rejects.toThrow("within the last 14 days");
   });
 
   it("restarts a cab", async () => {
