@@ -138,7 +138,7 @@ function detectionDetail(result: TestDetectionResult): string {
     .join(" / ");
   const title = result.song?.title ?? "";
   const song = title && players ? `${title} (${players})` : title || players;
-  if (tags.length === 0) return song ? `Detected song: ${song}` : "No AMPass tags detected on the current frame.";
+  if (tags.length === 0) return song ? `Detected song: ${song}` : "No game tags detected on the current frame.";
   return `Detected: ${tags.join(", ")}${song ? ` · Song: ${song}` : ""}`;
 }
 

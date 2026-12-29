@@ -772,45 +772,6 @@ FROM users WHERE google_sub = ?`, googleSub).Scan(
 	return u, nil
 }
 
-func (s *SQLiteStore) UpdateUserTokens(ctx context.Context, googleSub, accessToken, refreshToken string, expiry time.Time) error {
-	existing, err := s.GetUser(ctx, googleSub)
-	if err != nil {
-		return err
-	}
-	if refreshToken == "" {
-		refreshToken = existing.RefreshToken
-	}
-	refreshEnc, err := s.box.Encrypt(refreshToken)
-	if err != nil {
-		return err
-	}
-	accessEnc, err := s.box.Encrypt(accessToken)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, `
-UPDATE users SET refresh_token_enc=?, access_token_enc=?, token_expiry=?, updated_at=? WHERE google_sub=?`,
-		refreshEnc, accessEnc, unixNanoOrZero(expiry), unixNanoOrZero(time.Now().UTC()), googleSub)
-	return err
-}
-
-func (s *SQLiteStore) ClearUserTokens(ctx context.Context, googleSub string) error {
-	res, err := s.db.ExecContext(ctx, `
-UPDATE users SET refresh_token_enc='', access_token_enc='', token_expiry=0, updated_at=? WHERE google_sub=?`,
-		unixNanoOrZero(time.Now().UTC()), googleSub)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
 func (s *SQLiteStore) CreateSession(ctx context.Context, userSub string, ttl time.Duration) (string, error) {
 	raw, err := crypto.RandomToken(32)
 	if err != nil {
@@ -955,23 +916,6 @@ func (s *SQLiteStore) GetCabByTokenHash(ctx context.Context, tokenHash string) (
 		return Cab{}, ErrNotFound
 	}
 	return scanSQLiteCab(s.db.QueryRowContext(ctx, `SELECT `+cabSelectCols+` FROM cabs WHERE daemon_token_hash = ?`, tokenHash))
-}
-
-func (s *SQLiteStore) ListCabs(ctx context.Context) ([]Cab, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+cabSelectCols+` FROM cabs ORDER BY name ASC, id ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Cab
-	for rows.Next() {
-		c, err := scanSQLiteCab(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
 }
 
 func (s *SQLiteStore) ListCabsByArcade(ctx context.Context, arcadeSlug string) ([]Cab, error) {

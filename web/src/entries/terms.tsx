@@ -21,7 +21,7 @@ function TermsPage() {
           <p>
             By accessing or using Stream Cab, you agree to these Terms of Service. Stream Cab
             provides an unlisted web interface that automatically saves private MP4 clips
-            for songs played under a linked AMPass or game tag, lets players an admin has given
+            for songs played under a linked game tag (such as AMPass), lets players an admin has given
             live view watch live DVR video previews and extract clips from the timeline, and lets
             players optionally upload selected clips directly from participating arcade capture PCs to their own
             YouTube channels.
@@ -64,7 +64,7 @@ function TermsPage() {
               choosing an appropriate per-arcade display name, for every clip you extract, download,
               or upload, for confirming you have permission to save or publish footage from the
               participating arcade, and for complying with local arcade rules and YouTube Community
-              Guidelines. Once an arcade admin links your AMPass or game tag, songs you play on
+              Guidelines. Once an arcade admin links your game tag (such as AMPass), songs you play on
               that arcade&apos;s cabs are saved automatically as private clips that delete after a
               period set by the arcade&apos;s admins (24 hours by default), or earlier when you
               reach the arcade&apos;s limit of clips per player; there is no player setting to turn this off, though you can delete individual

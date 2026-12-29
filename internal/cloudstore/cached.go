@@ -761,28 +761,6 @@ func (c *CachedStore) GetUser(ctx context.Context, googleSub string) (User, erro
 	return u, nil
 }
 
-func (c *CachedStore) UpdateUserTokens(ctx context.Context, googleSub, accessToken, refreshToken string, expiry time.Time) error {
-	err := c.inner.UpdateUserTokens(ctx, googleSub, accessToken, refreshToken, expiry)
-	if err == nil {
-		c.mu.Lock()
-		delete(c.users, googleSub)
-		c.usersGen++
-		c.mu.Unlock()
-	}
-	return err
-}
-
-func (c *CachedStore) ClearUserTokens(ctx context.Context, googleSub string) error {
-	err := c.inner.ClearUserTokens(ctx, googleSub)
-	if err == nil {
-		c.mu.Lock()
-		delete(c.users, googleSub)
-		c.usersGen++
-		c.mu.Unlock()
-	}
-	return err
-}
-
 func (c *CachedStore) sessionCacheDuration(ttl time.Duration) time.Duration {
 	if ttl < minSessionCacheTTLThreshold {
 		return 0
@@ -1069,20 +1047,6 @@ func (c *CachedStore) GetCabByTokenHash(ctx context.Context, tokenHash string) (
 		c.cabByToken[tokenHash] = cab.ID
 	}
 	out := c.applyCabOverlayLocked(cab)
-	c.mu.Unlock()
-	return out, nil
-}
-
-func (c *CachedStore) ListCabs(ctx context.Context) ([]Cab, error) {
-	list, err := c.inner.ListCabs(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Cab, len(list))
-	c.mu.Lock()
-	for i, cab := range list {
-		out[i] = c.applyCabOverlayLocked(cab)
-	}
 	c.mu.Unlock()
 	return out, nil
 }

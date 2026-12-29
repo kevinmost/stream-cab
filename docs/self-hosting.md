@@ -221,7 +221,7 @@ mise x -- gcloud projects add-iam-policy-binding PROJECT_ID --member=serviceAcco
 | `HUB_VPS_CERT_FILE` | No | — | `file` mode only: path to the full-chain certificate. Set together with the key. |
 | `HUB_VPS_KEY_FILE` | No | — | `file` mode only: path to its private key (no passphrase). |
 
-The TLS mode applies to every deploy, so save the one in use. Set each variable by **one** method: in the environment, or saved with `fnox set`. For every `HUB_VPS_*` variable, a value saved in `fnox.toml` wins over one given on the command line or exported in your shell. Change a saved value with `fnox set` and commit it. The inline examples below assume these variables are not saved. `fnox set` changes the tracked file `fnox.toml`: commit it before deploying. Pushing it to `main` triggers a Cloud Run deploy while that workflow is enabled.
+The TLS mode applies to every deploy, so save the one in use. Set each variable by **one** method: in the environment, or saved with `fnox set`. For every `HUB_VPS_*` variable, a value saved in `fnox.toml` wins over one given on the command line or exported in your shell. Change a saved value with `fnox set` and commit it. The inline examples below assume these variables are not saved. `fnox set` changes the tracked file `fnox.toml`: commit it before deploying.
 
 Commit your changes first: the deploy refuses a git tree with modified or untracked files. A first test deploy:
 
@@ -229,7 +229,7 @@ Commit your changes first: the deploy refuses a git tree with modified or untrac
 HUB_VPS_HOST=203.0.113.10 HUB_VPS_TLS_MODE=internal mise run vps:deploy
 ```
 
-The deploy reads the encryption key from Secret Manager, builds the release, checks the server, creates or checks its Google key, uploads, and runs [`install.sh`](../deploy/vps/install.sh). The install adds Caddy's apt repository and turns on unattended upgrades. It then checks the version, OAuth and R2 settings, a Firestore lookup, and HTTPS through Caddy. In `file` and `acme` modes, your computer checks `/healthz` too.
+The deploy reads the encryption key from Secret Manager, builds the release, checks the server, creates or checks its Google key, uploads, and runs [`install.sh`](../deploy/vps/install.sh). The install adds Caddy's apt repository and turns on unattended upgrades. It then checks the version, OAuth settings, a Firestore lookup, and HTTPS through Caddy. In `file` and `acme` modes, your computer checks `/healthz` too.
 
 ### TLS Modes
 

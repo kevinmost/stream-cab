@@ -111,9 +111,9 @@ export function ConfirmDialog({ options, onResult }: ConfirmDialogProps) {
       {options ? (
         <form method="dialog" onSubmit={handleSubmit} className="space-y-4 p-5 sm:p-6">
           <div className="space-y-2">
-            <h1 id={titleId} className="text-base font-semibold tracking-tight break-words text-ink">
+            <h2 id={titleId} className="text-base font-semibold tracking-tight break-words text-ink">
               {options.title}
-            </h1>
+            </h2>
             <p id={descId} className="text-sm leading-relaxed break-words whitespace-pre-line text-muted">
               {options.message}
             </p>

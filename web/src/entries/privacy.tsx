@@ -18,7 +18,7 @@ function PrivacyPage() {
           <h2 className="text-base font-semibold text-ink">What Stream Cab does</h2>
           <p>
             Stream Cab automatically saves private MP4 clips of songs you play once an
-            arcade admin links your AMPass or game tag, lets players an admin has given live
+            arcade admin links your game tag (such as AMPass), lets players an admin has given live
             view open the live DVR timeline to extract clips manually, and lets players optionally
             upload a chosen clip directly from the arcade capture PC to their own YouTube channel as an{" "}
             <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-xs text-ink">unlisted</code>{" "}
@@ -31,7 +31,7 @@ function PrivacyPage() {
             Automatic clips for linked game tags
           </h2>
           <p>
-            Once an arcade admin links your AMPass or game tag to your account for that arcade,
+            Once an arcade admin links your game tag (such as AMPass) to your account for that arcade,
             songs you play on that arcade&apos;s cabs (unless an admin turns automatic clips off on
             a cab) are saved automatically as private clips visible only to you. They are stored on
             the arcade&apos;s capture PC, with temporary copies on the Stream Cab server when

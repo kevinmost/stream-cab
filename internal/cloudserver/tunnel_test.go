@@ -263,14 +263,14 @@ func TestTunnelLiveHLSAndClipStreamingEndToEnd(t *testing.T) {
 	tlBody, _ := json.Marshal(map[string]any{
 		"chunks": []map[string]any{
 			{
-				"id":          "chunk-1",
-				"filename":    "chunk-1.mkv",
-				"start_time":  t0,
-				"end_time":    t0.Add(10 * time.Second),
+				"id":           "chunk-1",
+				"filename":     "chunk-1.mkv",
+				"start_time":   t0,
+				"end_time":     t0.Add(10 * time.Second),
 				"duration_sec": 10,
-				"sprite_file": "chunk-1.jpg",
-				"sprite_cols": 10,
-				"sprite_rows": 1,
+				"sprite_file":  "chunk-1.jpg",
+				"sprite_cols":  10,
+				"sprite_rows":  1,
 			},
 		},
 		"hls_generations": []cloudstore.HLSGeneration{

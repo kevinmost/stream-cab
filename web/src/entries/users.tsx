@@ -118,7 +118,7 @@ function UsersApp() {
             <button
               type="submit"
               disabled={submitting}
-              className="inline-flex items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex min-h-11 items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
             >
               {submitting ? "Opening…" : "Open"}
             </button>
@@ -150,14 +150,14 @@ function UsersApp() {
                 <div className="flex shrink-0 items-center gap-2">
                   <a
                     href={`/a/${encodeURIComponent(item.slug)}`}
-                    className="inline-flex items-center justify-center rounded-lg border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-medium text-ink transition hover:border-accent/60 hover:bg-elevated/80"
+                    className="inline-flex pointer-coarse:min-h-11 items-center justify-center rounded-lg border border-border-strong bg-elevated px-3.5 py-1.5 text-xs font-medium text-ink transition hover:border-accent/60 hover:bg-elevated/80"
                   >
                     Open
                   </a>
                   <button
                     type="button"
                     onClick={() => handleRemoveRecent(item.slug)}
-                    className="inline-flex items-center justify-center rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted transition hover:bg-elevated hover:text-ink"
+                    className="inline-flex pointer-coarse:min-h-11 items-center justify-center rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted transition hover:bg-elevated hover:text-ink"
                   >
                     Remove
                   </button>

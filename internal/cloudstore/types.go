@@ -488,8 +488,6 @@ type Store interface {
 	// Users & sessions
 	UpsertUser(ctx context.Context, u User) error
 	GetUser(ctx context.Context, googleSub string) (User, error)
-	UpdateUserTokens(ctx context.Context, googleSub, accessToken, refreshToken string, expiry time.Time) error
-	ClearUserTokens(ctx context.Context, googleSub string) error
 	CreateSession(ctx context.Context, userSub string, ttl time.Duration) (string, error)
 	GetUserBySession(ctx context.Context, rawToken string, ttl time.Duration) (User, error)
 	DeleteSession(ctx context.Context, rawToken string) error
@@ -510,7 +508,6 @@ type Store interface {
 	SetCabTokenHash(ctx context.Context, cabID, hash string) error
 	GetCab(ctx context.Context, cabID string) (Cab, error)
 	GetCabByTokenHash(ctx context.Context, tokenHash string) (Cab, error)
-	ListCabs(ctx context.Context) ([]Cab, error)
 	ListCabsByArcade(ctx context.Context, arcadeSlug string) ([]Cab, error)
 	DeleteCab(ctx context.Context, cabID string) error
 	UpdateCabHeartbeat(ctx context.Context, cabID string, hb CabHeartbeat) error

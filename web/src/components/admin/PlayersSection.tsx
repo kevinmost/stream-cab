@@ -85,7 +85,7 @@ export function PlayersSection({ api, players, games, unlinkedTags, isOwner, act
         </button>
       </h2>
 
-      {/* Hidden instead of removed, so that a half-typed AMPass survives closing. */}
+      {/* Hidden instead of removed, so that a half-typed game tag survives closing. */}
       <div id={contentId} hidden={!open} className={open ? "mt-3 space-y-3" : undefined}>
         <AccessRequests api={api} players={requests} act={act} />
 
@@ -227,7 +227,7 @@ function PlayerRow({
               onSelect: ask(
                 {
                   title: `Remove ${name}?`,
-                  message: "This also unlinks their AMPass. They can ask to join again.",
+                  message: "This also unlinks their game tag. They can ask to join again.",
                   confirmLabel: "Remove",
                 },
                 () => api.removePlayer(sub),
@@ -312,7 +312,7 @@ function TagEditor({
     return (
       <button
         type="button"
-        aria-label={`Edit AMPass of ${name}`}
+        aria-label={`Edit game tag of ${name}`}
         onClick={() => setDraft(tag)}
         className="-mx-1 inline-flex min-h-8 pointer-coarse:min-h-11 max-w-full items-center gap-1.5 rounded-md px-1 text-xs text-muted transition hover:text-ink"
       >
@@ -320,7 +320,7 @@ function TagEditor({
         {tag ? (
           <span className="truncate font-mono">{tag}</span>
         ) : (
-          <span className="underline decoration-dotted underline-offset-4">Link AMPass</span>
+          <span className="underline decoration-dotted underline-offset-4">Link game tag</span>
         )}
       </button>
     );
@@ -340,7 +340,7 @@ function TagEditor({
         type="text"
         maxLength={32}
         value={draft}
-        aria-label={`AMPass of ${name}`}
+        aria-label={`Game tag of ${name}`}
         placeholder="NAME#1234"
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
@@ -370,7 +370,7 @@ function UnlinkedTags({
   return (
     <div className={cardClass}>
       <div className="space-y-0.5 px-4 pt-3 sm:px-5">
-        <h3 className="text-sm font-semibold text-ink">AMPass names nobody has linked</h3>
+        <h3 className="text-sm font-semibold text-ink">Unlinked game tags</h3>
         <p className="text-xs text-subtle">
           Seen on your cabs. Link one to a player to save their songs.
         </p>

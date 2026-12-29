@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { APIError, type ArcadeAPI } from "../lib/api";
-import { arcadeLoginURL, scrollBehavior } from "../lib/hub";
+import { arcadeLoginURL, scrollBehavior, upsertByID } from "../lib/hub";
 import { clipRetentionText, clipsFullMessage } from "../lib/storage";
 import type { CabView, ClipItem, JobItem, PlayerAccess } from "../types";
 import { AccessGate } from "./AccessGate";
@@ -32,14 +32,6 @@ export interface PlayerViewProps {
   onJoin: (displayName: string) => Promise<void>;
   onRefreshMe: () => Promise<void>;
   onAlert: (msg: string) => void;
-}
-
-function upsertByID<T extends { id: string }>(list: T[], next: T): T[] {
-  const idx = list.findIndex((item) => item.id === next.id);
-  if (idx === -1) return [next, ...list];
-  const copy = list.slice();
-  copy[idx] = next;
-  return copy;
 }
 
 const CLIPS_PAGE_SIZE = 10;
@@ -118,6 +110,8 @@ export function PlayerView({
   const activeClipIndex = sortedClips.findIndex((c) => c.id === activeClipID);
   const visibleClips = sortedClips.slice(0, Math.max(visibleClipCount, activeClipIndex + 1));
   const hiddenClipCount = sortedClips.length - visibleClips.length;
+
+  const cabByID = useMemo(() => new Map(cabs.map((c) => [c.id, c])), [cabs]);
 
   const latestJobByClipID = useMemo(() => {
     const map = new Map<string, JobItem>();
@@ -235,7 +229,7 @@ export function PlayerView({
       : !access.auto_save
         ? "Automatic clips are turned off for you. Ask an arcade admin to turn them on."
         : !hasLinkedTag
-          ? "Ask an arcade admin to link your AMPass to get clips automatically."
+          ? "Ask an arcade admin to link your game tag to get clips automatically."
           : "";
 
   const retentionText = clipRetentionText(cabs);
@@ -282,6 +276,7 @@ export function PlayerView({
                   clip={clip}
                   timezone={timezone}
                   showCabName={showCabName}
+                  cabOnline={cabByID.get(clip.cab_id)?.online ?? true}
                   latestJob={latestJob}
                   youtubeConnected={youtubeConnected}
                   needsReconnect={needsReconnect}

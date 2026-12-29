@@ -1,6 +1,6 @@
 import { useId, useState } from "react";
 import type { ArcadeAPI } from "../../lib/api";
-import { formatSeenAgo } from "../../lib/hub";
+import { formatSeenAgo, slugify } from "../../lib/hub";
 import { formatClipRetention, formatGB, lowDiskBytes } from "../../lib/storage";
 import type { AdminCabSummary, GameProfile } from "../../types";
 import { type Chip, cabStatus, CollapsibleCard } from "../CollapsibleCard";
@@ -91,14 +91,6 @@ export function CabsSection({
   );
 }
 
-function slugify(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 49);
-}
-
 function AddCab({
   api,
   act,
@@ -110,7 +102,7 @@ function AddCab({
   const [customID, setCustomID] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState<{ name: string; token: string } | null>(null);
-  const id = customID ?? slugify(name);
+  const id = customID ?? slugify(name, 49);
   const installerRef = /^v\d+\.\d+\.\d+$/.test(daemonVersion) ? daemonVersion : "main";
 
   const create = async () => {
@@ -152,6 +144,8 @@ function AddCab({
                 required
                 minLength={2}
                 maxLength={49}
+                pattern="[a-z0-9][a-z0-9-]*[a-z0-9]"
+                title="Lowercase letters, numbers, and hyphens (2–49 characters)"
                 value={id}
                 onChange={(e) => setCustomID(e.target.value.toLowerCase())}
                 placeholder="pump-it-up"
@@ -389,7 +383,7 @@ function CabCard({
           {form.game_type ? (
             <CheckRow
               label="Save players' songs as clips"
-              hint={`For players with a linked AMPass and Auto-save turned on. Clips delete after ${formatClipRetention(cab.clip_retention_days)}.`}
+              hint={`For players with a linked game tag and Auto-save turned on. Clips delete after ${formatClipRetention(cab.clip_retention_days)}.`}
               checked={!form.auto_save_disabled}
               onChange={(on) => edit({ auto_save_disabled: !on })}
             />

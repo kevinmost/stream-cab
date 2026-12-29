@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { formatDuration, formatRecordedAt } from "../lib/hub";
+import { formatDuration, formatExpiresIn, formatRecordedAt } from "../lib/hub";
 import type { ClipItem, JobItem } from "../types";
 import { ClipPlayer } from "./ClipPlayer";
 import { HintButton } from "./HintButton";
@@ -11,6 +11,7 @@ export interface ClipCardProps {
   clip: ClipItem;
   timezone: string;
   showCabName: boolean;
+  cabOnline?: boolean;
   latestJob?: JobItem;
   youtubeConnected: boolean;
   needsReconnect: boolean;
@@ -49,6 +50,7 @@ export function ClipCard({
   clip,
   timezone,
   showCabName,
+  cabOnline = true,
   latestJob,
   youtubeConnected,
   needsReconnect,
@@ -99,7 +101,13 @@ export function ClipCard({
   const isFailed = clip.status === "failed";
 
   const timeLabel = formatRecordedAt(clip.start_time, timezone);
-  const metaParts = [timeLabel !== "Unknown time" ? timeLabel : "", showCabName ? clip.cab_name || "" : ""].filter(Boolean);
+  const exp = isReady ? formatExpiresIn(clip.expires_at) : "";
+  const expLabel = exp === "Expired" ? exp : exp ? `Expires ${exp}` : "";
+  const metaParts = [
+    timeLabel !== "Unknown time" ? timeLabel : "",
+    showCabName ? clip.cab_name || "" : "",
+    expLabel,
+  ].filter(Boolean);
   const durationLabel = clip.duration_sec > 0 ? formatDuration(clip.duration_sec) : "";
   const connectYouTubeRequired = !youtubeConnected || needsReconnect;
 
@@ -139,14 +147,16 @@ export function ClipCard({
             src={clip.video_url}
             title={title}
             poster={hasThumb ? clip.thumbnail_url : undefined}
+            cabOnline={cabOnline}
             autoPlay
           />
         ) : (
           <button
             type="button"
+            disabled={!cabOnline}
             onClick={() => onPlay(clip.id)}
-            aria-label={`Play ${title}`}
-            className="group relative aspect-video w-full overflow-hidden bg-elevated text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+            aria-label={cabOnline ? `Play ${title}` : `${title} (cab offline)`}
+            className={`group relative aspect-video w-full overflow-hidden bg-elevated text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent ${cabOnline ? "" : "cursor-not-allowed opacity-70"}`}
           >
             {hasThumb ? (
               <img
@@ -311,16 +321,31 @@ export function ClipCard({
         {/* Ready clip actions */}
         {isReady ? (
           <div className="mt-auto space-y-2">
+            {!cabOnline ? (
+              <p role="status" className="text-xs text-amber-200">
+                Cab offline — playback, download, and upload require the cab to be online.
+              </p>
+            ) : null}
             <div className="flex items-center gap-2">
               {clip.download_url ? (
-                <a
-                  href={clip.download_url}
-                  // The server's own file name wins over this one.
-                  download={`${title}.mp4`}
-                  className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl border border-border-strong bg-elevated px-3 text-xs font-semibold text-ink transition hover:bg-border"
-                >
-                  Download
-                </a>
+                cabOnline ? (
+                  <a
+                    href={clip.download_url}
+                    // The server's own file name wins over this one.
+                    download={`${title}.mp4`}
+                    className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl border border-border-strong bg-elevated px-3 text-xs font-semibold text-ink transition hover:bg-border"
+                  >
+                    Download
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    className="inline-flex min-h-11 flex-1 cursor-not-allowed items-center justify-center rounded-xl border border-border bg-elevated/60 px-3 text-xs font-semibold text-muted opacity-55"
+                  >
+                    Download
+                  </button>
+                )
               ) : null}
 
               {jobIsDone ? (
@@ -344,7 +369,7 @@ export function ClipCard({
               ) : (
                 <button
                   type="button"
-                  disabled={isUploadingToYT || isDeleting}
+                  disabled={!cabOnline || isUploadingToYT || isDeleting}
                   onClick={() => onUpload(clip)}
                   className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl bg-accent px-3 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
                 >

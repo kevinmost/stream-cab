@@ -1,4 +1,4 @@
-import Hls, { type MediaFragment } from "hls.js";
+import type Hls from "hls.js";
 import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -18,6 +18,25 @@ import type {
   DVRSongItem,
   HLSGenerationItem,
 } from "../types";
+import {
+  type ParsedHLSGen,
+  type WaveformChunk,
+  clamp,
+  computeAutoZoom,
+  decodeWaveformBase64,
+  findChunkMatch,
+  getHlsFragments,
+  getHlsLiveEdgeWallMs,
+  parseChunks,
+  parseHLSGenerations,
+  pickTickIntervalMs,
+  spriteStyle,
+  spriteStyleFromParsed,
+  videoTimeToWallClock,
+  wallClockToVideoTime,
+} from "./dvrTimelineMath";
+
+export { spriteStyle };
 
 export interface DvrTimelineProps {
   cab: CabView;
@@ -33,27 +52,6 @@ export interface DvrTimelineProps {
   onExtract: (payload: { startTime: string; endTime: string; title: string }) => Promise<boolean>;
 }
 
-interface ParsedChunk {
-  chunk: DVRChunkItem;
-  startMs: number;
-  endMs: number;
-}
-
-interface ParsedHLSGen {
-  id: string;
-  startMs: number;
-  endMs: number;
-  mediaStartSec: number;
-  mediaEndSec: number;
-}
-
-interface WaveformChunk {
-  startMs: number;
-  endMs: number;
-  intervalMs: number;
-  peaks: Uint8Array;
-}
-
 const MIN_CLIP_MS = 5_000;
 const MAX_CLIP_MS = 4 * 60 * 60_000;
 const NUDGE_MS = 5_000;
@@ -66,80 +64,6 @@ const HLS_MAX_NETWORK_RETRIES = HLS_NETWORK_BACKOFF_MS.length;
 const HLS_MAX_MEDIA_RECOVERIES = 3;
 const HLS_HEALTHY_RESET_MS = 5_000;
 const HLS_LIVE_EDGE_THRESHOLD_MS = 12_000;
-
-type SafariVideoElement = HTMLVideoElement & {
-  getStartDate?: () => Date;
-};
-
-function getHlsFragments(hls: Hls | null): MediaFragment[] | null {
-  if (!hls || hls.levels.length === 0) return null;
-  const idx =
-    hls.currentLevel >= 0 && hls.currentLevel < hls.levels.length
-      ? hls.currentLevel
-      : hls.loadLevel >= 0 && hls.loadLevel < hls.levels.length
-        ? hls.loadLevel
-        : 0;
-  const frags = hls.levels[idx]?.details?.fragments;
-  return frags && frags.length > 0 ? frags : null;
-}
-
-function getNativeStartDateMs(video: HTMLVideoElement): number | null {
-  const getStartDate = (video as SafariVideoElement).getStartDate;
-  if (typeof getStartDate !== "function") return null;
-  try {
-    const startDate = getStartDate.call(video);
-    if (startDate instanceof Date) {
-      const ms = startDate.getTime();
-      if (Number.isFinite(ms) && ms > 0) return ms;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function computeAutoZoom(spanMs: number, selectionMs: number, maxZoom: number): number {
-  if (spanMs <= 0 || maxZoom <= 1) return 1;
-  const effectiveSelMs = Math.max(1000, selectionMs);
-  const raw = spanMs / (effectiveSelMs * 2);
-  return Math.max(1, Math.min(maxZoom, Math.round(raw * 4) / 4));
-}
-const TICK_INTERVALS_MS = [
-  30_000,
-  60_000,
-  2 * 60_000,
-  5 * 60_000,
-  10 * 60_000,
-  15 * 60_000,
-  30 * 60_000,
-  60 * 60_000,
-];
-
-function decodeWaveformBase64(b64?: string): Uint8Array | null {
-  if (!b64) return null;
-  try {
-    const bin = window.atob(b64);
-    if (bin.length === 0) return null;
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) {
-      out[i] = bin.charCodeAt(i);
-    }
-    return out;
-  } catch {
-    return null;
-  }
-}
-
-function pickTickIntervalMs(spanMs: number, trackWidthPx: number): number {
-  if (spanMs <= 0 || trackWidthPx <= 0) return 60_000;
-  const maxTicks = Math.max(2, Math.floor(trackWidthPx / 95));
-  for (const candidate of TICK_INTERVALS_MS) {
-    if (spanMs / candidate <= maxTicks) {
-      return candidate;
-    }
-  }
-  return TICK_INTERVALS_MS[TICK_INTERVALS_MS.length - 1];
-}
 
 const PRESETS: { label: string; ms: number }[] = [
   { label: "Last 2m", ms: 2 * 60_000 },
@@ -155,293 +79,6 @@ const ZOOM_WINDOWS: { label: string; ms: number }[] = [
   { label: "2h", ms: 2 * 60 * 60_000 },
   { label: "4h", ms: 4 * 60 * 60_000 },
 ];
-
-function parseChunks(chunks: DVRChunkItem[]): ParsedChunk[] {
-  const out: ParsedChunk[] = [];
-  for (const chunk of chunks) {
-    const startMs = Date.parse(chunk.start_time);
-    let endMs = Date.parse(chunk.end_time);
-    if (Number.isNaN(startMs)) continue;
-    if (Number.isNaN(endMs) || endMs <= startMs) {
-      const durMs = chunk.duration_sec > 0 ? chunk.duration_sec * 1000 : 1000;
-      endMs = startMs + durMs;
-    }
-    out.push({ chunk, startMs, endMs });
-  }
-  out.sort((a, b) => a.startMs - b.startMs);
-  return out;
-}
-
-function findChunkMatch(
-  tsMs: number,
-  parsed: ParsedChunk[],
-): { item: ParsedChunk; inGap: boolean; clampedMs: number } | null {
-  if (parsed.length === 0) return null;
-
-  for (const item of parsed) {
-    if (tsMs >= item.startMs && tsMs <= item.endMs) {
-      return { item, inGap: false, clampedMs: tsMs };
-    }
-  }
-
-  let best = parsed[0];
-  let bestDist = Infinity;
-  let bestClamped = parsed[0].startMs;
-
-  for (const item of parsed) {
-    const clamped = tsMs < item.startMs ? item.startMs : item.endMs;
-    const dist = Math.abs(tsMs - clamped);
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = item;
-      bestClamped = clamped;
-    }
-  }
-
-  const intervalMs = (best.chunk.sprite_interval_sec > 0 ? best.chunk.sprite_interval_sec : 5) * 1000;
-  return {
-    item: best,
-    inGap: bestDist > intervalMs * 1.5,
-    clampedMs: bestClamped,
-  };
-}
-
-function spriteStyleFromParsed(tsMs: number, parsed: ParsedChunk[]): CSSProperties | null {
-  const match = findChunkMatch(tsMs, parsed);
-  if (!match) return null;
-
-  const { chunk } = match.item;
-  const cols = chunk.sprite_cols;
-  const rows = chunk.sprite_rows;
-  const frames = chunk.sprite_frames;
-  if (!chunk.sprite_url || cols <= 0 || rows <= 0 || frames <= 0) {
-    return null;
-  }
-
-  const intervalSec = chunk.sprite_interval_sec > 0 ? chunk.sprite_interval_sec : 5;
-  const offsetSec = Math.max(0, (match.clampedMs - match.item.startMs) / 1000);
-  const idx = Math.max(0, Math.min(frames - 1, Math.floor(offsetSec / intervalSec)));
-  const col = idx % cols;
-  const row = Math.floor(idx / cols);
-  const posX = cols > 1 ? (col / (cols - 1)) * 100 : 0;
-  const posY = rows > 1 ? (row / (rows - 1)) * 100 : 0;
-  const safeURL = chunk.sprite_url.replace(/["\\]/g, "\\$&");
-
-  return {
-    backgroundImage: `url("${safeURL}")`,
-    backgroundSize: `${cols * 100}% ${rows * 100}%`,
-    backgroundPosition: `${posX}% ${posY}%`,
-    backgroundRepeat: "no-repeat",
-  };
-}
-
-function parseHLSGenerations(gens: HLSGenerationItem[]): {
-  gens: ParsedHLSGen[];
-  totalDurationSec: number;
-  minStartMs: number;
-  maxEndMs: number;
-} {
-  const out: ParsedHLSGen[] = [];
-  let mediaCursorSec = 0;
-  let minStartMs = 0;
-  let maxEndMs = 0;
-  for (const g of gens) {
-    if (!g.durations_ms || g.durations_ms.length === 0) continue;
-    const startMs = Date.parse(g.start_time);
-    if (Number.isNaN(startMs)) continue;
-    let durMs = 0;
-    for (const ms of g.durations_ms) {
-      if (ms > 0) durMs += ms;
-    }
-    if (durMs <= 0) continue;
-    const endMs = startMs + durMs;
-    const durSec = durMs / 1000;
-    out.push({
-      id: g.id,
-      startMs,
-      endMs,
-      mediaStartSec: mediaCursorSec,
-      mediaEndSec: mediaCursorSec + durSec,
-    });
-    if (minStartMs === 0 || startMs < minStartMs) minStartMs = startMs;
-    if (endMs > maxEndMs) maxEndMs = endMs;
-    mediaCursorSec += durSec;
-  }
-  return { gens: out, totalDurationSec: mediaCursorSec, minStartMs, maxEndMs };
-}
-
-function wallClockToMediaSec(wallMs: number, gens: ParsedHLSGen[]): number | null {
-  if (gens.length === 0) return null;
-  for (const g of gens) {
-    if (wallMs >= g.startMs && wallMs <= g.endMs) {
-      return g.mediaStartSec + (wallMs - g.startMs) / 1000;
-    }
-  }
-  if (wallMs < gens[0].startMs) return gens[0].mediaStartSec;
-  for (let i = 0; i < gens.length - 1; i += 1) {
-    if (wallMs > gens[i].endMs && wallMs < gens[i + 1].startMs) {
-      const distPrev = wallMs - gens[i].endMs;
-      const distNext = gens[i + 1].startMs - wallMs;
-      return distPrev <= distNext ? gens[i].mediaEndSec : gens[i + 1].mediaStartSec;
-    }
-  }
-  return gens[gens.length - 1].mediaEndSec;
-}
-
-function mediaSecToWallClock(mediaSec: number, gens: ParsedHLSGen[]): number | null {
-  if (gens.length === 0 || !Number.isFinite(mediaSec)) return null;
-  if (mediaSec <= 0) return gens[0].startMs;
-  for (const g of gens) {
-    if (mediaSec <= g.mediaEndSec + 0.05) {
-      const offsetSec = clamp(mediaSec - g.mediaStartSec, 0, g.mediaEndSec - g.mediaStartSec);
-      return Math.round(g.startMs + offsetSec * 1000);
-    }
-  }
-  return gens[gens.length - 1].endMs;
-}
-
-function videoTimeToWallClock(
-  video: HTMLVideoElement,
-  hls: Hls | null,
-  gens: ParsedHLSGen[],
-): number | null {
-  const ct = video.currentTime;
-  if (!Number.isFinite(ct)) return null;
-
-  if (hls) {
-    const playingDate = hls.playingDate;
-    if (playingDate instanceof Date) {
-      const ms = playingDate.getTime();
-      if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
-    }
-
-    const frags = getHlsFragments(hls);
-    if (frags) {
-      for (const frag of frags) {
-        const pdt = frag.programDateTime;
-        if (typeof pdt !== "number" || !Number.isFinite(pdt)) continue;
-        if (ct >= frag.start && ct <= frag.end) {
-          return Math.round(pdt + (ct - frag.start) * 1000);
-        }
-      }
-
-      let bestFrag: MediaFragment | null = null;
-      let bestDist = Infinity;
-      let bestClampedCt = ct;
-      for (const frag of frags) {
-        const pdt = frag.programDateTime;
-        if (typeof pdt !== "number" || !Number.isFinite(pdt)) continue;
-        const clampedCt = clamp(ct, frag.start, frag.end);
-        const dist = Math.abs(ct - clampedCt);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestFrag = frag;
-          bestClampedCt = clampedCt;
-        }
-      }
-      if (bestFrag && typeof bestFrag.programDateTime === "number") {
-        return Math.round(bestFrag.programDateTime + (bestClampedCt - bestFrag.start) * 1000);
-      }
-    }
-  } else {
-    const startMs = getNativeStartDateMs(video);
-    if (startMs !== null) {
-      return Math.round(startMs + ct * 1000);
-    }
-  }
-
-  return mediaSecToWallClock(ct, gens);
-}
-
-function getHlsLiveEdgeWallMs(hls: Hls | null, gens: ParsedHLSGen[]): number | null {
-  const frags = getHlsFragments(hls);
-  if (frags) {
-    for (let i = frags.length - 1; i >= 0; i -= 1) {
-      const frag = frags[i];
-      const pdt = frag.programDateTime;
-      if (typeof pdt !== "number" || !Number.isFinite(pdt)) continue;
-      const durSec =
-        Number.isFinite(frag.duration) && frag.duration > 0
-          ? frag.duration
-          : Math.max(0, frag.end - frag.start);
-      return pdt + durSec * 1000;
-    }
-  }
-  if (gens.length > 0) {
-    return gens[gens.length - 1].endMs;
-  }
-  return null;
-}
-
-function wallClockToVideoTime(
-  wallMs: number,
-  video: HTMLVideoElement | null,
-  hls: Hls | null,
-  gens: ParsedHLSGen[],
-): number | null {
-  if (!Number.isFinite(wallMs)) return null;
-
-  if (hls) {
-    const frags = getHlsFragments(hls);
-    if (frags) {
-      let bestFrag: MediaFragment | null = null;
-      let bestDist = Infinity;
-      let bestSec = 0;
-
-      for (const frag of frags) {
-        const pdt = frag.programDateTime;
-        if (typeof pdt !== "number" || !Number.isFinite(pdt)) continue;
-        const durSec =
-          Number.isFinite(frag.duration) && frag.duration > 0
-            ? frag.duration
-            : Math.max(0, frag.end - frag.start);
-        const fragEndMs = pdt + durSec * 1000;
-
-        if (wallMs >= pdt && wallMs <= fragEndMs) {
-          return frag.start + (wallMs - pdt) / 1000;
-        }
-
-        const clampedMs = clamp(wallMs, pdt, fragEndMs);
-        const dist = Math.abs(wallMs - clampedMs);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestFrag = frag;
-          bestSec = frag.start + (clampedMs - pdt) / 1000;
-        }
-      }
-
-      if (bestFrag) {
-        return bestSec;
-      }
-    }
-  } else if (video) {
-    const startMs = getNativeStartDateMs(video);
-    if (startMs !== null) {
-      const targetSec = (wallMs - startMs) / 1000;
-      const seekable = video.seekable;
-      if (seekable && seekable.length > 0) {
-        const minSeek = seekable.start(0);
-        const maxSeek = seekable.end(seekable.length - 1);
-        return clamp(targetSec, minSeek, Math.max(minSeek, maxSeek - 0.1));
-      }
-      return Math.max(0, targetSec);
-    }
-  }
-
-  return wallClockToMediaSec(wallMs, gens);
-}
-
-/**
- * Returns crisp CSS background-slicing styles for a 16:9 viewport displaying
- * the 5-second sprite tile matching wall-clock timestamp `tsMs`.
- */
-export function spriteStyle(tsMs: number, chunks: DVRChunkItem[]): CSSProperties | null {
-  return spriteStyleFromParsed(tsMs, parseChunks(chunks));
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
 
 export function DvrTimeline({
   cab,
@@ -880,149 +517,166 @@ export function DvrTimeline({
       });
     };
 
-    if (Hls.isSupported()) {
-      const hls = new Hls({
-        enableWorker: true,
-        lowLatencyMode: false,
-        backBufferLength: 60,
-        maxBufferLength: 30,
-        liveSyncDurationCount: 2,
-        xhrSetup: (xhr) => {
-          xhr.withCredentials = true;
-        },
-      });
-      hlsRef.current = hls;
-      hlsStoppedRef.current = false;
-      hls.loadSource(hlsPlaylistUrl);
-      hls.attachMedia(video);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (destroyed) return;
-        setHlsError("");
-        hlsFatalErrorRef.current = false;
-        manifestRetryCountRef.current = 0;
-        flushPendingSeek(false);
-        maybeResumePlayback();
-      });
-      hls.on(Hls.Events.LEVEL_LOADED, () => {
-        if (destroyed) return;
-        flushPendingSeek(true);
-        maybeResumePlayback();
-      });
-      hls.on(Hls.Events.FRAG_BUFFERED, () => {
-        if (destroyed) return;
-        setHlsError("");
-        hlsFatalErrorRef.current = false;
-        videoStalledRef.current = false;
-        manifestRetryCountRef.current = 0;
-        scheduleHealthyReset();
-        flushPendingSeek(true);
-        maybeResumePlayback();
-        if (
-          !pendingSeekWallMsRef.current &&
-          (document.visibilityState === "hidden" || (video.paused && !shouldResumeRef.current))
-        ) {
-          pauseHlsLoading();
-        }
-      });
-      hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (destroyed || !data.fatal) return;
-        clearHealthyTimer();
-        hlsFatalErrorRef.current = true;
-        const status = data.response?.code;
-        const isTransientStatus = status === 503 || status === 502 || status === 504;
-        const isManifestFailure =
-          data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR ||
-          data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
-          data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
-          data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR ||
-          data.details === Hls.ErrorDetails.LEVEL_LOAD_TIMEOUT;
+    let cleanupInner: (() => void) | undefined;
 
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR || isTransientStatus) {
-          if (retryTimerRef.current !== null) return;
-          const attempt = manifestRetryCountRef.current;
-          if (attempt >= HLS_MAX_NETWORK_RETRIES) {
+    const attachNativeHLS = () => {
+      if (destroyed) return;
+      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = hlsPlaylistUrl;
+        const onLoaded = () => {
+          if (destroyed) return;
+          flushPendingSeek(true);
+          maybeResumePlayback();
+        };
+        const onNativeError = () => {
+          if (destroyed) return;
+          clearHealthyTimer();
+          hlsFatalErrorRef.current = true;
+          setHlsError("Unable to play live preview stream.");
+        };
+        video.addEventListener("loadedmetadata", onLoaded);
+        video.addEventListener("error", onNativeError);
+        cleanupInner = () => {
+          savePlaybackStateForReload(video, null);
+          clearHlsTimers();
+          video.removeEventListener("loadedmetadata", onLoaded);
+          video.removeEventListener("error", onNativeError);
+          video.pause();
+          video.removeAttribute("src");
+          video.load();
+        };
+        return;
+      }
+      setHlsError("This browser does not support HLS video playback.");
+    };
+
+    void import("hls.js")
+      .then(({ default: HlsCtor }) => {
+        if (destroyed) return;
+        if (!HlsCtor.isSupported()) {
+          attachNativeHLS();
+          return;
+        }
+        const hls = new HlsCtor({
+          enableWorker: true,
+          lowLatencyMode: false,
+          backBufferLength: 60,
+          maxBufferLength: 30,
+          liveSyncDurationCount: 2,
+          xhrSetup: (xhr) => {
+            xhr.withCredentials = true;
+          },
+        });
+        hlsRef.current = hls;
+        hlsStoppedRef.current = false;
+        hls.loadSource(hlsPlaylistUrl);
+        hls.attachMedia(video);
+        hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+          if (destroyed) return;
+          setHlsError("");
+          hlsFatalErrorRef.current = false;
+          manifestRetryCountRef.current = 0;
+          flushPendingSeek(false);
+          maybeResumePlayback();
+        });
+        hls.on(HlsCtor.Events.LEVEL_LOADED, () => {
+          if (destroyed) return;
+          flushPendingSeek(true);
+          maybeResumePlayback();
+        });
+        hls.on(HlsCtor.Events.FRAG_BUFFERED, () => {
+          if (destroyed) return;
+          setHlsError("");
+          hlsFatalErrorRef.current = false;
+          videoStalledRef.current = false;
+          manifestRetryCountRef.current = 0;
+          scheduleHealthyReset();
+          flushPendingSeek(true);
+          maybeResumePlayback();
+          if (
+            !pendingSeekWallMsRef.current &&
+            (document.visibilityState === "hidden" || (video.paused && !shouldResumeRef.current))
+          ) {
+            pauseHlsLoading();
+          }
+        });
+        hls.on(HlsCtor.Events.ERROR, (_event, data) => {
+          if (destroyed || !data.fatal) return;
+          clearHealthyTimer();
+          hlsFatalErrorRef.current = true;
+          const status = data.response?.code;
+          const isTransientStatus = status === 503 || status === 502 || status === 504;
+          const isManifestFailure =
+            data.details === HlsCtor.ErrorDetails.MANIFEST_LOAD_ERROR ||
+            data.details === HlsCtor.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+            data.details === HlsCtor.ErrorDetails.MANIFEST_PARSING_ERROR ||
+            data.details === HlsCtor.ErrorDetails.LEVEL_LOAD_ERROR ||
+            data.details === HlsCtor.ErrorDetails.LEVEL_LOAD_TIMEOUT;
+
+          if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR || isTransientStatus) {
+            if (retryTimerRef.current !== null) return;
+            const attempt = manifestRetryCountRef.current;
+            if (attempt >= HLS_MAX_NETWORK_RETRIES) {
+              setHlsError(
+                status === 503
+                  ? "Cab stream offline — tunnel did not reconnect."
+                  : "Live preview connection lost.",
+              );
+              return;
+            }
+            manifestRetryCountRef.current = attempt + 1;
+            const delayMs = HLS_NETWORK_BACKOFF_MS[attempt];
+            const delaySec = Math.round(delayMs / 1000);
             setHlsError(
               status === 503
-                ? "Cab stream offline — tunnel did not reconnect."
-                : "Live preview connection lost.",
+                ? `Cab stream offline — retrying in ${delaySec}s (${attempt + 1}/${HLS_MAX_NETWORK_RETRIES})…`
+                : `Live preview interrupted — retrying in ${delaySec}s (${attempt + 1}/${HLS_MAX_NETWORK_RETRIES})…`,
             );
-            return;
-          }
-          manifestRetryCountRef.current = attempt + 1;
-          const delayMs = HLS_NETWORK_BACKOFF_MS[attempt];
-          const delaySec = Math.round(delayMs / 1000);
-          setHlsError(
-            status === 503
-              ? `Cab stream offline — retrying in ${delaySec}s (${attempt + 1}/${HLS_MAX_NETWORK_RETRIES})…`
-              : `Live preview interrupted — retrying in ${delaySec}s (${attempt + 1}/${HLS_MAX_NETWORK_RETRIES})…`,
-          );
-          retryTimerRef.current = window.setTimeout(() => {
-            retryTimerRef.current = null;
-            if (destroyed || hlsRef.current !== hls) return;
-            hlsStoppedRef.current = false;
-            if (isManifestFailure) {
-              hls.loadSource(hlsPlaylistUrl);
-              hls.startLoad();
-            } else {
-              hls.startLoad();
+            retryTimerRef.current = window.setTimeout(() => {
+              retryTimerRef.current = null;
+              if (destroyed || hlsRef.current !== hls) return;
+              hlsStoppedRef.current = false;
+              if (isManifestFailure) {
+                hls.loadSource(hlsPlaylistUrl);
+                hls.startLoad();
+              } else {
+                hls.startLoad();
+              }
+            }, delayMs);
+          } else if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
+            const attempt = mediaRecoverCountRef.current;
+            if (attempt >= HLS_MAX_MEDIA_RECOVERIES) {
+              setHlsError("Live preview playback failed after multiple recovery attempts.");
+              return;
             }
-          }, delayMs);
-        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          const attempt = mediaRecoverCountRef.current;
-          if (attempt >= HLS_MAX_MEDIA_RECOVERIES) {
-            setHlsError("Live preview playback failed after multiple recovery attempts.");
-            return;
+            mediaRecoverCountRef.current = attempt + 1;
+            setHlsError(`Recovering live preview playback (${attempt + 1}/${HLS_MAX_MEDIA_RECOVERIES})…`);
+            hls.recoverMediaError();
+          } else {
+            setHlsError("Unable to play live preview stream.");
           }
-          mediaRecoverCountRef.current = attempt + 1;
-          setHlsError(`Recovering live preview playback (${attempt + 1}/${HLS_MAX_MEDIA_RECOVERIES})…`);
-          hls.recoverMediaError();
-        } else {
-          setHlsError("Unable to play live preview stream.");
-        }
+        });
+        cleanupInner = () => {
+          savePlaybackStateForReload(video, hls);
+          clearHlsTimers();
+          hls.destroy();
+          if (hlsRef.current === hls) hlsRef.current = null;
+          video.pause();
+          video.removeAttribute("src");
+          video.load();
+        };
+      })
+      .catch(() => {
+        attachNativeHLS();
       });
-      return () => {
-        destroyed = true;
-        savePlaybackStateForReload(video, hls);
-        clearHlsTimers();
-        hls.destroy();
-        if (hlsRef.current === hls) hlsRef.current = null;
-        video.pause();
-        video.removeAttribute("src");
-        video.load();
-      };
-    }
 
-    if (video.canPlayType("application/vnd.apple.mpegurl")) {
-      video.src = hlsPlaylistUrl;
-      const onLoaded = () => {
-        if (destroyed) return;
-        flushPendingSeek(true);
-        maybeResumePlayback();
-      };
-      const onNativeError = () => {
-        if (destroyed) return;
-        clearHealthyTimer();
-        hlsFatalErrorRef.current = true;
-        setHlsError("Unable to play live preview stream.");
-      };
-      video.addEventListener("loadedmetadata", onLoaded);
-      video.addEventListener("error", onNativeError);
-      return () => {
-        destroyed = true;
-        savePlaybackStateForReload(video, null);
-        clearHlsTimers();
-        video.removeEventListener("loadedmetadata", onLoaded);
-        video.removeEventListener("error", onNativeError);
-        video.pause();
-        video.removeAttribute("src");
-        video.load();
-      };
-    }
-
-    setHlsError("This browser does not support HLS video playback.");
     return () => {
       destroyed = true;
-      clearHlsTimers();
+      if (cleanupInner) {
+        cleanupInner();
+      } else {
+        clearHlsTimers();
+      }
     };
   }, [
     applyVideoSeekSec,
@@ -1591,6 +1245,31 @@ export function DvrTimeline({
     spanMs > 0 ? clamp(((effectivePlayheadMs - minStartMs) / spanMs) * 100, 0, 100) : 0;
   const hoverPct = hoverMs !== null && spanMs > 0 ? ((hoverMs - minStartMs) / spanMs) * 100 : null;
   const visibleViewSec = spanMs > 0 ? spanMs / clampedZoom / 1000 : 0;
+  const selectSong = (song: {
+    startMs: number;
+    endMs: number;
+    seekMs: number;
+    clipTitle: string;
+  }) => {
+    const nextStart = song.startMs;
+    const nextEnd = Math.min(maxEndMs, Math.max(song.endMs, nextStart + minSelectionMs));
+    setStartMs(nextStart);
+    setEndMs(nextEnd);
+    setPinnedPreview("start");
+    setValidationError("");
+    if (
+      song.clipTitle &&
+      (customTitle.trim() === "" || customTitle === lastAutoTitleRef.current)
+    ) {
+      setCustomTitle(song.clipTitle);
+      lastAutoTitleRef.current = song.clipTitle;
+    }
+    seekVideoToWallMs(song.seekMs);
+    zoomToSelection(nextStart, nextEnd);
+  };
+  const songsInTimeline = sideLanes
+    .flatMap((lane) => lane.songs.map((song) => ({ laneLabel: lane.label, song })))
+    .sort((a, b) => b.song.startMs - a.song.startMs);
 
   return (
     <div className="space-y-4">
@@ -1612,7 +1291,7 @@ export function DvrTimeline({
                   window.requestAnimationFrame(() => scrollToTimestamp(maxEndMs, "end"));
                 }
               }}
-              className="rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-ink transition hover:border-border-strong hover:bg-elevated"
+              className="pointer-coarse:min-h-11 rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-ink transition hover:border-border-strong hover:bg-elevated"
             >
               Jump to live
             </button>
@@ -2059,23 +1738,7 @@ export function DvrTimeline({
                                   key={song.key}
                                   type="button"
                                   title={tip}
-                                  onClick={() => {
-                                    const nextStart = song.startMs;
-                                    const nextEnd = Math.min(maxEndMs, Math.max(song.endMs, nextStart + minSelectionMs));
-                                    setStartMs(nextStart);
-                                    setEndMs(nextEnd);
-                                    setPinnedPreview("start");
-                                    setValidationError("");
-                                    if (
-                                      song.clipTitle &&
-                                      (customTitle.trim() === "" || customTitle === lastAutoTitleRef.current)
-                                    ) {
-                                      setCustomTitle(song.clipTitle);
-                                      lastAutoTitleRef.current = song.clipTitle;
-                                    }
-                                    seekVideoToWallMs(song.seekMs);
-                                    zoomToSelection(nextStart, nextEnd);
-                                  }}
+                                  onClick={() => selectSong(song)}
                                   style={{ left: `${song.leftPct}%`, width: `${song.widthPct}%` }}
                                   className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center overflow-clip rounded-md border text-[10px] font-medium whitespace-nowrap transition ${cls}`}
                                 >
@@ -2213,6 +1876,36 @@ export function DvrTimeline({
               </p>
             ) : null}
           </div>
+
+          {songsInTimeline.length > 0 ? (
+            <details className="rounded-xl border border-border bg-bg/50">
+              <summary className="flex min-h-11 cursor-pointer items-center justify-between px-3.5 text-xs font-semibold text-muted transition hover:text-ink">
+                <span>Songs in timeline ({songsInTimeline.length})</span>
+              </summary>
+              <div className="max-h-64 divide-y divide-border/60 overflow-y-auto border-t border-border/60">
+                {songsInTimeline.map(({ laneLabel, song }) => (
+                  <button
+                    key={`list-${song.key}`}
+                    type="button"
+                    onClick={() => selectSong(song)}
+                    className="flex min-h-11 w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition hover:bg-elevated/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="mr-1.5 font-mono text-[10px] font-semibold text-subtle">
+                        {laneLabel}
+                      </span>
+                      <span className={song.isMe ? "font-semibold text-sky-200" : "font-medium text-ink"}>
+                        {song.pillLabel}
+                      </span>
+                    </span>
+                    <span className="shrink-0 font-mono text-[11px] text-subtle">
+                      {formatClockTime(song.startMs, timezone, false)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </details>
+          ) : null}
 
           {/* Fine -5s / +5s nudge controls & selected duration badge */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-bg/60 p-3">

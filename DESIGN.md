@@ -73,7 +73,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - Approved players with the `auto_save` permission and a linked game tag matching a cab's `game_type` are auto-saved automatically for songs ending after `game_tag_linked_at` (players cannot change this themselves; admins can turn it off per player, or per cab via `auto_save_disabled`). Legacy links without a timestamp are lazily stamped on first timeline check (inheriting legacy `auto_save_enabled_at` when previously opted in, else `now`).
 
 6. **VPS Relay Cache (4 GB LRU) & Direct YouTube Uploads (No R2):**
-   - `TunnelCache` (`internal/cloudserver/cache.go`) caches HLS init/segment files, filmstrips, and clips up to 256 MiB in `DATA_DIR/cache` (default 4 GiB max, configurable via `CACHE_MAX_BYTES`) with per-key singleflight coalescing so multiple concurrent viewers pull each hot segment from the cab only once. Clips larger than 256 MiB stream directly with HTTP `Range` support over the tunnel.
+   - `TunnelCache` (`internal/cloudserver/cache.go`) caches HLS init/segment files, filmstrips, and clips up to 32 MiB in `DATA_DIR/cache` (default 4 GiB max, configurable via `CACHE_MAX_BYTES`) with per-key singleflight coalescing so multiple concurrent viewers pull each hot segment from the cab only once. Clips larger than 32 MiB stream directly with HTTP `Range` support over the tunnel.
    - Optional YouTube uploads continue to stream directly from the cab PC (`clips/<clipID>.mp4`) to the YouTube Resumable Upload API using a short-lived access token minted per job.
    - Zero third-party object storage (no Cloudflare R2 bucket or S3 credentials) is required.
 

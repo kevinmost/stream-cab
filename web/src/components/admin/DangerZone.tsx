@@ -78,7 +78,7 @@ export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: Dange
         cabs.length === 0
           ? "The arcade's settings are deleted."
           : `The arcade's settings and ${cabs.length === 1 ? "its cab" : `all ${cabs.length} of its cabs`} are deleted.`,
-        "Every player's access, linked AMPass, and YouTube connection for this arcade are deleted.",
+        "Every player's access, linked game tag, and YouTube connection for this arcade are deleted.",
         "Clips saved here can no longer be played or downloaded.",
         "This cannot be undone.",
       ],

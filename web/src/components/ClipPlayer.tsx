@@ -13,6 +13,7 @@ export interface ClipPlayerProps {
   title?: string;
   poster?: string;
   autoPlay?: boolean;
+  cabOnline?: boolean;
 }
 
 const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2] as const;
@@ -50,7 +51,7 @@ function formatRateLabel(rate: number): string {
   return `${rate}×`;
 }
 
-export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerProps) {
+export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = true }: ClipPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<VideoWithRVFC | null>(null);
   const seekBarRef = useRef<HTMLDivElement | null>(null);
@@ -73,6 +74,8 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
   const [hoverSeekSec, setHoverSeekSec] = useState<number | null>(null);
   const [hoverSeekPct, setHoverSeekPct] = useState(0);
   const [osdText, setOsdText] = useState("");
+  const [mediaError, setMediaError] = useState("");
+  const [stalled, setStalled] = useState(false);
 
   const clearHideTimer = useCallback(() => {
     if (hideTimerRef.current !== null) {
@@ -133,6 +136,8 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
   }, [autoPlay]);
 
   useEffect(() => {
+    setMediaError("");
+    setStalled(false);
     if (!autoPlay) return;
     const video = videoRef.current;
     if (!video) return;
@@ -501,13 +506,36 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
           e.preventDefault();
           toggleFullscreen();
         }}
-        onPlay={() => setPlaying(true)}
+        onPlay={() => {
+          setPlaying(true);
+          setMediaError("");
+        }}
+        onPlaying={() => {
+          setStalled(false);
+          setMediaError("");
+        }}
+        onCanPlay={() => {
+          setStalled(false);
+          setMediaError("");
+        }}
+        onWaiting={() => setStalled(true)}
+        onStalled={() => setStalled(true)}
+        onError={() => {
+          setPlaying(false);
+          setStalled(false);
+          setMediaError(
+            cabOnline === false
+              ? "This cab is offline, so the clip cannot play right now."
+              : "Could not play this clip. The cab may be offline or the clip may have expired.",
+          );
+        }}
         onPause={() => setPlaying(false)}
         onEnded={() => {
           setPlaying(false);
           setControlsVisible(true);
         }}
         onTimeUpdate={(e) => {
+          setStalled(false);
           if (!draggingSeek) {
             setCurrentTime(e.currentTarget.currentTime);
           }
@@ -534,8 +562,43 @@ export function ClipPlayer({ src, title, poster, autoPlay = false }: ClipPlayerP
         className="h-full w-full cursor-pointer bg-black object-contain"
       />
 
+      {/* Media error overlay */}
+      {mediaError ? (
+        <div
+          role="alert"
+          className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-black/85 px-5 text-center"
+        >
+          <p className="max-w-sm text-sm leading-relaxed text-red-100">{mediaError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setMediaError("");
+              setStalled(true);
+              const video = videoRef.current;
+              if (video) {
+                video.load();
+                void video.play().catch(() => {});
+              }
+            }}
+            className="inline-flex min-h-11 items-center justify-center rounded-xl bg-accent px-4 text-xs font-semibold text-white transition hover:bg-accent-hover"
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
+
+      {/* Buffering pill */}
+      {stalled && !mediaError ? (
+        <div
+          role="status"
+          className="pointer-events-none absolute top-4 right-4 rounded-full border border-white/15 bg-black/75 px-3 py-1 text-xs font-medium text-white shadow-md backdrop-blur-xs"
+        >
+          Buffering…
+        </div>
+      ) : null}
+
       {/* Center play button when paused */}
-      {!playing ? (
+      {!playing && !mediaError ? (
         <button
           type="button"
           aria-label="Play clip"

@@ -24,7 +24,7 @@ func ParseLevel(s string) slog.Level {
 	}
 }
 
-// NewCloudLogger returns a structured JSON logger formatted for Google Cloud Logging on Cloud Run.
+// NewCloudLogger returns a structured JSON logger formatted for Google Cloud Logging.
 // Top-level "level" is mapped to "severity" (DEBUG/INFO/WARNING/ERROR) and "msg" to "message".
 func NewCloudLogger(w io.Writer, level slog.Level) *slog.Logger {
 	if w == nil {

@@ -16,6 +16,7 @@ import {
   YOUTUBE_DEMO_HINT,
   arcadeLoginURL,
   parseHubPageConfig,
+  upsertByID,
   upsertRecentArcade,
 } from "../lib/hub";
 import type { AdminPlayer, CabView, ClipItem, GameProfile, JobItem, UserProfile } from "../types";
@@ -43,14 +44,6 @@ function hasActiveClips(clips: ClipItem[]): boolean {
 
 function hasActiveJobs(jobs: JobItem[]): boolean {
   return jobs.some((j) => j.status === "queued" || j.status === "uploading");
-}
-
-function upsertByID<T extends { id: string }>(list: T[], next: T): T[] {
-  const idx = list.findIndex((item) => item.id === next.id);
-  if (idx === -1) return [next, ...list];
-  const copy = list.slice();
-  copy[idx] = next;
-  return copy;
 }
 
 function GoogleIcon() {
@@ -105,6 +98,9 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
   const playerLink = slug ? `/a/${encodeURIComponent(slug)}` : "/";
 
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [retryingLoad, setRetryingLoad] = useState(false);
+  const [pollFailures, setPollFailures] = useState(0);
   const [alertMsg, setAlertMsg] = useState("");
   const [authenticated, setAuthenticated] = useState(false);
   const [oauthConfigured, setOauthConfigured] = useState(true);
@@ -144,6 +140,8 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
       const data = await api.getMe();
       if (reqID < meAppliedRef.current) return;
       meAppliedRef.current = reqID;
+      setLoadError("");
+      setPollFailures(0);
 
       const nextName = data.arcade?.name || cfg.name || cfg.slug || "Stream Cab";
       setArcadeName(nextName);
@@ -223,10 +221,10 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
 
         await refreshMe(true);
       } catch (err) {
-        setAlertMsg(
+        setLoadError(
           err instanceof Error
-            ? `Could not load app state: ${err.message}`
-            : "Could not load app state.",
+            ? `Could not reach the server: ${err.message}`
+            : "Could not reach the server. Please try again.",
         );
       } finally {
         setLoading(false);
@@ -235,6 +233,22 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
 
     void run();
   }, [cfg.mode, cfg.name, cfg.slug, refreshMe, rememberArcade, slug]);
+
+  const handleRetryInitialLoad = useCallback(async () => {
+    if (retryingLoad) return;
+    setRetryingLoad(true);
+    try {
+      await refreshMe(true);
+    } catch (err) {
+      setLoadError(
+        err instanceof Error
+          ? `Could not reach the server: ${err.message}`
+          : "Could not reach the server. Please try again.",
+      );
+    } finally {
+      setRetryingLoad(false);
+    }
+  }, [refreshMe, retryingLoad]);
 
   // Poll /me every 3s while clips/jobs are active, 15s while approved, or 20s while pending approval.
   const hasFastPoll = hasActiveClips(clips) || hasActiveJobs(jobs);
@@ -252,7 +266,9 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     if (!authenticated || pollIntervalMs <= 0) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        void refreshMe(false).catch(() => {});
+        void refreshMe(false).catch(() => {
+          setPollFailures((prev) => Math.min(10, prev + 1));
+        });
       }
     }, pollIntervalMs);
     return () => window.clearInterval(timer);
@@ -263,7 +279,9 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     if (!authenticated || pollIntervalMs <= 0) return;
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
-        void refreshMe(false).catch(() => {});
+        void refreshMe(false).catch(() => {
+          setPollFailures((prev) => Math.min(10, prev + 1));
+        });
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -342,7 +360,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     try {
       await refreshMe(false);
     } catch {
-      // Next poll or manual refresh will retry.
+      setPollFailures((prev) => Math.min(10, prev + 1));
     }
   }, [refreshMe]);
 
@@ -564,10 +582,42 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
         </div>
       ) : null}
 
+      {authenticated && pollFailures >= 2 ? (
+        <div
+          role="status"
+          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warn/40 bg-warn/12 px-4 py-3 text-sm text-amber-200"
+        >
+          <span>Connection lost — status may be out of date.</span>
+          <button
+            type="button"
+            onClick={() => void handleRefreshMe()}
+            className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-xl border border-warn/45 bg-warn/15 px-3.5 text-xs font-semibold text-amber-100 transition hover:bg-warn/25"
+          >
+            Retry now
+          </button>
+        </div>
+      ) : null}
+
       {loading ? (
         <div className="rounded-2xl border border-border bg-surface p-8 text-center text-sm text-muted">
           Loading…
         </div>
+      ) : loadError && !authenticated ? (
+        <section
+          role="alert"
+          className="rounded-2xl border border-danger/35 bg-surface p-6 shadow-xl shadow-black/30 sm:p-8"
+        >
+          <h2 className="text-lg font-semibold text-ink">Unable to connect</h2>
+          <p className="mt-2 text-sm leading-relaxed text-muted">{loadError}</p>
+          <button
+            type="button"
+            disabled={retryingLoad}
+            onClick={() => void handleRetryInitialLoad()}
+            className="mt-5 inline-flex min-h-11 items-center justify-center rounded-xl bg-accent px-5 text-sm font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+          >
+            {retryingLoad ? "Retrying…" : "Retry"}
+          </button>
+        </section>
       ) : !authenticated || !user ? (
         <section className="rounded-2xl border border-border bg-surface p-6 shadow-xl shadow-black/30 sm:p-8">
           <h2 className="text-xl font-bold tracking-tight text-ink">

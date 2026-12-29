@@ -222,34 +222,6 @@ func (g *GoogleClient) FetchUserInfo(ctx context.Context, accessToken string) (U
 	return info, nil
 }
 
-// ValidAccessToken returns a valid short-lived Google access token for userSub using cloudstore.Store.
-func (g *GoogleClient) ValidAccessToken(ctx context.Context, st cloudstore.Store, userSub string) (string, error) {
-	u, err := st.GetUser(ctx, userSub)
-	if err != nil {
-		return "", err
-	}
-	if u.AccessToken != "" && time.Now().UTC().Add(2*time.Minute).Before(u.TokenExpiry) {
-		return u.AccessToken, nil
-	}
-	if u.RefreshToken == "" {
-		return "", ErrReauthRequired
-	}
-
-	tr, err := g.Refresh(ctx, u.RefreshToken)
-	if err != nil {
-		if errors.Is(err, ErrReauthRequired) {
-			_ = st.ClearUserTokens(ctx, userSub)
-		}
-		return "", err
-	}
-
-	expiry := time.Now().UTC().Add(time.Duration(tr.ExpiresIn) * time.Second)
-	if err := st.UpdateUserTokens(ctx, userSub, tr.AccessToken, tr.RefreshToken, expiry); err != nil {
-		return "", fmt.Errorf("persist refreshed token: %w", err)
-	}
-	return tr.AccessToken, nil
-}
-
 // ValidArcadeYouTubeAccessToken returns a valid short-lived Google access token for the
 // YouTube account connected specifically to (arcadeSlug, userSub).
 func (g *GoogleClient) ValidArcadeYouTubeAccessToken(ctx context.Context, st cloudstore.Store, arcadeSlug, userSub string) (string, error) {

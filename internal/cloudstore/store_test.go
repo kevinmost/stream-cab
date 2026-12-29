@@ -442,10 +442,6 @@ func TestSQLiteCabFieldWritesMissingCab(t *testing.T) {
 	if err := st.SetCabTokenHash(ctx, "missing", "hash-ghost"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("SetCabTokenHash = %v, want ErrNotFound", err)
 	}
-	cabs, err := st.ListCabs(ctx)
-	if err != nil || len(cabs) != 0 {
-		t.Fatalf("ListCabs = (%+v, %v), want none", cabs, err)
-	}
 }
 
 func TestSQLiteCabsMembersAndTimeline(t *testing.T) {

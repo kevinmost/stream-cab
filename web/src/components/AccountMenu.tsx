@@ -40,6 +40,9 @@ export function AccountMenu({
   onDeleteAccount,
 }: AccountMenuProps) {
   const [open, setOpen] = useState(false);
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 639px)").matches : false,
+  );
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const [savingName, setSavingName] = useState(false);
@@ -65,13 +68,42 @@ export function AccountMenu({
     wasOpenRef.current = open;
   }, [open]);
 
-  // Close on Escape and outside click.
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 639px)");
+    const onChange = () => setIsMobile(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  // Close on Escape and outside click; trap focus when open as a mobile modal sheet.
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         setOpen(false);
+        return;
+      }
+      if (e.key === "Tab" && isMobile && panelRef.current) {
+        const focusables = Array.from(
+          panelRef.current.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (active === first || active === panelRef.current || !panelRef.current.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !panelRef.current.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     const onPointerDown = (e: MouseEvent | TouchEvent) => {
@@ -93,7 +125,7 @@ export function AccountMenu({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("touchstart", onPointerDown);
     };
-  }, [open]);
+  }, [isMobile, open]);
 
   const gameNameByID = useMemo(
     () => new Map(supportedGames.map((g) => [g.id, g.name])),
@@ -166,6 +198,7 @@ export function AccountMenu({
             ref={panelRef}
             id={panelId}
             role="dialog"
+            aria-modal={isMobile ? true : undefined}
             aria-label="Account"
             tabIndex={-1}
             className="fixed inset-x-0 bottom-0 z-50 max-h-[85vh] overflow-y-auto rounded-t-2xl border border-border-strong bg-surface p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl shadow-black/60 focus:outline-none sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:bottom-auto sm:mt-2 sm:w-96 sm:pb-4 sm:rounded-2xl"

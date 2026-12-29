@@ -2347,8 +2347,8 @@ func TestHLSSegmentsCoverRange(t *testing.T) {
 
 func TestPostDVRTimelineSkipsUnchangedRetriesOnErrorAndResendsAfterBackstop(t *testing.T) {
 	var (
-		posts      atomic.Int32
-		failNext   atomic.Bool
+		posts    atomic.Int32
+		failNext atomic.Bool
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/daemon/v1/dvr/timeline" {

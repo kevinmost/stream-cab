@@ -722,44 +722,6 @@ func (s *FirestoreStore) GetUser(ctx context.Context, googleSub string) (User, e
 	}, nil
 }
 
-func (s *FirestoreStore) UpdateUserTokens(ctx context.Context, googleSub, accessToken, refreshToken string, expiry time.Time) error {
-	existing, err := s.GetUser(ctx, googleSub)
-	if err != nil {
-		return err
-	}
-	if refreshToken == "" {
-		refreshToken = existing.RefreshToken
-	}
-	refreshEnc, err := s.box.Encrypt(refreshToken)
-	if err != nil {
-		return err
-	}
-	accessEnc, err := s.box.Encrypt(accessToken)
-	if err != nil {
-		return err
-	}
-	_, err = s.client.Collection("users").Doc(googleSub).Update(ctx, []firestore.Update{
-		{Path: "refresh_token_enc", Value: refreshEnc},
-		{Path: "access_token_enc", Value: accessEnc},
-		{Path: "token_expiry", Value: expiry.UTC()},
-		{Path: "updated_at", Value: time.Now().UTC()},
-	})
-	return err
-}
-
-func (s *FirestoreStore) ClearUserTokens(ctx context.Context, googleSub string) error {
-	_, err := s.client.Collection("users").Doc(googleSub).Update(ctx, []firestore.Update{
-		{Path: "refresh_token_enc", Value: ""},
-		{Path: "access_token_enc", Value: ""},
-		{Path: "token_expiry", Value: time.Time{}},
-		{Path: "updated_at", Value: time.Now().UTC()},
-	})
-	if isNotFoundErr(err) {
-		return ErrNotFound
-	}
-	return err
-}
-
 func (s *FirestoreStore) CreateSession(ctx context.Context, userSub string, ttl time.Duration) (string, error) {
 	rawToken, err := crypto.RandomToken(32)
 	if err != nil {
@@ -876,34 +838,6 @@ func (s *FirestoreStore) GetCabByTokenHash(ctx context.Context, tokenHash string
 		return Cab{}, err
 	}
 	return normalizeCab(c, snap.Ref.ID), nil
-}
-
-func (s *FirestoreStore) ListCabs(ctx context.Context) ([]Cab, error) {
-	it := s.client.Collection("cabs").Documents(ctx)
-	defer it.Stop()
-
-	var out []Cab
-	for {
-		snap, err := it.Next()
-		if errors.Is(err, iterator.Done) {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		var c Cab
-		if err := snap.DataTo(&c); err != nil {
-			return nil, err
-		}
-		out = append(out, normalizeCab(c, snap.Ref.ID))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Name != out[j].Name {
-			return out[i].Name < out[j].Name
-		}
-		return out[i].ID < out[j].ID
-	})
-	return out, nil
 }
 
 func (s *FirestoreStore) ListCabsByArcade(ctx context.Context, arcadeSlug string) ([]Cab, error) {

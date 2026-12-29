@@ -155,12 +155,20 @@ export function removeRecentArcade(storageKey: string, slug: string): RecentArca
   return next;
 }
 
-export function slugify(input: string): string {
+export function upsertByID<T extends { id: string }>(list: T[], next: T): T[] {
+  const idx = list.findIndex((item) => item.id === next.id);
+  if (idx === -1) return [next, ...list];
+  const copy = list.slice();
+  copy[idx] = next;
+  return copy;
+}
+
+export function slugify(input: string, maxLen = 40): string {
   return input
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
+    .slice(0, maxLen);
 }
 
 export function arcadeLoginURL(
@@ -213,11 +221,11 @@ export function formatRelativeTime(iso: string): string {
   return `${Math.floor(diffSec / 86400)}d ago`;
 }
 
-export function formatExpiresIn(iso: string): string {
+export function formatExpiresIn(iso: string, nowMs = Date.now()): string {
   if (!iso || iso.startsWith("0001-")) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
-  const diffSec = Math.floor((d.getTime() - Date.now()) / 1000);
+  const diffSec = Math.floor((d.getTime() - nowMs) / 1000);
   if (diffSec <= 0) return "Expired";
   const totalMin = Math.ceil(diffSec / 60);
   if (totalMin < 60) return `in ${totalMin}m`;
