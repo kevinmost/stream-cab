@@ -88,6 +88,7 @@ func main() {
 		logger.Error("Unsupported STORE_BACKEND (expected firestore or sqlite)", "backend", backend)
 		os.Exit(1)
 	}
+	st = cloudstore.NewCachedStore(st, cloudstore.CacheConfig{Logger: logger})
 	defer st.Close()
 
 	cacheMaxBytes := envInt64("CACHE_MAX_BYTES", cloudserver.DefaultCacheMaxBytes)

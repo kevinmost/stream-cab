@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,6 +94,16 @@ type cachedTimeline struct {
 	expiresAt time.Time
 }
 
+type cachedHLSPlaylist struct {
+	gen       uint64
+	updatedAt time.Time
+	mediaSeq  int64
+	epoch     int64
+	genCount  int
+	body      string
+	ok        bool
+}
+
 type keyedMutexEntry struct {
 	mu   sync.Mutex
 	refs int
@@ -110,6 +121,7 @@ type Server struct {
 
 	timelineMu    sync.Mutex
 	timelineCache map[string]cachedTimeline
+	playlistCache map[string]cachedHLSPlaylist
 	timelineGen   map[string]uint64
 	timelineTTL   time.Duration
 
@@ -192,6 +204,7 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 		tunnels:         tunnel.NewHub(tunnel.HubConfig{Logger: cfg.Logger}),
 		cache:           cache,
 		timelineCache:   make(map[string]cachedTimeline),
+		playlistCache:   make(map[string]cachedHLSPlaylist),
 		timelineGen:     make(map[string]uint64),
 		timelineTTL:     timelineCacheTTL,
 		autoSaveStamped: make(map[string]bool),
@@ -1984,47 +1997,6 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	isArcadeAdmin := s.isArcadeAdmin(r.Context(), arcade, u.GoogleSub)
-	displayName := s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, isArcadeAdmin)
-	cabViews := make([]cabView, 0, len(cabs))
-	for _, c := range cabs {
-		cabViews = append(cabViews, toCabView(c, now))
-	}
-
-	rawClips, err := s.store.ListClipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, allClipsLimit)
-	if err != nil {
-		if isRequestCanceled(r, err) {
-			return
-		}
-		s.cfg.Logger.Error("ListClipsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
-		rawClips = nil
-	}
-	clips := make([]clipView, 0, len(rawClips))
-	for _, cl := range rawClips {
-		if !cl.ExpiresAt.After(now) {
-			continue
-		}
-		cv := clipView{Clip: cl}
-		if cl.Status == cloudstore.ClipStatusReady {
-			base := fmt.Sprintf("/api/arcades/%s/clips/%s", url.PathEscape(arcade.Slug), url.PathEscape(cl.ID))
-			cv.VideoURL = base + "/video"
-			cv.DownloadURL = base + "/video?download=1"
-			cv.ThumbnailURL = base + "/thumbnail"
-		}
-		clips = append(clips, cv)
-	}
-
-	userJobs, err := s.store.ListJobsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 100)
-	if err != nil {
-		if isRequestCanceled(r, err) {
-			return
-		}
-		s.cfg.Logger.Error("ListJobsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
-		userJobs = nil
-	}
-	if userJobs == nil {
-		userJobs = []cloudstore.Job{}
-	}
-
 	var ytConnected, needsReconnect bool
 	profile, profErr := s.store.GetArcadeProfile(r.Context(), arcade.Slug, u.GoogleSub)
 	if profErr == nil {
@@ -2032,10 +2004,57 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 	} else if !errors.Is(profErr, cloudstore.ErrNotFound) {
 		s.cfg.Logger.Warn("GetArcadeProfile failed in handleArcadeMe", "arcade", arcade.Slug, "err", profErr)
 	}
+	displayName := strings.TrimSpace(profile.DisplayName)
+	if isArcadeAdmin && displayName == "" {
+		displayName = s.resolveArcadeDisplayName(r.Context(), arcade.Slug, u.GoogleSub, true)
+	}
+	cabViews := make([]cabView, 0, len(cabs))
+	for _, c := range cabs {
+		cabViews = append(cabViews, toCabView(c, now))
+	}
 
 	access := profile.Access
 	if isArcadeAdmin {
 		access = fullAccess
+	}
+
+	clips := []clipView{}
+	userJobs := []cloudstore.Job{}
+	if isArcadeAdmin || access.Status == cloudstore.AccessApproved || access.Status == cloudstore.AccessBlocked {
+		rawClips, err := s.store.ListClipsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, allClipsLimit)
+		if err != nil {
+			if isRequestCanceled(r, err) {
+				return
+			}
+			s.cfg.Logger.Error("ListClipsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
+			rawClips = nil
+		}
+		clips = make([]clipView, 0, len(rawClips))
+		for _, cl := range rawClips {
+			if !cl.ExpiresAt.After(now) {
+				continue
+			}
+			cv := clipView{Clip: cl}
+			if cl.Status == cloudstore.ClipStatusReady {
+				base := fmt.Sprintf("/api/arcades/%s/clips/%s", url.PathEscape(arcade.Slug), url.PathEscape(cl.ID))
+				cv.VideoURL = base + "/video"
+				cv.DownloadURL = base + "/video?download=1"
+				cv.ThumbnailURL = base + "/thumbnail"
+			}
+			clips = append(clips, cv)
+		}
+
+		jobs, err := s.store.ListJobsByUserAndArcade(r.Context(), u.GoogleSub, arcade.Slug, 100)
+		if err != nil {
+			if isRequestCanceled(r, err) {
+				return
+			}
+			s.cfg.Logger.Error("ListJobsByUserAndArcade failed", "arcade", arcade.Slug, "err", err)
+			jobs = nil
+		}
+		if jobs != nil {
+			userJobs = jobs
+		}
 	}
 
 	body := map[string]any{
@@ -2276,7 +2295,7 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logger.Warn("TouchCabActivity failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
 	}
 
-	tl, err := s.store.GetCabTimeline(r.Context(), authRes.cab.ID)
+	tl, err := s.getCabTimelineCached(r.Context(), authRes.cab.ID)
 	if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
 		if isRequestCanceled(r, err) {
 			return
@@ -2317,11 +2336,35 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	annotations := resolveTimelineAnnotations(r.Context(), s.store, authRes.arcade.Slug, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations)
-	songs := resolveTimelineSongs(r.Context(), s.store, authRes.arcade.Slug, authRes.cab.GameType, authRes.user.GoogleSub, tl.Songs)
+	var profiles []cloudstore.ArcadeProfile
+	if (len(tl.Annotations) > 0 || len(tl.Songs) > 0) && strings.TrimSpace(authRes.cab.GameType) != "" {
+		profiles, _ = s.store.ListArcadeProfiles(r.Context(), authRes.arcade.Slug)
+	}
+	annotations := resolveTimelineAnnotationsWithProfiles(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations)
+	songs := resolveTimelineSongsWithProfiles(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Songs)
+
+	cv := toCabView(authRes.cab, now)
+	cvForETag := cv
+	cvForETag.LastSeenAt = time.Time{}
+	etagBytes, _ := json.Marshal(map[string]any{
+		"cab":              cvForETag,
+		"chunks":           chunks,
+		"hls_generations":  hlsGens,
+		"hls_playlist_url": hlsPlaylistURL,
+		"annotations":      annotations,
+		"songs":            songs,
+	})
+	sum := sha256.Sum256(etagBytes)
+	etag := `W/"` + hex.EncodeToString(sum[:8]) + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 
 	resp := map[string]any{
-		"cab":              toCabView(authRes.cab, now),
+		"cab":              cv,
 		"chunks":           chunks,
 		"hls_generations":  hlsGens,
 		"hls_playlist_url": hlsPlaylistURL,
@@ -2331,11 +2374,37 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func ifNoneMatchMatches(headerVal, etag string) bool {
+	if headerVal == "" || etag == "" {
+		return false
+	}
+	norm := func(tag string) string {
+		tag = strings.TrimSpace(tag)
+		tag = strings.TrimPrefix(tag, "W/")
+		return tag
+	}
+	target := norm(etag)
+	for _, part := range strings.Split(headerVal, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" || norm(cand) == target {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveTimelineAnnotations(ctx context.Context, store cloudstore.Store, arcadeSlug, gameType, viewerSub string, raw []cloudstore.DVRAnnotation) []dvrAnnotationView {
 	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
 		return []dvrAnnotationView{}
 	}
 	profiles, _ := store.ListArcadeProfiles(ctx, arcadeSlug)
+	return resolveTimelineAnnotationsWithProfiles(profiles, gameType, viewerSub, raw)
+}
+
+func resolveTimelineAnnotationsWithProfiles(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, raw []cloudstore.DVRAnnotation) []dvrAnnotationView {
+	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
+		return []dvrAnnotationView{}
+	}
 	out := make([]dvrAnnotationView, 0, len(raw))
 	for _, ann := range raw {
 		if ann.BasicMode {
@@ -2392,6 +2461,13 @@ func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlu
 		return []dvrSongView{}
 	}
 	profiles, _ := store.ListArcadeProfiles(ctx, arcadeSlug)
+	return resolveTimelineSongsWithProfiles(profiles, gameType, viewerSub, raw)
+}
+
+func resolveTimelineSongsWithProfiles(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
+	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
+		return []dvrSongView{}
+	}
 	out := make([]dvrSongView, 0, len(raw))
 	for _, song := range raw {
 		players := make([]dvrSongPlayerView, 0, len(song.Players))
@@ -2483,6 +2559,7 @@ func (s *Server) getCabTimelineCached(ctx context.Context, cabID string) (clouds
 func (s *Server) invalidateCabTimelineCache(cabID string) {
 	s.timelineMu.Lock()
 	delete(s.timelineCache, cabID)
+	delete(s.playlistCache, cabID)
 	if s.timelineGen == nil {
 		s.timelineGen = make(map[string]uint64)
 	}
@@ -2542,10 +2619,65 @@ func (s *Server) handleDVRHLSPlaylist(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Live HLS preview is not ready yet.", http.StatusNotFound)
 		return
 	}
-	writeHLSPlaylist(w, tl)
+	body, ok := s.getRenderedHLSPlaylistCached(authRes.cab.ID, tl)
+	if !ok {
+		http.Error(w, "Live HLS preview is not ready yet.", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, body)
+}
+
+func (s *Server) getRenderedHLSPlaylistCached(cabID string, tl cloudstore.CabTimeline) (string, bool) {
+	s.timelineMu.Lock()
+	gen := s.timelineGen[cabID]
+	if ent, ok := s.playlistCache[cabID]; ok &&
+		ent.gen == gen &&
+		ent.updatedAt.Equal(tl.UpdatedAt) &&
+		ent.mediaSeq == tl.HLSMediaSequence &&
+		ent.epoch == tl.HLSPlaylistEpoch &&
+		ent.genCount == len(tl.HLSGenerations) {
+		body, valid := ent.body, ent.ok
+		s.timelineMu.Unlock()
+		return body, valid
+	}
+	s.timelineMu.Unlock()
+
+	body, ok := renderHLSPlaylist(tl)
+	s.timelineMu.Lock()
+	if s.timelineGen[cabID] == gen {
+		if s.playlistCache == nil {
+			s.playlistCache = make(map[string]cachedHLSPlaylist)
+		}
+		s.playlistCache[cabID] = cachedHLSPlaylist{
+			gen:       gen,
+			updatedAt: tl.UpdatedAt,
+			mediaSeq:  tl.HLSMediaSequence,
+			epoch:     tl.HLSPlaylistEpoch,
+			genCount:  len(tl.HLSGenerations),
+			body:      body,
+			ok:        ok,
+		}
+	}
+	s.timelineMu.Unlock()
+	return body, ok
 }
 
 func writeHLSPlaylist(w http.ResponseWriter, tl cloudstore.CabTimeline) {
+	body, ok := renderHLSPlaylist(tl)
+	if !ok {
+		http.Error(w, "Live HLS preview is not ready yet.", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, body)
+}
+
+func renderHLSPlaylist(tl cloudstore.CabTimeline) (string, bool) {
 	maxDurSec := 4
 	totalSegs := 0
 	for _, gen := range tl.HLSGenerations {
@@ -2561,8 +2693,7 @@ func writeHLSPlaylist(w http.ResponseWriter, tl cloudstore.CabTimeline) {
 		}
 	}
 	if totalSegs == 0 {
-		http.Error(w, "Live HLS preview is not ready yet.", http.StatusNotFound)
-		return
+		return "", false
 	}
 
 	mediaSeq := int64(0)
@@ -2599,10 +2730,7 @@ func writeHLSPlaylist(w http.ResponseWriter, tl cloudstore.CabTimeline) {
 		genWritten++
 	}
 
-	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, b.String())
+	return b.String(), true
 }
 
 func hlsFileAllowed(gens []cloudstore.HLSGeneration, name string) (contentType string, ok bool) {

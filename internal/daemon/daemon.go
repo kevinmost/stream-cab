@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,8 +46,9 @@ const (
 	hlsBackfillBatchSize        = 2
 	hlsTailBackoffInitial      = 2 * time.Second
 	hlsTailBackoffMax          = 30 * time.Second
-	bgWorkPollInterval         = 20 * time.Second
-	thumbBackfillBatch         = 4
+	bgWorkPollInterval            = 20 * time.Second
+	defaultTimelineResendBackstop = 5 * time.Minute
+	thumbBackfillBatch            = 4
 	clipEndTolerance           = 2 * time.Second
 	maxHLSInternalGap          = 6 * time.Second
 	defaultProgressRetryBase   = 500 * time.Millisecond
@@ -154,7 +156,8 @@ type Daemon struct {
 	inflightMu sync.Mutex
 	controlMu  sync.Mutex // one change of OBS settings at a time
 
-	progressRetryBase time.Duration
+	progressRetryBase      time.Duration
+	timelineResendBackstop time.Duration
 
 	mu                 sync.Mutex
 	spriteCache        map[string]localSprite
@@ -162,6 +165,8 @@ type Daemon struct {
 	waveformCache      map[string]media.WaveformResult
 	waveformFailUntil  map[string]time.Time
 	lastChunkIDs       map[string]struct{}
+	lastTimelineHash   [32]byte
+	lastTimelineSentAt time.Time
 	liveSprite         localSprite
 	liveWaveform       media.WaveformResult
 	livePreviewPath    string
@@ -1377,6 +1382,17 @@ func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayl
 	if err != nil {
 		return err
 	}
+	sum := sha256.Sum256(payload)
+	backstop := d.timelineResendBackstop
+	if backstop <= 0 {
+		backstop = defaultTimelineResendBackstop
+	}
+	d.mu.Lock()
+	unchanged := !d.lastTimelineSentAt.IsZero() && sum == d.lastTimelineHash && time.Since(d.lastTimelineSentAt) < backstop
+	d.mu.Unlock()
+	if unchanged {
+		return nil
+	}
 	var gzBuf bytes.Buffer
 	gz, err := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
 	if err != nil {
@@ -1407,6 +1423,10 @@ func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayl
 		return fmt.Errorf("timeline HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	d.mu.Lock()
+	d.lastTimelineHash = sum
+	d.lastTimelineSentAt = time.Now()
+	d.mu.Unlock()
 	return nil
 }
 

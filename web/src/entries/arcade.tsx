@@ -22,6 +22,7 @@ import "../styles.css";
 
 const FAST_POLL_INTERVAL_MS = 3_000;
 const IDLE_POLL_INTERVAL_MS = 15_000;
+const PENDING_POLL_INTERVAL_MS = 20_000;
 
 const AUTH_ERROR_MESSAGES: Record<string, string> = {
   access_denied: "Google sign-in was canceled.",
@@ -232,14 +233,17 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     void run();
   }, [cfg.mode, cfg.name, cfg.slug, refreshMe, rememberArcade, slug]);
 
-  // Poll /me every 3s while active/pending, or every 15s while approved so new auto-saved clips appear.
-  const hasFastPoll = hasActiveClips(clips) || hasActiveJobs(jobs) || user?.access.status === "pending";
+  // Poll /me every 3s while clips/jobs are active, 15s while approved, or 20s while pending approval.
+  const hasFastPoll = hasActiveClips(clips) || hasActiveJobs(jobs);
   const approved = user?.access.status === "approved";
+  const isPending = user?.access.status === "pending";
   const pollIntervalMs = hasFastPoll
     ? FAST_POLL_INTERVAL_MS
     : approved
       ? IDLE_POLL_INTERVAL_MS
-      : 0;
+      : isPending
+        ? PENDING_POLL_INTERVAL_MS
+        : 0;
 
   useEffect(() => {
     if (!authenticated || pollIntervalMs <= 0) return;
@@ -253,7 +257,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
 
   // Refresh immediately when returning to the tab.
   useEffect(() => {
-    if (!authenticated || (!approved && !hasFastPoll)) return;
+    if (!authenticated || pollIntervalMs <= 0) return;
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         void refreshMe(false).catch(() => {});
@@ -261,7 +265,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, [authenticated, approved, hasFastPoll, refreshMe]);
+  }, [authenticated, pollIntervalMs, refreshMe]);
 
   const handleClipsUpdated = useCallback(
     (updater: ClipItem[] | ((prev: ClipItem[]) => ClipItem[])) => {

@@ -588,18 +588,25 @@ func TestSyncDVRLocalSpriteAndTimelineManifest(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Second sync reuses cached sprite metadata.
+	// Second sync with unchanged state reuses cached sprite metadata and skips redundant POST.
 	d.SyncDVR(context.Background())
 	mu.Lock()
-	if len(timelines) != 2 {
+	if len(timelines) != 1 {
 		mu.Unlock()
-		t.Fatalf("timelines = %d, want 2", len(timelines))
+		t.Fatalf("timelines = %d after unchanged sync, want 1", len(timelines))
 	}
 	mu.Unlock()
 
 	// Removing chunk prunes spriteCache and pushes empty manifest.
 	_ = os.Remove(chunkPath)
 	d.SyncDVR(context.Background())
+
+	mu.Lock()
+	if len(timelines) != 2 {
+		mu.Unlock()
+		t.Fatalf("timelines = %d after chunk removal, want 2", len(timelines))
+	}
+	mu.Unlock()
 
 	d.mu.Lock()
 	cacheLen := len(d.spriteCache)
@@ -2335,5 +2342,77 @@ func TestHLSSegmentsCoverRange(t *testing.T) {
 				t.Fatalf("hlsSegmentsCoverRange() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPostDVRTimelineSkipsUnchangedRetriesOnErrorAndResendsAfterBackstop(t *testing.T) {
+	var (
+		posts      atomic.Int32
+		failNext   atomic.Bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/daemon/v1/dvr/timeline" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		posts.Add(1)
+		if failNext.Swap(false) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	d := New(Config{
+		ServerURL:  srv.URL,
+		CabToken:   "tok",
+		HTTPClient: srv.Client(),
+	}, nil, nil, nil)
+	d.timelineResendBackstop = 50 * time.Millisecond
+
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	chunks := []timelineChunkPayload{{
+		ID: "c1", Filename: "c1.mkv", StartTime: t0, EndTime: t0.Add(time.Minute), DurationSec: 60,
+	}}
+
+	// Failure does not cache hash; next identical call retries.
+	failNext.Store(true)
+	if err := d.postDVRTimeline(context.Background(), chunks, nil, 0, 0, 1); err == nil {
+		t.Fatal("expected HTTP 500 error")
+	}
+	if err := d.postDVRTimeline(context.Background(), chunks, nil, 0, 0, 1); err != nil {
+		t.Fatalf("retry postDVRTimeline: %v", err)
+	}
+	if got := posts.Load(); got != 2 {
+		t.Fatalf("posts after failure+retry = %d, want 2", got)
+	}
+
+	// Identical payload within backstop is skipped.
+	if err := d.postDVRTimeline(context.Background(), chunks, nil, 0, 0, 1); err != nil {
+		t.Fatalf("unchanged postDVRTimeline: %v", err)
+	}
+	if got := posts.Load(); got != 2 {
+		t.Fatalf("unchanged payload should skip POST, got %d", got)
+	}
+
+	// Changed payload sends immediately.
+	chunks2 := append(chunks, timelineChunkPayload{
+		ID: "c2", Filename: "c2.mkv", StartTime: t0.Add(time.Minute), EndTime: t0.Add(2 * time.Minute), DurationSec: 60,
+	})
+	if err := d.postDVRTimeline(context.Background(), chunks2, nil, 0, 0, 1); err != nil {
+		t.Fatalf("changed postDVRTimeline: %v", err)
+	}
+	if got := posts.Load(); got != 3 {
+		t.Fatalf("changed payload should POST immediately, got %d", got)
+	}
+
+	// Exceeding backstop resends unchanged payload.
+	time.Sleep(65 * time.Millisecond)
+	if err := d.postDVRTimeline(context.Background(), chunks2, nil, 0, 0, 1); err != nil {
+		t.Fatalf("backstop postDVRTimeline: %v", err)
+	}
+	if got := posts.Load(); got != 4 {
+		t.Fatalf("backstop expiry should resend POST, got %d", got)
 	}
 }

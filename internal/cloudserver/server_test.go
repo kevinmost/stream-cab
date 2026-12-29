@@ -2493,3 +2493,253 @@ func TestDaemonTimelineAcceptsGzipAndRawJSONAndHasViewers(t *testing.T) {
 		t.Fatal("expected has_viewers=true after viewer opened timeline")
 	}
 }
+
+type phase4SpyStore struct {
+	cloudstore.Store
+	mu                 sync.Mutex
+	getCabTimeline     int
+	listArcadeProfiles int
+	listClipsByUser    int
+	listJobsByUser     int
+}
+
+func (s *phase4SpyStore) GetCabTimeline(ctx context.Context, cabID string) (cloudstore.CabTimeline, error) {
+	s.mu.Lock()
+	s.getCabTimeline++
+	s.mu.Unlock()
+	return s.Store.GetCabTimeline(ctx, cabID)
+}
+
+func (s *phase4SpyStore) ListArcadeProfiles(ctx context.Context, arcadeSlug string) ([]cloudstore.ArcadeProfile, error) {
+	s.mu.Lock()
+	s.listArcadeProfiles++
+	s.mu.Unlock()
+	return s.Store.ListArcadeProfiles(ctx, arcadeSlug)
+}
+
+func (s *phase4SpyStore) ListClipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]cloudstore.Clip, error) {
+	s.mu.Lock()
+	s.listClipsByUser++
+	s.mu.Unlock()
+	return s.Store.ListClipsByUserAndArcade(ctx, userSub, arcadeSlug, limit)
+}
+
+func (s *phase4SpyStore) ListJobsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]cloudstore.Job, error) {
+	s.mu.Lock()
+	s.listJobsByUser++
+	s.mu.Unlock()
+	return s.Store.ListJobsByUserAndArcade(ctx, userSub, arcadeSlug, limit)
+}
+
+func TestTimelineETagCachingAndSingleProfileRead(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	env.approvePlayer(t, "sub-alice", "Alice", "", false, time.Time{})
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, LiveView: true})
+
+	spy := &phase4SpyStore{Store: env.store}
+	env.srv.store = spy
+	env.srv.timelineTTL = 5 * time.Second
+
+	now := time.Now().UTC().Truncate(time.Second)
+	uploadTimeline := func(chunks []daemonChunkInput, songs []cloudstore.DVRSongAnnotation) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{
+			"chunks": chunks,
+			"hls_generations": []cloudstore.HLSGeneration{{
+				ID: "g1", StartTime: now.Add(-5 * time.Minute), FirstSeq: 0, DurationsMs: []int{4000, 4000},
+			}},
+			"annotations": []cloudstore.DVRAnnotation{{
+				StartTime: now.Add(-2 * time.Minute), EndTime: now.Add(-1 * time.Minute), Side: 1, RawTags: []string{"ALPHA#0001"},
+			}},
+			"songs": songs,
+		})
+		req, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/daemon/v1/dvr/timeline", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+env.cabToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("upload timeline: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("upload timeline status = %d", resp.StatusCode)
+		}
+	}
+
+	baseChunks := []daemonChunkInput{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-5 * time.Minute), EndTime: now, DurationSec: 300}}
+	baseSongs := []cloudstore.DVRSongAnnotation{{StartTime: now.Add(-2 * time.Minute), EndTime: now.Add(-1 * time.Minute), Title: "Song A"}}
+	uploadTimeline(baseChunks, baseSongs)
+
+	// Reset counters after upload (auto-save inspects profiles during upload).
+	spy.mu.Lock()
+	spy.listArcadeProfiles = 0
+	spy.getCabTimeline = 0
+	spy.mu.Unlock()
+
+	tlURL := env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/cabs/" + env.cab.ID + "/dvr/timeline"
+	resp1, err := env.aliceCl.Get(tlURL)
+	if err != nil {
+		t.Fatalf("GET timeline 1: %v", err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("GET timeline 1 status = %d", resp1.StatusCode)
+	}
+	etag1 := resp1.Header.Get("ETag")
+	if !strings.HasPrefix(etag1, `W/"`) {
+		t.Fatalf("expected weak ETag, got %q", etag1)
+	}
+	if spy.listArcadeProfiles != 1 {
+		t.Fatalf("listArcadeProfiles = %d, want 1", spy.listArcadeProfiles)
+	}
+	if spy.getCabTimeline != 1 {
+		t.Fatalf("getCabTimeline = %d, want 1", spy.getCabTimeline)
+	}
+
+	// Second request hits timeline cache and returns 304 on matching If-None-Match.
+	// A heartbeat updating only LastSeenAt must not bust the ETag.
+	if err := env.store.UpdateCabHeartbeat(context.Background(), env.cab.ID, cloudstore.CabHeartbeat{
+		OBSConnected: true, RecordingActive: true, SeenAt: now.Add(10 * time.Second),
+	}); err != nil {
+		t.Fatalf("heartbeat: %v", err)
+	}
+	req2, _ := http.NewRequest(http.MethodGet, tlURL, nil)
+	req2.Header.Set("If-None-Match", etag1)
+	resp2, err := env.aliceCl.Do(req2)
+	if err != nil {
+		t.Fatalf("GET timeline 2: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusNotModified {
+		t.Fatalf("GET timeline 2 status = %d, want 304", resp2.StatusCode)
+	}
+	if spy.getCabTimeline != 1 {
+		t.Fatalf("expected cached timeline hit, got %d reads", spy.getCabTimeline)
+	}
+
+	// Playlist cache returns identical body and updates after a new timeline upload.
+	plURL := env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/cabs/" + env.cab.ID + "/dvr/hls/playlist.m3u8"
+	pl1, err := env.aliceCl.Get(plURL)
+	if err != nil {
+		t.Fatalf("GET playlist 1: %v", err)
+	}
+	plBody1, _ := io.ReadAll(pl1.Body)
+	_ = pl1.Body.Close()
+	if pl1.StatusCode != http.StatusOK || !strings.Contains(string(plBody1), "#EXTM3U") {
+		t.Fatalf("playlist 1 status=%d body=%q", pl1.StatusCode, string(plBody1))
+	}
+
+	// Adding a song invalidates both timeline ETag and HLS playlist cache.
+	uploadTimeline(
+		append(baseChunks, daemonChunkInput{ID: "c2", Filename: "c2.mkv", StartTime: now, EndTime: now.Add(time.Minute), DurationSec: 60}),
+		append(baseSongs, cloudstore.DVRSongAnnotation{StartTime: now, EndTime: now.Add(time.Minute), Title: "Song B"}),
+	)
+	req3, _ := http.NewRequest(http.MethodGet, tlURL, nil)
+	req3.Header.Set("If-None-Match", etag1)
+	resp3, err := env.aliceCl.Do(req3)
+	if err != nil {
+		t.Fatalf("GET timeline 3: %v", err)
+	}
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK {
+		t.Fatalf("GET timeline 3 status = %d, want 200 after update", resp3.StatusCode)
+	}
+	if etag3 := resp3.Header.Get("ETag"); etag3 == "" || etag3 == etag1 {
+		t.Fatalf("expected new ETag after update, got %q (old %q)", etag3, etag1)
+	}
+}
+
+func TestArcadeMeSkipsClipsAndJobsForPendingUsers(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	if err := env.store.UpsertArcadeProfile(context.Background(), cloudstore.ArcadeProfile{
+		ArcadeSlug: env.arcade.Slug, UserSub: "sub-alice", DisplayName: "Alice",
+	}); err != nil {
+		t.Fatalf("UpsertArcadeProfile: %v", err)
+	}
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessPending})
+
+	spy := &phase4SpyStore{Store: env.store}
+	env.srv.store = spy
+
+	resp, err := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/me")
+	if err != nil {
+		t.Fatalf("GET /me: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /me status = %d", resp.StatusCode)
+	}
+	var out struct {
+		Clips []json.RawMessage `json:"clips"`
+		Jobs  []json.RawMessage `json:"jobs"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode /me: %v", err)
+	}
+	if len(out.Clips) != 0 || len(out.Jobs) != 0 {
+		t.Fatalf("expected empty clips/jobs for pending user, got clips=%d jobs=%d", len(out.Clips), len(out.Jobs))
+	}
+	if spy.listClipsByUser != 0 || spy.listJobsByUser != 0 {
+		t.Fatalf("pending /me should not query clips/jobs, got clips=%d jobs=%d", spy.listClipsByUser, spy.listJobsByUser)
+	}
+}
+
+func TestServerWithCachedStoreSecurityInvalidation(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	env.approvePlayer(t, "sub-alice", "Alice", "", false, time.Time{})
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, LiveView: true})
+
+	cs := cloudstore.NewCachedStore(env.store, cloudstore.CacheConfig{DisableBackgroundFlush: true})
+	env.srv.store = cs
+	t.Cleanup(func() { _ = cs.Flush(context.Background()) })
+
+	tlURL := env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/cabs/" + env.cab.ID + "/dvr/timeline"
+	resp, err := env.aliceCl.Get(tlURL)
+	if err != nil {
+		t.Fatalf("GET timeline allowed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("allowed timeline status = %d, want 200", resp.StatusCode)
+	}
+
+	// Block player through CachedStore and confirm immediate denial.
+	if _, err := cs.UpdateArcadeProfileAccess(context.Background(), env.arcade.Slug, "sub-alice", func(a *cloudstore.PlayerAccess) error {
+		a.Status = cloudstore.AccessBlocked
+		a.LiveView = false
+		return nil
+	}); err != nil {
+		t.Fatalf("block player: %v", err)
+	}
+	resp2, err := env.aliceCl.Get(tlURL)
+	if err != nil {
+		t.Fatalf("GET timeline blocked: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("blocked timeline status = %d, want 403", resp2.StatusCode)
+	}
+
+	// Logout immediately invalidates session cache.
+	meURL := env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/me"
+	logoutReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/auth/logout", nil)
+	logoutResp, err := env.aliceCl.Do(logoutReq)
+	if err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	_ = logoutResp.Body.Close()
+	meResp, err := env.aliceCl.Get(meURL)
+	if err != nil {
+		t.Fatalf("GET /me after logout: %v", err)
+	}
+	defer meResp.Body.Close()
+	var me struct {
+		Authenticated bool `json:"authenticated"`
+	}
+	if err := json.NewDecoder(meResp.Body).Decode(&me); err != nil {
+		t.Fatalf("decode /me: %v", err)
+	}
+	if me.Authenticated {
+		t.Fatal("expected authenticated=false immediately after logout")
+	}
+}

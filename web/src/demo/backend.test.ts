@@ -129,6 +129,7 @@ describe("replies match the real server", () => {
     logout: ({ player }) => player.logout(),
     join: ({ player }) => player.join("Me"),
     getTimeline: ({ player }) => player.getTimeline("demo-cab-1"),
+    getTimelineIfChanged: ({ player }) => player.getTimelineIfChanged("demo-cab-1"),
     splitDVR: ({ player }) => player.splitDVR("demo-cab-1"),
     getCommand: async ({ admin }) => {
       const { command } = await admin.testCabDetection("demo-cab-1");
@@ -181,8 +182,9 @@ describe("replies match the real server", () => {
       player: visit("player", storage).api,
       admin: visit("admin", storage).api,
     }).catch(() => {});
-    expect(shapeErrors(last.body, contract[name].body)).toEqual([]);
-    expect(last.status).toBe(contract[name].status);
+    const expected = contract[name === "getTimelineIfChanged" ? "getTimeline" : name];
+    expect(shapeErrors(last.body, expected.body)).toEqual([]);
+    expect(last.status).toBe(expected.status);
   });
 
   it("getMe as admin", async () => {

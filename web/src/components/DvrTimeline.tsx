@@ -671,6 +671,7 @@ export function DvrTimeline({
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const hlsStoppedRef = useRef(false);
   const hlsGensRef = useRef<ParsedHLSGen[]>([]);
   const pendingSeekWallMsRef = useRef<{ wallMs: number; autoPlay: boolean } | null>(null);
   const shouldResumeRef = useRef(false);
@@ -705,6 +706,20 @@ export function DvrTimeline({
     }
   }, []);
 
+  const pauseHlsLoading = useCallback(() => {
+    if (hlsRef.current && !hlsStoppedRef.current) {
+      hlsRef.current.stopLoad();
+      hlsStoppedRef.current = true;
+    }
+  }, []);
+
+  const resumeHlsLoading = useCallback((startPosition = -1) => {
+    if (hlsRef.current && hlsStoppedRef.current) {
+      hlsStoppedRef.current = false;
+      hlsRef.current.startLoad(startPosition);
+    }
+  }, []);
+
   const scheduleHealthyReset = useCallback(() => {
     if (mediaRecoverCountRef.current === 0 || healthyTimerRef.current !== null) return;
     healthyTimerRef.current = window.setTimeout(() => {
@@ -727,24 +742,30 @@ export function DvrTimeline({
     hlsGensRef.current = hlsTimeline.gens;
   }, [hlsTimeline.gens]);
 
-  const applyVideoSeekSec = useCallback((video: HTMLVideoElement, sec: number, autoPlay: boolean) => {
-    const seekable = video.seekable;
-    let clamped = sec;
-    if (seekable && seekable.length > 0) {
-      const minSeek = seekable.start(0);
-      const maxSeek = seekable.end(seekable.length - 1);
-      clamped = clamp(sec, minSeek, Math.max(minSeek, maxSeek - 0.1));
-    } else {
-      const maxMedia = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : sec;
-      clamped = clamp(sec, 0, Math.max(0, maxMedia - 0.1));
-    }
-    video.currentTime = clamped;
-    if (autoPlay) {
-      void video.play().catch(() => {
-        // Ignore autoplay policy rejections.
-      });
-    }
-  }, []);
+  const applyVideoSeekSec = useCallback(
+    (video: HTMLVideoElement, sec: number, autoPlay: boolean) => {
+      const seekable = video.seekable;
+      let clamped = sec;
+      if (seekable && seekable.length > 0) {
+        const minSeek = seekable.start(0);
+        const maxSeek = seekable.end(seekable.length - 1);
+        clamped = clamp(sec, minSeek, Math.max(minSeek, maxSeek - 0.1));
+      } else {
+        const maxMedia = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : sec;
+        clamped = clamp(sec, 0, Math.max(0, maxMedia - 0.1));
+      }
+      if (hlsRef.current && hlsStoppedRef.current && document.visibilityState === "visible") {
+        resumeHlsLoading(clamped);
+      }
+      video.currentTime = clamped;
+      if (autoPlay) {
+        void video.play().catch(() => {
+          // Ignore autoplay policy rejections.
+        });
+      }
+    },
+    [resumeHlsLoading],
+  );
 
   const seekVideoToWallMs = useCallback(
     (wallMs: number, autoPlay = false) => {
@@ -870,6 +891,7 @@ export function DvrTimeline({
         },
       });
       hlsRef.current = hls;
+      hlsStoppedRef.current = false;
       hls.loadSource(hlsPlaylistUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -894,6 +916,12 @@ export function DvrTimeline({
         scheduleHealthyReset();
         flushPendingSeek(true);
         maybeResumePlayback();
+        if (
+          !pendingSeekWallMsRef.current &&
+          (document.visibilityState === "hidden" || (video.paused && !shouldResumeRef.current))
+        ) {
+          pauseHlsLoading();
+        }
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (destroyed || !data.fatal) return;
@@ -930,6 +958,7 @@ export function DvrTimeline({
           retryTimerRef.current = window.setTimeout(() => {
             retryTimerRef.current = null;
             if (destroyed || hlsRef.current !== hls) return;
+            hlsStoppedRef.current = false;
             if (isManifestFailure) {
               hls.loadSource(hlsPlaylistUrl);
               hls.startLoad();
@@ -1001,8 +1030,21 @@ export function DvrTimeline({
     clearHlsTimers,
     hlsPlaylistUrl,
     hlsReloadNonce,
+    pauseHlsLoading,
     scheduleHealthyReset,
   ]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        pauseHlsLoading();
+      } else if (videoRef.current && !videoRef.current.paused && !videoRef.current.ended) {
+        resumeHlsLoading();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [pauseHlsLoading, resumeHlsLoading]);
 
   // Observe scroll viewport width for crisp waveform canvas sizing, ruler ticks, and filmstrip tile density.
   useEffect(() => {
@@ -1614,7 +1656,12 @@ export function DvrTimeline({
                   controls
                   playsInline
                   preload="metadata"
-                  onPlay={() => setVideoPlaying(true)}
+                  onPlay={() => {
+                    setVideoPlaying(true);
+                    if (document.visibilityState === "visible") {
+                      resumeHlsLoading();
+                    }
+                  }}
                   onPlaying={() => {
                     setVideoPlaying(true);
                     setHlsError("");
@@ -1626,11 +1673,13 @@ export function DvrTimeline({
                   onPause={() => {
                     setVideoPlaying(false);
                     clearHealthyTimer();
+                    pauseHlsLoading();
                   }}
                   onEnded={() => {
                     setVideoPlaying(false);
                     videoStalledRef.current = true;
                     clearHealthyTimer();
+                    pauseHlsLoading();
                   }}
                   onStalled={() => {
                     videoStalledRef.current = true;

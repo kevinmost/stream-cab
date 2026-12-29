@@ -79,6 +79,7 @@ function CabLivePanel({
 
   const mountedRef = useRef(true);
   const timelineReqSeqRef = useRef(0);
+  const timelineETagRef = useRef("");
   const lastTimelineCabStateRef = useRef<{
     online: boolean;
     recordingActive: boolean;
@@ -87,6 +88,10 @@ function CabLivePanel({
     online: boolean;
     recordingActive: boolean;
   } | null>(null);
+
+  useEffect(() => {
+    timelineETagRef.current = "";
+  }, [cabID]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -101,8 +106,14 @@ function CabLivePanel({
       const reqID = ++timelineReqSeqRef.current;
       if (!silent) setLoadingTimeline(true);
       try {
-        const data = await api.getTimeline(cabID);
+        const result = await api.getTimelineIfChanged(
+          cabID,
+          silent ? timelineETagRef.current || undefined : undefined,
+        );
         if (!mountedRef.current || reqID !== timelineReqSeqRef.current) return;
+        if (!result.modified) return;
+        timelineETagRef.current = result.etag;
+        const data = result.data;
         setChunks(data.chunks || []);
         setHlsGenerations(data.hls_generations || []);
         setHlsPlaylistURL(data.hls_playlist_url || "");
@@ -129,7 +140,7 @@ function CabLivePanel({
     [api, cabID, onAlert, onCabsUpdated],
   );
 
-  // Fetch timeline on open and poll silently every 15s while visible.
+  // Fetch timeline on open, poll silently every 15s while visible, and refresh on returning to the tab.
   useEffect(() => {
     void loadTimeline();
     const timer = window.setInterval(() => {
@@ -137,7 +148,16 @@ function CabLivePanel({
         void loadTimeline({ silent: true });
       }
     }, TIMELINE_POLL_INTERVAL_MS);
-    return () => window.clearInterval(timer);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void loadTimeline({ silent: true });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [loadTimeline]);
 
   // Refresh timeline immediately when the cab flips online or resumes recording.

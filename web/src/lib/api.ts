@@ -195,6 +195,24 @@ export function createArcadeAPI(slug: string) {
       );
     },
 
+    async getTimelineIfChanged(
+      cabID: string,
+      etag?: string,
+    ): Promise<{ modified: true; data: CabTimelineResponse; etag: string } | { modified: false }> {
+      const resp = await transport(`${base}/cabs/${encodeURIComponent(cabID)}/dvr/timeline`, {
+        credentials: "same-origin",
+        headers: etag ? { "If-None-Match": etag } : undefined,
+      });
+      if (resp.status === 304) {
+        return { modified: false };
+      }
+      if (!resp.ok) {
+        throw await readError(resp, `Request failed (HTTP ${resp.status})`);
+      }
+      const data = (await resp.json()) as CabTimelineResponse;
+      return { modified: true, data, etag: resp.headers.get("ETag") ?? "" };
+    },
+
     splitDVR(cabID: string): Promise<{ command: CommandStatus }> {
       return fetchJSON<{ command: CommandStatus }>(
         `${base}/cabs/${encodeURIComponent(cabID)}/dvr/split`,
