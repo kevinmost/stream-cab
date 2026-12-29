@@ -414,6 +414,17 @@ func (t *AnnotationTracker) Snapshot() []cloudstore.DVRAnnotation {
 	return out
 }
 
+// LatestSongSummary returns metadata for the most recently recorded song, if any.
+func (t *AnnotationTracker) LatestSongSummary() (startTime, endTime time.Time, hasScore bool, outcome string, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.songs) == 0 {
+		return time.Time{}, time.Time{}, false, "", false
+	}
+	last := t.songs[len(t.songs)-1]
+	return last.StartTime, last.EndTime, !last.ResultAt.IsZero(), last.Outcome, true
+}
+
 // SnapshotSongs returns a copy of all tracked per-song Stage Result spans.
 func (t *AnnotationTracker) SnapshotSongs() []cloudstore.DVRSongAnnotation {
 	t.mu.Lock()

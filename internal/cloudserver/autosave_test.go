@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/auth"
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/tunnel"
 )
 
 type autoSaveTestEnv struct {
@@ -119,6 +121,11 @@ func newAutoSaveTestEnv(t *testing.T) *autoSaveTestEnv {
 
 func (e *autoSaveTestEnv) postTimeline(t *testing.T, chunks []cloudstore.DVRChunkMeta, anns []cloudstore.DVRAnnotation, songs []cloudstore.DVRSongAnnotation) {
 	t.Helper()
+	_ = e.postTimelineReply(t, chunks, anns, songs)
+}
+
+func (e *autoSaveTestEnv) postTimelineReply(t *testing.T, chunks []cloudstore.DVRChunkMeta, anns []cloudstore.DVRAnnotation, songs []cloudstore.DVRSongAnnotation) map[string]any {
+	t.Helper()
 	cin := make([]daemonChunkInput, 0, len(chunks))
 	for _, ch := range chunks {
 		sf := ch.SpriteFile
@@ -153,6 +160,9 @@ func (e *autoSaveTestEnv) postTimeline(t *testing.T, chunks []cloudstore.DVRChun
 		msg, _ := io.ReadAll(resp.Body)
 		t.Fatalf("postTimeline HTTP %d: %s", resp.StatusCode, string(msg))
 	}
+	var reply map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&reply)
+	return reply
 }
 
 func (e *autoSaveTestEnv) execProfileSQL(t *testing.T, query string, args ...any) {
@@ -300,42 +310,82 @@ func TestAutoSaveWaitForChunkRolloverSettleAndStopClamp(t *testing.T) {
 
 	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", true, now.Add(-30*time.Minute))
 
-	// 1. Song settled less than 45s ago -> skip.
-	recentSong := cloudstore.DVRSongAnnotation{
+	// 1. Unsettled incomplete song (ended 10s ago, no ResultAt) -> wait.
+	recentIncomplete := cloudstore.DVRSongAnnotation{
 		StartTime: now.Add(-2 * time.Minute),
-		EndTime:   now.Add(-20 * time.Second),
+		EndTime:   now.Add(-10 * time.Second),
 		Title:     "Too Recent",
 		Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S18", Score: 950000}},
 	}
-	env.postTimeline(t,
+	reply := env.postTimelineReply(t,
 		[]cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-10 * time.Minute), EndTime: now}},
 		nil,
-		[]cloudstore.DVRSongAnnotation{recentSong},
+		[]cloudstore.DVRSongAnnotation{recentIncomplete},
 	)
+	if reply["has_pending_work"] != false {
+		t.Fatalf("expected has_pending_work=false, got %v", reply["has_pending_work"])
+	}
 	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 0 {
 		t.Fatalf("expected unsettled song to wait, got %+v", clips)
 	}
 
-	// 2. Song settled >= 45s ago, recording active, finalized chunk ends before songEnd+5s
-	//    (even when a live-edge chunk extends past songEnd+5s) -> wait for natural rollover.
-	songStart := now.Add(-4 * time.Minute)
-	songEnd := now.Add(-2 * time.Minute)
-	chunkWait := []cloudstore.DVRChunkMeta{
-		{ID: "c2", Filename: "c2.mkv", StartTime: now.Add(-10 * time.Minute), EndTime: songEnd.Add(2 * time.Second)},
-		{ID: "live-c3", Filename: "c3.mkv", StartTime: songEnd.Add(2 * time.Second), EndTime: now, Live: true},
+	// 2. Complete passed song settled >= 3s ago and covered by a Live: true chunk -> queues immediately
+	//    with has_pending_work=true and bumps ActiveUntil.
+	liveSongStart := now.Add(-4 * time.Minute)
+	liveSongEnd := now.Add(-5 * time.Second)
+	liveChunks := []cloudstore.DVRChunkMeta{
+		{ID: "c2", Filename: "c2.mkv", StartTime: now.Add(-10 * time.Minute), EndTime: liveSongEnd.Add(-2 * time.Second)},
+		{ID: "live-c3", Filename: "c3.mkv", StartTime: liveSongEnd.Add(-2 * time.Second), EndTime: now.Add(2 * time.Second), Live: true},
 	}
-	song := cloudstore.DVRSongAnnotation{
-		StartTime: songStart,
-		EndTime:   songEnd,
-		Title:     "Waiting For Split",
+	livePassed := cloudstore.DVRSongAnnotation{
+		StartTime: liveSongStart,
+		EndTime:   liveSongEnd,
+		TailSec:   5,
+		ResultAt:  liveSongEnd.Add(-8 * time.Second),
+		Title:     "Fast Live Song",
 		Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S19", Score: 910000}},
 	}
-	env.postTimeline(t, chunkWait, nil, []cloudstore.DVRSongAnnotation{song})
-	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 0 {
-		t.Fatalf("expected song to wait for natural chunk rollover (+5s tail), got %+v", clips)
+	reply = env.postTimelineReply(t, liveChunks, nil, []cloudstore.DVRSongAnnotation{livePassed})
+	if reply["has_pending_work"] != true {
+		t.Fatalf("expected has_pending_work=true for fast live auto-save, got %v", reply["has_pending_work"])
+	}
+	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 1 || !clips[0].EndTime.Equal(liveSongEnd) {
+		t.Fatalf("expected 1 fast live-edge clip ending at %v, got %+v", liveSongEnd, clips)
+	}
+	cabAfter, _ := env.store.GetCab(ctx, env.cab.ID)
+	if !cabAfter.ActiveUntil.After(now) {
+		t.Fatalf("expected ActiveUntil bumped past %v, got %v", now, cabAfter.ActiveUntil)
 	}
 
-	// 3. When recording stops right after Stage Result, clipEnd clamps cleanly to latestChunkEnd.
+	// 3. Failed song waits 20s (not 3s) so Play Result has time to correct levels.
+	failSong := cloudstore.DVRSongAnnotation{
+		StartTime: now.Add(-8 * time.Minute),
+		EndTime:   now.Add(-10 * time.Second),
+		TailSec:   5,
+		Outcome:   cloudstore.SongOutcomeFailed,
+		Title:     "Wait For Play Result",
+		Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "D14"}},
+	}
+	env.postTimeline(t, liveChunks, nil, []cloudstore.DVRSongAnnotation{failSong})
+	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 1 {
+		t.Fatalf("expected failed song at 10s to wait for 20s settle, got %d clips", len(clips))
+	}
+
+	// 4. Song ending past latest recorded chunk waits while recording, and clamps once recording stops.
+	stopSongEnd := now.Add(-2 * time.Minute)
+	stopChunks := []cloudstore.DVRChunkMeta{
+		{ID: "c4", Filename: "c4.mkv", StartTime: now.Add(-12 * time.Minute), EndTime: stopSongEnd.Add(2 * time.Second)},
+	}
+	stopSong := cloudstore.DVRSongAnnotation{
+		StartTime: now.Add(-5 * time.Minute),
+		EndTime:   stopSongEnd,
+		Title:     "Stop Clamp Song",
+		Players:   []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S17", Score: 920000}},
+	}
+	env.postTimeline(t, stopChunks, nil, []cloudstore.DVRSongAnnotation{stopSong})
+	if clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10); len(clips) != 1 {
+		t.Fatalf("expected uncovered song to wait while recording, got %d clips", len(clips))
+	}
 	if err := env.store.UpdateCabHeartbeat(ctx, env.cab.ID, cloudstore.CabHeartbeat{
 		OBSConnected:    true,
 		RecordingActive: false,
@@ -343,13 +393,19 @@ func TestAutoSaveWaitForChunkRolloverSettleAndStopClamp(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpdateCabHeartbeat: %v", err)
 	}
-	env.postTimeline(t, chunkWait, nil, []cloudstore.DVRSongAnnotation{song})
+	env.postTimeline(t, stopChunks, nil, []cloudstore.DVRSongAnnotation{stopSong})
 	clips, _ := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10)
-	if len(clips) != 1 {
-		t.Fatalf("expected 1 clamped clip after recording stopped, got %d", len(clips))
+	if len(clips) != 2 {
+		t.Fatalf("expected 2nd clamped clip after recording stopped, got %d", len(clips))
 	}
-	if !clips[0].EndTime.Equal(songEnd.Add(2 * time.Second)) {
-		t.Fatalf("clamped EndTime = %v, want %v", clips[0].EndTime, songEnd.Add(2*time.Second))
+	var clamped cloudstore.Clip
+	for _, c := range clips {
+		if strings.Contains(c.Title, "Stop Clamp Song") {
+			clamped = c
+		}
+	}
+	if !clamped.EndTime.Equal(stopSongEnd.Add(2 * time.Second)) {
+		t.Fatalf("clamped EndTime = %v, want %v (clips=%+v)", clamped.EndTime, stopSongEnd.Add(2*time.Second), clips)
 	}
 }
 
@@ -1050,4 +1106,123 @@ func TestAutoSavePerPlayerLockDoesNotBlockOtherPlayers(t *testing.T) {
 
 	close(releaseAlice)
 	<-autoDone
+}
+
+func TestActiveAutoSaveClipServesPreviewThumbnail(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", true, now.Add(-30*time.Minute))
+	bobCl, _ := loginClient(t, env.ts.URL, "bob", "return_to=/a/club-piu")
+	env.approvePlayer(t, "sub-bob", "Bob", "", false, time.Time{})
+
+	songStart := now.Add(-3 * time.Minute)
+	autoClip := cloudstore.Clip{
+		ID:         "auto-queued-1",
+		ArcadeSlug: env.arcade.Slug,
+		CabID:      env.cab.ID,
+		CabName:    env.cab.Name,
+		UserSub:    "sub-alice",
+		Title:      "ALICE Gargoyle S21",
+		StartTime:  songStart,
+		EndTime:    songStart.Add(2 * time.Minute),
+		Status:     cloudstore.ClipStatusQueued,
+		AutoSaved:  true,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		ExpiresAt:  now.Add(time.Hour),
+	}
+	manualClip := cloudstore.Clip{
+		ID:         "manual-queued-1",
+		ArcadeSlug: env.arcade.Slug,
+		CabID:      env.cab.ID,
+		CabName:    env.cab.Name,
+		UserSub:    "sub-alice",
+		Title:      "Manual Queued",
+		StartTime:  songStart,
+		EndTime:    songStart.Add(time.Minute),
+		Status:     cloudstore.ClipStatusQueued,
+		AutoSaved:  false,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		ExpiresAt:  now.Add(time.Hour),
+	}
+	for _, cl := range []cloudstore.Clip{autoClip, manualClip} {
+		if err := env.store.CreateClip(ctx, cl); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// /me exposes ?preview=1 thumbnail URL for active auto-saved clip only.
+	resp, err := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var me struct {
+		Clips []clipView `json:"clips"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&me)
+	_ = resp.Body.Close()
+	thumbs := map[string]string{}
+	for _, cl := range me.Clips {
+		thumbs[cl.ID] = cl.ThumbnailURL
+	}
+	wantSuffix := "/api/arcades/" + env.arcade.Slug + "/clips/auto-queued-1/thumbnail?preview=1"
+	if thumbs["auto-queued-1"] != wantSuffix {
+		t.Fatalf("auto clip thumbnail_url = %q, want %q", thumbs["auto-queued-1"], wantSuffix)
+	}
+	if thumbs["manual-queued-1"] != "" {
+		t.Fatalf("manual queued clip should omit thumbnail_url, got %q", thumbs["manual-queued-1"])
+	}
+
+	// Attach a fake cab tunnel serving sprites/song-preview-<unix>.jpg.
+	spritesDir := t.TempDir()
+	previewBytes := []byte("fake-jpeg-preview")
+	previewName := fmt.Sprintf("song-preview-%d.jpg", songStart.UTC().Unix())
+	if err := os.WriteFile(filepath.Join(spritesDir, previewName), previewBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tCtx, cancelT := context.WithCancel(context.Background())
+	tc := tunnel.NewClient(tunnel.ClientConfig{
+		ServerURL: env.ts.URL,
+		Token:     env.cabToken,
+		Logger:    slog.New(slog.DiscardHandler),
+		Roots: map[string]tunnel.Root{
+			tunnel.RootSprites: {Dir: func() string { return spritesDir }},
+		},
+	})
+	go tc.Run(tCtx)
+	t.Cleanup(func() {
+		cancelT()
+		env.srv.CloseTunnels()
+	})
+	for deadline := time.Now().Add(5 * time.Second); !env.srv.tunnels.Connected(env.cab.ID); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for tunnel")
+		}
+	}
+
+	// Owner gets 200 with no-cache header.
+	thumbResp, err := env.aliceCl.Get(env.ts.URL + wantSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBytes, _ := io.ReadAll(thumbResp.Body)
+	_ = thumbResp.Body.Close()
+	if thumbResp.StatusCode != http.StatusOK || !bytes.Equal(gotBytes, previewBytes) {
+		t.Fatalf("owner preview = (%d %q), want (200 %q)", thumbResp.StatusCode, string(gotBytes), string(previewBytes))
+	}
+	if cc := thumbResp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-cache") {
+		t.Fatalf("expected no-cache on preview thumbnail, got %q", cc)
+	}
+
+	// Other user cannot read Alice's preview thumbnail.
+	bobResp, err := bobCl.Get(env.ts.URL + wantSuffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bobResp.Body.Close()
+	if bobResp.StatusCode != http.StatusNotFound && bobResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("other user preview = %d, want 404/403", bobResp.StatusCode)
+	}
 }

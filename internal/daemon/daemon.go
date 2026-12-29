@@ -55,6 +55,9 @@ const (
 	gameFrameHeight              = 1080
 	notRecordingSamplesToEndSong = 3
 	gameDetectSyncCooldown       = 15 * time.Second
+	songDetectSyncCooldown       = 2 * time.Second
+	fastSongSettleSyncOffset     = 4 * time.Second
+	slowSongSettleSyncOffset     = 21 * time.Second
 	restartCommandType           = "restart"
 	launchOBSCommandType         = "launch_obs"
 	restartOBSCommandType        = "restart_obs"
@@ -187,6 +190,13 @@ type Daemon struct {
 	hasViewers           bool
 	lastAnnotationSync   time.Time
 	annotationsDirty     bool
+	songDirty            bool
+	forceTimelineSync    bool
+	settleSyncSongStart  time.Time
+	settleSyncTimes      []time.Time
+	previewSongStart     time.Time
+	previewHasResult     bool
+	previewHasScore      bool
 	lastSplitAt          time.Time
 	wasRecording         bool
 	remote               remoteSettings
@@ -203,6 +213,7 @@ type Daemon struct {
 	extractSem           chan struct{}
 	syncTrigger          chan struct{}
 	bgWorkTrigger        chan struct{}
+	heartbeatWake        chan struct{}
 }
 
 // New constructs an outbound Cab Daemon.
@@ -291,6 +302,7 @@ func New(cfg Config, obsCtrl OBSController, dvr *media.DVRManager, uploader *you
 		extractSem:        make(chan struct{}, cfg.UploadWorkers),
 		syncTrigger:       make(chan struct{}, 1),
 		bgWorkTrigger:     make(chan struct{}, 1),
+		heartbeatWake:     make(chan struct{}, 1),
 	}
 	d.loadRemoteSettings()
 	d.refreshFFmpegStatus()
@@ -328,6 +340,14 @@ func (d *Daemon) NotifyRecordChunkClosed() {
 func (d *Daemon) triggerBGWork() {
 	select {
 	case d.bgWorkTrigger <- struct{}{}:
+	default:
+	}
+}
+
+// NotifyHeartbeat wakes the heartbeat loop immediately (for example after timeline sync queues an auto-save).
+func (d *Daemon) NotifyHeartbeat() {
+	select {
+	case d.heartbeatWake <- struct{}{}:
 	default:
 	}
 }
@@ -396,6 +416,8 @@ func (d *Daemon) Run(ctx context.Context) {
 		case <-ctx.Done():
 			t.Stop()
 			return
+		case <-d.heartbeatWake:
+			t.Stop()
 		case <-t.C:
 		}
 	}

@@ -14,12 +14,25 @@ import (
 )
 
 const (
-	autoSaveSettleDelay = 45 * time.Second
+	autoSaveFastSettleDelay = 3 * time.Second
+	autoSaveSettleDelay     = 20 * time.Second
 	// autoSaveTailBuffer pads songs from daemons that do not pad the range themselves.
 	autoSaveTailBuffer        = 5 * time.Second
 	autoSaveFallbackChunkWait = 6 * time.Minute
 	maxAutoSaveClipTitleRunes = 100
 )
+
+func isCompletePassedSong(song cloudstore.DVRSongAnnotation, players []cloudstore.DVRSongPlayer) bool {
+	if song.Outcome != cloudstore.SongOutcomeFinished || song.ResultAt.IsZero() || strings.TrimSpace(song.Title) == "" || len(players) == 0 {
+		return false
+	}
+	for _, p := range players {
+		if strings.TrimSpace(p.Chart) == "" || p.Score <= 0 {
+			return false
+		}
+	}
+	return true
+}
 
 func autoSaveClaimID(cabID, userSub string, songStart time.Time) string {
 	return crypto.HashToken(fmt.Sprintf("autosave:%s:%s:%d", cabID, userSub, songStart.UTC().Unix()))
@@ -99,6 +112,7 @@ func formatAutoSaveClipTitle(songTitle string, player cloudstore.DVRSongPlayer, 
 
 type autoSaveSongCandidate struct {
 	song      cloudstore.DVRSongAnnotation
+	players   []cloudstore.DVRSongPlayer
 	clipStart time.Time
 	clipEnd   time.Time
 }
@@ -145,28 +159,23 @@ func (s *Server) rememberAutoSaveClaim(claimID string, expiresAt, now time.Time)
 	s.autoSaveClaimed[claimID] = expiresAt
 }
 
-func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, tl cloudstore.CabTimeline, now time.Time) {
+func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, tl cloudstore.CabTimeline, now time.Time) int {
 	if cab.GameType == "" || cab.AutoSaveDisabled {
-		return
+		return 0
 	}
 	// Stamp legacy linked profiles once per process per cab even before any song is reported,
 	// so the first song that ends after launch is not lost to a later stamp.
 	needsStampPass := !s.isCabAutoSaveStamped(cab.ID)
-	if !needsStampPass && (len(tl.Songs) == 0 || len(tl.Chunks) == 0) {
-		return
+	if !needsStampPass && (len(tl.Songs) == 0 || (len(tl.Chunks) == 0 && len(tl.HLSGenerations) == 0)) {
+		return 0
 	}
 	now = now.UTC()
 
 	var (
 		earliestChunkStart time.Time
-		latestChunkEnd     time.Time
+		latestRecordedEnd  time.Time
 	)
 	for _, ch := range tl.Chunks {
-		if ch.Live {
-			// Wait for natural OBS chunk rollover rather than counting the live-edge preview
-			// chunk and triggering a forced OBS split per auto-saved song.
-			continue
-		}
 		cs := ch.StartTime.UTC()
 		if cs.IsZero() {
 			cs = ch.EndTime.UTC()
@@ -175,20 +184,42 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 		if !cs.IsZero() && (earliestChunkStart.IsZero() || cs.Before(earliestChunkStart)) {
 			earliestChunkStart = cs
 		}
-		if !ce.IsZero() && ce.After(latestChunkEnd) {
-			latestChunkEnd = ce
+		if !ce.IsZero() && ce.After(latestRecordedEnd) {
+			latestRecordedEnd = ce
+		}
+	}
+	for _, g := range tl.HLSGenerations {
+		if g.StartTime.IsZero() || len(g.DurationsMs) == 0 {
+			continue
+		}
+		var totalMs int64
+		for _, ms := range g.DurationsMs {
+			if ms > 0 {
+				totalMs += int64(ms)
+			}
+		}
+		if totalMs > 0 {
+			end := g.StartTime.UTC().Add(time.Duration(totalMs) * time.Millisecond)
+			if end.After(latestRecordedEnd) {
+				latestRecordedEnd = end
+			}
 		}
 	}
 
 	candidates := make([]autoSaveSongCandidate, 0, len(tl.Songs))
-	if !latestChunkEnd.IsZero() {
+	if !latestRecordedEnd.IsZero() {
 		for _, song := range tl.Songs {
 			if song.Outcome == cloudstore.SongOutcomeEndedEarly {
 				continue
 			}
+			players := resolveAutoSaveSongPlayers(song, tl.Annotations)
+			settle := autoSaveSettleDelay
+			if isCompletePassedSong(song, players) {
+				settle = autoSaveFastSettleDelay
+			}
 			songStart := song.StartTime
 			songEnd := song.EndTime
-			if now.Sub(songEnd) < autoSaveSettleDelay {
+			if now.Sub(songEnd) < settle {
 				continue
 			}
 			targetEnd := songEnd
@@ -196,12 +227,11 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 				targetEnd = songEnd.Add(autoSaveTailBuffer)
 			}
 			var clipEnd time.Time
-			if !latestChunkEnd.Before(targetEnd) {
+			if !latestRecordedEnd.Before(targetEnd) {
 				clipEnd = targetEnd
-			} else if (!cab.RecordingActive || now.Sub(songEnd) >= autoSaveFallbackChunkWait) && !latestChunkEnd.Before(song.SightedEnd()) {
-				clipEnd = latestChunkEnd
+			} else if (!cab.RecordingActive || now.Sub(songEnd) >= autoSaveFallbackChunkWait) && !latestRecordedEnd.Before(song.SightedEnd()) {
+				clipEnd = latestRecordedEnd
 			} else {
-				// Wait for the next natural OBS chunk rollover.
 				continue
 			}
 			clipStart := songStart
@@ -213,6 +243,7 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 			}
 			candidates = append(candidates, autoSaveSongCandidate{
 				song:      song,
+				players:   players,
 				clipStart: clipStart,
 				clipEnd:   clipEnd,
 			})
@@ -220,13 +251,13 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 	}
 
 	if len(candidates) == 0 && !needsStampPass {
-		return
+		return 0
 	}
 
 	profiles, err := s.store.ListArcadeProfiles(ctx, cab.ArcadeSlug)
 	if err != nil {
 		s.cfg.Logger.Warn("ListArcadeProfiles failed during auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "err", err)
-		return
+		return 0
 	}
 	linked := make([]cloudstore.ArcadeProfile, 0, len(profiles))
 	hasMissingStamp := false
@@ -243,17 +274,17 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 		if needsStampPass {
 			s.markCabAutoSaveStamped(cab.ID)
 		}
-		return
+		return 0
 	}
 	if len(candidates) == 0 && !hasMissingStamp {
 		s.markCabAutoSaveStamped(cab.ID)
-		return
+		return 0
 	}
 
 	arcade, err := s.store.GetArcade(ctx, cab.ArcadeSlug)
 	if err != nil {
 		s.cfg.Logger.Warn("GetArcade failed during auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "err", err)
-		return
+		return 0
 	}
 	superAdmins := s.superAdminSubs(ctx)
 	eligible := make([]cloudstore.ArcadeProfile, 0, len(linked))
@@ -286,10 +317,10 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 		s.markCabAutoSaveStamped(cab.ID)
 	}
 	if len(candidates) == 0 || len(eligible) == 0 {
-		return
+		return 0
 	}
 	if st := cabStorage(cab); st != nil && st.AutoSavePaused {
-		return // Songs that are still in the recording once there is space again get saved then.
+		return 0 // Songs that are still in the recording once there is space again get saved then.
 	}
 
 	type pendingAutoSave struct {
@@ -301,7 +332,7 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 	userOrder := make([]string, 0, len(eligible))
 
 	for _, cand := range candidates {
-		players := resolveAutoSaveSongPlayers(cand.song, tl.Annotations)
+		players := cand.players
 		if len(players) == 0 {
 			continue
 		}
@@ -339,12 +370,13 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 	}
 
 	if len(pendingByUser) == 0 {
-		return
+		return 0
 	}
 
 	loc := s.arcadeLocation(arcade)
 	prefix := s.arcadeTitlePrefix(arcade)
 	claimTTL := max(cab.ClipRetention(), minClaimLifetime)
+	created := 0
 
 	for _, userSub := range userOrder {
 		items := pendingByUser[userSub]
@@ -412,6 +444,7 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 					unclaim()
 					continue
 				}
+				created++
 				s.rememberAutoSaveClaim(item.claimID, claimExp, now)
 				if replaced != nil {
 					if err := s.deleteClip(ctx, *replaced); err != nil {
@@ -422,4 +455,10 @@ func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, t
 			}
 		}()
 	}
+	if created > 0 {
+		if err := s.store.TouchCabActivity(ctx, cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+			s.cfg.Logger.Warn("TouchCabActivity failed after auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "err", err)
+		}
+	}
+	return created
 }

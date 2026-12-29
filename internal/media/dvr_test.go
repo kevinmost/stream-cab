@@ -2,6 +2,9 @@ package media
 
 import (
 	"context"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -474,5 +477,49 @@ printf 'ok' > "$out"
 	}
 	if res.SizeBytes != 2 {
 		t.Fatalf("unexpected clip size: %d", res.SizeBytes)
+	}
+}
+
+func TestSaveSongPreviewDownscalesAndOverwritesAtomically(t *testing.T) {
+	spritesDir := filepath.Join(t.TempDir(), "sprites")
+	mgr := NewDVRManager("", 6*time.Hour, "", spritesDir, "", "", "", "", nil)
+	start := time.Date(2026, 12, 29, 21, 0, 5, 0, time.UTC)
+
+	makeImg := func(c color.RGBA) image.Image {
+		img := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+		for y := 0; y < 1080; y++ {
+			for x := 0; x < 1920; x++ {
+				img.SetRGBA(x, y, c)
+			}
+		}
+		return img
+	}
+
+	outPath, err := mgr.SaveSongPreview(start, makeImg(color.RGBA{R: 200, G: 40, B: 40, A: 255}))
+	if err != nil {
+		t.Fatalf("SaveSongPreview first: %v", err)
+	}
+	wantName := SongPreviewFilename(start)
+	if filepath.Base(outPath) != wantName {
+		t.Fatalf("got filename %q, want %q", filepath.Base(outPath), wantName)
+	}
+	f, err := os.Open(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := jpeg.DecodeConfig(f)
+	_ = f.Close()
+	if err != nil {
+		t.Fatalf("decode jpeg config: %v", err)
+	}
+	if cfg.Width != 640 || cfg.Height != 360 {
+		t.Fatalf("got %dx%d, want 640x360", cfg.Width, cfg.Height)
+	}
+	// Overwrite atomically with a new image and ensure no .tmp lingers.
+	if _, err := mgr.SaveSongPreview(start, makeImg(color.RGBA{R: 20, G: 180, B: 80, A: 255})); err != nil {
+		t.Fatalf("SaveSongPreview overwrite: %v", err)
+	}
+	if _, err := os.Stat(outPath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("expected no lingering .tmp file, err=%v", err)
 	}
 }

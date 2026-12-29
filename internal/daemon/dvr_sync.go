@@ -186,15 +186,95 @@ func (d *Daemon) gameDetectionLoop(ctx context.Context) {
 
 func (d *Daemon) flushAnnotationsIfDue(now time.Time) {
 	d.mu.Lock()
-	shouldSync := d.annotationsDirty && (d.lastAnnotationSync.IsZero() || now.Sub(d.lastAnnotationSync) >= gameDetectSyncCooldown)
+	dueSettle := false
+	if len(d.settleSyncTimes) > 0 {
+		remaining := d.settleSyncTimes[:0]
+		for _, ts := range d.settleSyncTimes {
+			if !now.Before(ts) {
+				dueSettle = true
+				continue
+			}
+			remaining = append(remaining, ts)
+		}
+		if len(remaining) == 0 {
+			d.settleSyncTimes = nil
+		} else {
+			d.settleSyncTimes = append([]time.Time(nil), remaining...)
+		}
+		if dueSettle {
+			d.forceTimelineSync = true
+		}
+	}
+	cooldown := gameDetectSyncCooldown
+	if d.songDirty {
+		cooldown = songDetectSyncCooldown
+	}
+	shouldSync := dueSettle || (d.annotationsDirty && (d.lastAnnotationSync.IsZero() || now.Sub(d.lastAnnotationSync) >= cooldown))
 	if shouldSync {
 		d.annotationsDirty = false
+		d.songDirty = false
 		d.lastAnnotationSync = now
 	}
 	d.mu.Unlock()
 	if shouldSync {
 		d.NotifyDVRChanged()
 	}
+}
+
+func (d *Daemon) markSongActivity(now time.Time) {
+	start, end, _, outcome, ok := d.annotations.LatestSongSummary()
+	d.mu.Lock()
+	d.annotationsDirty = true
+	d.songDirty = true
+	if ok && outcome != cloudstore.SongOutcomeEndedEarly && now.Sub(end) < 60*time.Second {
+		if !start.Equal(d.settleSyncSongStart) {
+			d.settleSyncSongStart = start
+			d.settleSyncTimes = []time.Time{
+				end.Add(fastSongSettleSyncOffset),
+				end.Add(slowSongSettleSyncOffset),
+			}
+		} else if len(d.settleSyncTimes) > 0 {
+			fast := end.Add(fastSongSettleSyncOffset)
+			slow := end.Add(slowSongSettleSyncOffset)
+			next := make([]time.Time, 0, 2)
+			for _, ts := range []time.Time{fast, slow} {
+				if ts.After(now) {
+					next = append(next, ts)
+				}
+			}
+			d.settleSyncTimes = next
+		}
+	}
+	d.mu.Unlock()
+}
+
+func (d *Daemon) maybeSaveSongPreview(screen gamedetect.Screen, frame image.Image) {
+	if d.dvr == nil || d.annotations == nil || frame == nil {
+		return
+	}
+	start, _, hasScore, outcome, ok := d.annotations.LatestSongSummary()
+	if !ok || start.IsZero() || outcome == cloudstore.SongOutcomeEndedEarly {
+		return
+	}
+	isResult := screen == gamedetect.ScreenResult
+	d.mu.Lock()
+	newSong := !start.Equal(d.previewSongStart)
+	upgradeToResult := isResult && !d.previewHasResult
+	upgradeToScore := isResult && hasScore && !d.previewHasScore
+	if !newSong && !upgradeToResult && !upgradeToScore {
+		d.mu.Unlock()
+		return
+	}
+	d.previewSongStart = start
+	d.previewHasResult = isResult || (!newSong && d.previewHasResult)
+	d.previewHasScore = (isResult && hasScore) || (!newSong && d.previewHasScore)
+	d.mu.Unlock()
+
+	d.gameReads.Go(func() {
+		if _, err := d.dvr.SaveSongPreview(start, frame); err != nil {
+			d.logger.Debug("Failed to save Stage Result preview still", "song_start", start, "err", err)
+		}
+	})
 }
 
 func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
@@ -252,14 +332,22 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 	}
 	screen := det.Screen(frame)
 	if d.annotations.RecordScreen(now, screen) {
-		d.markAnnotationsDirty()
+		if screen == gamedetect.ScreenResult || screen == gamedetect.ScreenFail {
+			d.markSongActivity(now)
+		} else {
+			d.markAnnotationsDirty()
+		}
+	}
+
+	if full && (screen == gamedetect.ScreenResult || screen == gamedetect.ScreenFail) {
+		d.maybeSaveSongPreview(screen, frame)
 	}
 
 	if screen == gamedetect.ScreenStage {
 		d.annotations.RecordStageLayout(det.IsDoubles(frame))
 	}
 	if screen == gamedetect.ScreenPlayResult && full && d.annotations.RecordPlayResult(now, det.ReadPlayResult(frame)) {
-		d.markAnnotationsDirty()
+		d.markSongActivity(now)
 	}
 
 	if screen == gamedetect.ScreenSongSelect && full {
@@ -306,7 +394,11 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 			return
 		}
 		if d.annotations.RecordFrame(now, res) {
-			d.markAnnotationsDirty()
+			if screen == gamedetect.ScreenResult || screen == gamedetect.ScreenPlayResult {
+				d.markSongActivity(now)
+			} else {
+				d.markAnnotationsDirty()
+			}
 		}
 	})
 }
@@ -1000,9 +1092,10 @@ func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayl
 		backstop = defaultTimelineResendBackstop
 	}
 	d.mu.Lock()
+	force := d.forceTimelineSync
 	unchanged := !d.lastTimelineSentAt.IsZero() && sum == d.lastTimelineHash && time.Since(d.lastTimelineSentAt) < backstop
 	d.mu.Unlock()
-	if unchanged {
+	if unchanged && !force {
 		return nil
 	}
 	var gzBuf bytes.Buffer
@@ -1034,10 +1127,18 @@ func (d *Daemon) postDVRTimeline(ctx context.Context, chunks []timelineChunkPayl
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("timeline HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
+	var reply struct {
+		HasPendingWork bool `json:"has_pending_work"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&reply)
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	d.mu.Lock()
 	d.lastTimelineHash = sum
 	d.lastTimelineSentAt = time.Now()
+	d.forceTimelineSync = false
 	d.mu.Unlock()
+	if reply.HasPendingWork {
+		d.NotifyHeartbeat()
+	}
 	return nil
 }

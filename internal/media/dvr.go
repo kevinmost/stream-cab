@@ -709,6 +709,7 @@ func (m *DVRManager) PruneCaches(maxClipAge time.Duration) {
 		lower := strings.ToLower(name)
 		return strings.HasSuffix(lower, ".jpg") ||
 			strings.HasSuffix(lower, ".jpg.json") ||
+			strings.HasSuffix(lower, ".tmp") ||
 			strings.HasSuffix(lower, ".wave") ||
 			strings.HasSuffix(lower, ".pack") ||
 			strings.HasSuffix(lower, ".pack.json")

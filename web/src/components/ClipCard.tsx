@@ -31,9 +31,8 @@ export interface ClipCardProps {
 function activeClipStatusLabel(clip: ClipItem): string {
   switch (clip.status) {
     case "queued":
-      return "Queued";
     case "extracting":
-      return clip.status_detail || "Extracting…";
+      return "Processing…";
     case "uploading": {
       if (clip.size_bytes > 0) {
         const pct = Math.min(99, Math.round((clip.bytes_uploaded / clip.size_bytes) * 100));
@@ -42,7 +41,7 @@ function activeClipStatusLabel(clip: ClipItem): string {
       return "Uploading…";
     }
     default:
-      return clip.status_detail || "Working…";
+      return clip.status_detail || "Processing…";
   }
 }
 
@@ -202,24 +201,49 @@ export function ClipCard({
           </button>
         )
       ) : isActive ? (
-        <div className="relative flex aspect-video w-full flex-col items-center justify-center gap-3 bg-gradient-to-br from-elevated to-bg px-4 text-center">
-          <div
-            className="h-7 w-7 animate-spin rounded-full border-2 border-border-strong border-t-accent"
-            aria-hidden="true"
-          />
-          <span className="text-xs font-medium text-muted">{activeClipStatusLabel(clip)}</span>
-          <div className="w-2/3 max-w-52 overflow-hidden rounded-full bg-bg/80">
-            {clip.status === "uploading" && clip.size_bytes > 0 ? (
-              <div
-                className="h-1.5 rounded-full bg-accent transition-all duration-300"
-                style={{ width: `${clipPct}%` }}
+        <div className="relative flex aspect-video w-full flex-col items-center justify-center overflow-hidden bg-gradient-to-br from-elevated to-bg px-4 text-center">
+          {hasThumb ? (
+            <>
+              <img
+                src={clip.thumbnail_url}
+                alt=""
+                loading="lazy"
+                decoding="async"
+                onError={() => setThumbFailed(true)}
+                className="absolute inset-0 h-full w-full object-cover brightness-75"
               />
-            ) : (
-              <div className="h-1.5 w-2/5 animate-pulse rounded-full bg-accent/80" />
-            )}
+              <div className="pointer-events-none absolute inset-0 bg-black/40" aria-hidden="true" />
+            </>
+          ) : null}
+          <div
+            className={`relative z-10 flex flex-col items-center gap-2.5 ${
+              hasThumb
+                ? "rounded-xl bg-black/60 px-4 py-2.5 shadow-lg backdrop-blur-xs"
+                : "w-full gap-3"
+            }`}
+          >
+            <div
+              className="h-7 w-7 animate-spin rounded-full border-2 border-white/30 border-t-accent"
+              aria-hidden="true"
+            />
+            <span className={`text-xs font-medium ${hasThumb ? "text-white" : "text-muted"}`}>
+              {activeClipStatusLabel(clip)}
+            </span>
+            {!hasThumb || (clip.status === "uploading" && clip.size_bytes > 0) ? (
+              <div className="w-2/3 max-w-52 overflow-hidden rounded-full bg-bg/80">
+                {clip.status === "uploading" && clip.size_bytes > 0 ? (
+                  <div
+                    className="h-1.5 rounded-full bg-accent transition-all duration-300"
+                    style={{ width: `${clipPct}%` }}
+                  />
+                ) : (
+                  <div className="h-1.5 w-2/5 animate-pulse rounded-full bg-accent/80" />
+                )}
+              </div>
+            ) : null}
           </div>
           {durationLabel ? (
-            <span className="pointer-events-none absolute right-2.5 bottom-2.5 rounded-md bg-black/60 px-1.5 py-0.5 font-mono text-xs font-medium text-muted">
+            <span className="pointer-events-none absolute right-2.5 bottom-2.5 z-10 rounded-md bg-black/60 px-1.5 py-0.5 font-mono text-xs font-medium text-white/90">
               {durationLabel}
             </span>
           ) : null}

@@ -216,7 +216,7 @@ describe("the demo arcade", () => {
   it("saves the visitor's songs, and a deleted clip stays deleted", async () => {
     const { api } = visit("player", memoryStorage());
     const mine = footage.feeds["1"].songs.filter(
-      (s) => s.outcome !== "ended_early" && now - Date.parse(s.end_time) >= 45_000,
+      (s) => s.outcome !== "ended_early" && now - Date.parse(s.end_time) >= 20_000,
     );
     const first = (await api.getMe()).clips!;
     expect(first).toHaveLength(mine.length);

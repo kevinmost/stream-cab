@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
+	"github.com/kevinmost/stream-cab/internal/gamedetect"
 	"github.com/kevinmost/stream-cab/internal/media"
 	"github.com/kevinmost/stream-cab/internal/obs"
 	"github.com/kevinmost/stream-cab/internal/youtube"
@@ -2737,5 +2739,95 @@ func TestNotifyRecordChunkClosedResetsSplitTimerAndClearsError(t *testing.T) {
 	defer d.mu.Unlock()
 	if d.splitSupported || d.recordingError != splitUnsupportedErrMsg || !d.lastSplitAt.Equal(old) {
 		t.Fatalf("expected NotifyRecordChunkClosed when stopped to leave split state alone, got splitSupported=%v err=%q lastSplitAt=%v", d.splitSupported, d.recordingError, d.lastSplitAt)
+	}
+}
+
+func TestSongPreviewSavedAndUpgradedOnScoreAndWakesHeartbeat(t *testing.T) {
+	dvr, _, _, spritesDir := newTestDVR(t, "")
+	var timelineCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/daemon/v1/dvr/timeline" {
+			http.NotFound(w, r)
+			return
+		}
+		timelineCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "has_pending_work": true})
+	}))
+	defer srv.Close()
+
+	d := New(Config{
+		ServerURL:  srv.URL,
+		CabToken:   "tok",
+		HTTPClient: srv.Client(),
+	}, nil, dvr, nil)
+
+	// Record a finished song without a score, save a ScreenResult preview, then upgrade with score.
+	t0 := time.Now().UTC().Truncate(time.Second)
+	d.annotations.RecordScreen(t0, gamedetect.ScreenStage)
+	d.annotations.RecordScreen(t0.Add(2*time.Second), gamedetect.ScreenStage)
+	d.annotations.RecordScreen(t0.Add(10*time.Second), gamedetect.ScreenStage)
+	d.annotations.RecordScreen(t0.Add(15*time.Second), gamedetect.ScreenResult)
+	start, end, _, _, ok := d.annotations.LatestSongSummary()
+	if !ok {
+		t.Fatal("expected LatestSongSummary ok=true")
+	}
+
+	img := image.NewRGBA(image.Rect(0, 0, 320, 180))
+	d.maybeSaveSongPreview(gamedetect.ScreenResult, img)
+	d.gameReads.Wait()
+	previewPath := filepath.Join(spritesDir, media.SongPreviewFilename(start))
+	info1, err := os.Stat(previewPath)
+	if err != nil || info1.Size() == 0 {
+		t.Fatalf("expected preview jpeg written at %s, err=%v", previewPath, err)
+	}
+
+	// Score arrives -> upgrades preview jpeg.
+	d.annotations.RecordFrame(t0.Add(16*time.Second), gamedetect.DetectionResult{
+		IsStageResult: true,
+		Song: &gamedetect.DetectedSongResult{
+			Title:   "Gargoyle",
+			Players: []gamedetect.DetectedSongPlayer{{Side: 1, Chart: "S21", Score: 950000}},
+		},
+	})
+	img2 := image.NewRGBA(image.Rect(0, 0, 640, 360))
+	d.maybeSaveSongPreview(gamedetect.ScreenResult, img2)
+	d.gameReads.Wait()
+	info2, err := os.Stat(previewPath)
+	if err != nil || info2.Size() == 0 {
+		t.Fatalf("expected upgraded preview jpeg at %s, err=%v", previewPath, err)
+	}
+
+	// markSongActivity uses 2s songDetectSyncCooldown and schedules settle sync wakeups.
+	d.markSongActivity(end)
+	d.mu.Lock()
+	d.lastAnnotationSync = end.Add(-3 * time.Second)
+	d.mu.Unlock()
+	d.flushAnnotationsIfDue(end)
+	select {
+	case <-d.syncTrigger:
+	default:
+		t.Fatal("expected song sync trigger after 2s cooldown")
+	}
+
+	// Settle sync forces posting even when payload hash is unchanged.
+	if err := d.postDVRTimeline(context.Background(), nil, nil, 0, 0, 1); err != nil {
+		t.Fatalf("first postDVRTimeline: %v", err)
+	}
+	select {
+	case <-d.heartbeatWake:
+	default:
+		t.Fatal("expected has_pending_work=true to wake heartbeat")
+	}
+	d.flushAnnotationsIfDue(end.Add(fastSongSettleSyncOffset + time.Second))
+	select {
+	case <-d.syncTrigger:
+	default:
+		t.Fatal("expected fast settle sync trigger")
+	}
+	if err := d.postDVRTimeline(context.Background(), nil, nil, 0, 0, 1); err != nil {
+		t.Fatalf("forced postDVRTimeline: %v", err)
+	}
+	if got := timelineCalls.Load(); got != 2 {
+		t.Fatalf("expected forced settle sync to post unchanged payload, got %d posts", got)
 	}
 }

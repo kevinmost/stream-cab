@@ -1530,11 +1530,14 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			cv := clipView{Clip: cl}
-			if cl.Status == cloudstore.ClipStatusReady {
-				base := fmt.Sprintf("/api/arcades/%s/clips/%s", url.PathEscape(arcade.Slug), url.PathEscape(cl.ID))
+			base := fmt.Sprintf("/api/arcades/%s/clips/%s", url.PathEscape(arcade.Slug), url.PathEscape(cl.ID))
+			switch {
+			case cl.Status == cloudstore.ClipStatusReady:
 				cv.VideoURL = base + "/video"
 				cv.DownloadURL = base + "/video?download=1"
 				cv.ThumbnailURL = base + "/thumbnail"
+			case cl.AutoSaved && (cl.Status == cloudstore.ClipStatusQueued || cl.Status == cloudstore.ClipStatusExtracting || cl.Status == cloudstore.ClipStatusUploading):
+				cv.ThumbnailURL = base + "/thumbnail?preview=1"
 			}
 			clips = append(clips, cv)
 		}
@@ -2791,6 +2794,10 @@ func (s *Server) approvedAccessError(ctx context.Context, arcade cloudstore.Arca
 }
 
 func (s *Server) authorizeClipRead(w http.ResponseWriter, r *http.Request) (cloudstore.Clip, bool) {
+	return s.authorizeClipAccess(w, r, false)
+}
+
+func (s *Server) authorizeClipAccess(w http.ResponseWriter, r *http.Request, allowActive bool) (cloudstore.Clip, bool) {
 	arcade, ok := s.loadArcade(w, r)
 	if !ok {
 		return cloudstore.Clip{}, false
@@ -2802,7 +2809,9 @@ func (s *Server) authorizeClipRead(w http.ResponseWriter, r *http.Request) (clou
 	}
 	clip, err := s.store.GetClip(r.Context(), r.PathValue("clipId"))
 	now := time.Now().UTC()
-	if err != nil || clip.UserSub != u.GoogleSub || clip.ArcadeSlug != arcade.Slug || clip.Status != cloudstore.ClipStatusReady || !now.Before(clip.ExpiresAt) || !isValidSegmentID(clip.ID) {
+	statusOK := clip.Status == cloudstore.ClipStatusReady ||
+		(allowActive && (clip.Status == cloudstore.ClipStatusQueued || clip.Status == cloudstore.ClipStatusExtracting || clip.Status == cloudstore.ClipStatusUploading))
+	if err != nil || clip.UserSub != u.GoogleSub || clip.ArcadeSlug != arcade.Slug || !statusOK || !now.Before(clip.ExpiresAt) || !isValidSegmentID(clip.ID) {
 		http.NotFound(w, r)
 		return cloudstore.Clip{}, false
 	}
@@ -2829,11 +2838,20 @@ func (s *Server) handleClipVideo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClipThumbnail(w http.ResponseWriter, r *http.Request) {
-	clip, ok := s.authorizeClipRead(w, r)
+	clip, ok := s.authorizeClipAccess(w, r, true)
 	if !ok {
 		return
 	}
-	s.serveCabFileCached(w, r, clip.CabID, tunnel.RootClips, clip.ID+".jpg", "", "image/jpeg", "private, max-age=86400", "")
+	if clip.Status == cloudstore.ClipStatusReady {
+		s.serveCabFileCached(w, r, clip.CabID, tunnel.RootClips, clip.ID+".jpg", "", "image/jpeg", "private, max-age=86400", "")
+		return
+	}
+	if !clip.AutoSaved {
+		http.NotFound(w, r)
+		return
+	}
+	previewName := fmt.Sprintf("song-preview-%d.jpg", clip.StartTime.UTC().Unix())
+	s.serveCabFileDirect(w, r, clip.CabID, tunnel.RootSprites, previewName, "image/jpeg", "private, no-cache", "")
 }
 
 func (s *Server) handleDeleteClip(w http.ResponseWriter, r *http.Request) {

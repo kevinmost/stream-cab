@@ -446,8 +446,8 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 		return
 	}
 	s.invalidateCabTimelineCache(cab.ID)
-	s.processAutoSaveSongs(r.Context(), cab, tl, tl.UpdatedAt)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(chunks)})
+	created := s.processAutoSaveSongs(r.Context(), cab, tl, tl.UpdatedAt)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(chunks), "has_pending_work": created > 0})
 }
 
 // capHLSGenerations keeps the newest maxSegs segments across gens, returning the trimmed slice
