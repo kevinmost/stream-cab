@@ -118,6 +118,7 @@ type fsJobDoc struct {
 	Archived       bool      `firestore:"archived,omitempty"`
 	CreatedAt      time.Time `firestore:"created_at"`
 	UpdatedAt      time.Time `firestore:"updated_at"`
+	ExpiresAt      time.Time `firestore:"expires_at"`
 }
 
 type fsCommandDoc struct {
@@ -1470,7 +1471,7 @@ func (s *FirestoreStore) PurgeExpired(ctx context.Context, now time.Time) (int64
 	cutoff := now.UTC()
 	minTS := time.Unix(1, 0).UTC()
 	var total int64
-	for _, coll := range []string{"sessions", "auto_save_claims", "clips", "commands", "invite_codes"} {
+	for _, coll := range []string{"sessions", "auto_save_claims", "clips", "commands", "invite_codes", "jobs"} {
 		it := s.client.Collection(coll).
 			Where("expires_at", ">", minTS).
 			Where("expires_at", "<", cutoff).
@@ -1490,6 +1491,12 @@ func (s *FirestoreStore) PurgeExpired(ctx context.Context, now time.Time) (int64
 					continue
 				}
 			}
+			if coll == "jobs" {
+				st, _ := snap.Data()["status"].(string)
+				if st != string(JobStatusDone) && st != string(JobStatusFailed) {
+					continue
+				}
+			}
 			if _, err := snap.Ref.Delete(ctx); err != nil && !isNotFoundErr(err) {
 				it.Stop()
 				return total, err
@@ -1498,6 +1505,37 @@ func (s *FirestoreStore) PurgeExpired(ctx context.Context, now time.Time) (int64
 		}
 		it.Stop()
 	}
+
+	legacyCutoff := cutoff.Add(-JobRetention)
+	it := s.client.Collection("jobs").
+		Where("updated_at", "<", legacyCutoff).
+		Limit(200).
+		Documents(ctx)
+	for {
+		snap, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			it.Stop()
+			return total, err
+		}
+		data := snap.Data()
+		st, _ := data["status"].(string)
+		if st != string(JobStatusDone) && st != string(JobStatusFailed) {
+			continue
+		}
+		if exp, ok := data["expires_at"].(time.Time); ok && exp.After(minTS) {
+			continue
+		}
+		if _, err := snap.Ref.Delete(ctx); err != nil && !isNotFoundErr(err) {
+			it.Stop()
+			return total, err
+		}
+		total++
+	}
+	it.Stop()
+
 	return total, nil
 }
 
@@ -1849,7 +1887,9 @@ func (s *FirestoreStore) CreateJob(ctx context.Context, j Job) error {
 	if j.CreatedAt.IsZero() {
 		j.CreatedAt = now
 	}
-	j.UpdatedAt = now
+	if j.UpdatedAt.IsZero() {
+		j.UpdatedAt = now
+	}
 	_, err := s.client.Collection("jobs").Doc(j.ID).Set(ctx, toFSJob(j))
 	return err
 }
@@ -2098,6 +2138,10 @@ func fromFSClip(d fsClipDoc) Clip {
 }
 
 func toFSJob(j Job) fsJobDoc {
+	var exp time.Time
+	if !j.ExpiresAt.IsZero() {
+		exp = j.ExpiresAt.UTC()
+	}
 	return fsJobDoc{
 		ID:             j.ID,
 		ArcadeSlug:     j.ArcadeSlug,
@@ -2118,10 +2162,15 @@ func toFSJob(j Job) fsJobDoc {
 		Archived:       j.Archived,
 		CreatedAt:      j.CreatedAt.UTC(),
 		UpdatedAt:      j.UpdatedAt.UTC(),
+		ExpiresAt:      exp,
 	}
 }
 
 func fromFSJob(d fsJobDoc) Job {
+	var exp time.Time
+	if !d.ExpiresAt.IsZero() {
+		exp = d.ExpiresAt.UTC()
+	}
 	j := Job{
 		ID:             d.ID,
 		ArcadeSlug:     d.ArcadeSlug,
@@ -2141,6 +2190,7 @@ func fromFSJob(d fsJobDoc) Job {
 		Archived:       d.Archived,
 		CreatedAt:      d.CreatedAt.UTC(),
 		UpdatedAt:      d.UpdatedAt.UTC(),
+		ExpiresAt:      exp,
 	}
 	j.CanRetry = j.Status == JobStatusFailed
 	return j

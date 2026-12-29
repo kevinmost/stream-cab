@@ -741,4 +741,23 @@ func TestCachedStoreNegativeArcadeCacheAndRequeueThrottle(t *testing.T) {
 	if spy.requeueStaleExtractingClips != 2 {
 		t.Fatalf("expected 2 inner requeue calls after 6m, got %d", spy.requeueStaleExtractingClips)
 	}
+
+	// PurgeExpired clears cached ListJobsByUserAndArcade entries when n > 0.
+	if err := cs.CreateJob(ctx, Job{
+		ID: "job-exp", ArcadeSlug: "nope", CabID: "cab-1", ClipID: "c1", UserSub: "u1",
+		Status: JobStatusDone, CreatedAt: t1.Add(-40 * 24 * time.Hour), UpdatedAt: t1.Add(-31 * 24 * time.Hour),
+		ExpiresAt: t1.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := cs.ListJobsByUserAndArcade(ctx, "u1", "nope", 10); err != nil || len(list) != 1 {
+		t.Fatalf("warm jobs cache = (%d, %v), want 1", len(list), err)
+	}
+	purged, err := cs.PurgeExpired(ctx, t1)
+	if err != nil || purged != 1 {
+		t.Fatalf("PurgeExpired = (%d, %v), want (1, nil)", purged, err)
+	}
+	if list, err := cs.ListJobsByUserAndArcade(ctx, "u1", "nope", 10); err != nil || len(list) != 0 {
+		t.Fatalf("jobs cache after PurgeExpired = (%d, %v), want 0", len(list), err)
+	}
 }

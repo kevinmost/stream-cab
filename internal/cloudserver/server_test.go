@@ -3076,3 +3076,135 @@ func TestPhase6CSRFHeartbeatSanitizeReconcileAndRateLimits(t *testing.T) {
 		t.Fatal("expected 429 after repeated bad daemon tokens")
 	}
 }
+
+func TestJobRetentionExpiryAndFiltering(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	env.approvePlayer(t, "sub-alice", "Alice", "", false, time.Time{})
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved})
+	if err := env.store.UpdateArcadeProfileYouTubeTokens(ctx, env.arcade.Slug, "sub-alice", "yt-acc", "yt-ref", now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	postDaemon := func(path, body string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, env.ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+env.cabToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	postAlice := func(path, body string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, env.ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := env.aliceCl.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Daemon complete and fail set ExpiresAt ~30 days out; retry clears ExpiresAt.
+	for _, j := range []cloudstore.Job{
+		{ID: "job-done", ArcadeSlug: env.arcade.Slug, CabID: env.cab.ID, ClipID: "c1", UserSub: "sub-alice", Title: "Done", Status: cloudstore.JobStatusUploading, CreatedAt: now},
+		{ID: "job-fail", ArcadeSlug: env.arcade.Slug, CabID: env.cab.ID, ClipID: "c2", UserSub: "sub-alice", Title: "Fail", Status: cloudstore.JobStatusUploading, CreatedAt: now},
+		{ID: "job-legacy-done", ArcadeSlug: env.arcade.Slug, CabID: env.cab.ID, ClipID: "c3", UserSub: "sub-alice", Title: "Legacy", Status: cloudstore.JobStatusDone, CreatedAt: now.Add(-12 * 24 * time.Hour), UpdatedAt: now.Add(-10 * 24 * time.Hour)},
+		{ID: "job-exp-explicit", ArcadeSlug: env.arcade.Slug, CabID: env.cab.ID, ClipID: "c4", UserSub: "sub-alice", Title: "ExpExplicit", Status: cloudstore.JobStatusFailed, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-31 * 24 * time.Hour), ExpiresAt: now.Add(-time.Minute)},
+		{ID: "job-exp-legacy", ArcadeSlug: env.arcade.Slug, CabID: env.cab.ID, ClipID: "c5", UserSub: "sub-alice", Title: "ExpLegacy", Status: cloudstore.JobStatusDone, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-31 * 24 * time.Hour)},
+		{ID: "job-queued-old", ArcadeSlug: env.arcade.Slug, CabID: env.cab.ID, ClipID: "c6", UserSub: "sub-alice", Title: "QueuedOld", Status: cloudstore.JobStatusQueued, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-40 * 24 * time.Hour)},
+	} {
+		if err := env.store.CreateJob(ctx, j); err != nil {
+			t.Fatalf("CreateJob(%s): %v", j.ID, err)
+		}
+	}
+
+	if code := postDaemon("/daemon/v1/jobs/job-done/complete", `{"youtube_video_id":"vid1"}`); code != http.StatusOK {
+		t.Fatalf("complete job-done = %d, want 200", code)
+	}
+	doneJob, err := env.store.GetJob(ctx, "job-done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta := doneJob.ExpiresAt.Sub(now); delta < cloudstore.JobRetention-time.Minute || delta > cloudstore.JobRetention+time.Minute {
+		t.Fatalf("job-done ExpiresAt delta = %v, want ~%v", delta, cloudstore.JobRetention)
+	}
+
+	if code := postDaemon("/daemon/v1/jobs/job-fail/fail", `{"error_code":"network","error_message":"timeout"}`); code != http.StatusOK {
+		t.Fatalf("fail job-fail = %d, want 200", code)
+	}
+	failJob, err := env.store.GetJob(ctx, "job-fail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delta := failJob.ExpiresAt.Sub(now); delta < cloudstore.JobRetention-time.Minute || delta > cloudstore.JobRetention+time.Minute {
+		t.Fatalf("job-fail ExpiresAt delta = %v, want ~%v", delta, cloudstore.JobRetention)
+	}
+
+	if code := postAlice("/api/arcades/"+env.arcade.Slug+"/jobs/job-fail/retry", `{}`); code != http.StatusAccepted {
+		t.Fatalf("retry job-fail = %d, want 202", code)
+	}
+	retried, err := env.store.GetJob(ctx, "job-fail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retried.Status != cloudstore.JobStatusQueued || !retried.ExpiresAt.IsZero() {
+		t.Fatalf("retried job = %+v, want queued with zero ExpiresAt", retried)
+	}
+
+	// 2. Archiving a legacy done job preserves UpdatedAt + 30d instead of resetting to now + 30d.
+	if code := postAlice("/api/arcades/"+env.arcade.Slug+"/jobs/job-legacy-done/archive", `{"archived":true}`); code != http.StatusOK {
+		t.Fatalf("archive job-legacy-done = %d, want 200", code)
+	}
+	legacyArchived, err := env.store.GetJob(ctx, "job-legacy-done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLegacyExp := now.Add(20 * 24 * time.Hour)
+	if !legacyArchived.Archived || legacyArchived.ExpiresAt.Sub(wantLegacyExp).Abs() > time.Minute {
+		t.Fatalf("legacy archived job ExpiresAt = %v (archived=%v), want ~%v", legacyArchived.ExpiresAt, legacyArchived.Archived, wantLegacyExp)
+	}
+
+	// 3. /me omits expired jobs (explicit and legacy) while keeping unexpired and active jobs.
+	meResp, err := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meBody struct {
+		Jobs []cloudstore.Job `json:"jobs"`
+	}
+	_ = json.NewDecoder(meResp.Body).Decode(&meBody)
+	_ = meResp.Body.Close()
+	if meResp.StatusCode != http.StatusOK {
+		t.Fatalf("/me = %d, want 200", meResp.StatusCode)
+	}
+	gotIDs := make(map[string]bool, len(meBody.Jobs))
+	for _, j := range meBody.Jobs {
+		gotIDs[j.ID] = true
+	}
+	for _, want := range []string{"job-done", "job-fail", "job-legacy-done", "job-queued-old"} {
+		if !gotIDs[want] {
+			t.Fatalf("/me missing %s; got %v", want, gotIDs)
+		}
+	}
+	for _, hidden := range []string{"job-exp-explicit", "job-exp-legacy"} {
+		if gotIDs[hidden] {
+			t.Fatalf("/me leaked expired job %s; got %v", hidden, gotIDs)
+		}
+	}
+
+	// 4. Retry and archive return 404 on expired jobs.
+	if code := postAlice("/api/arcades/"+env.arcade.Slug+"/jobs/job-exp-explicit/retry", `{}`); code != http.StatusNotFound {
+		t.Fatalf("retry expired job = %d, want 404", code)
+	}
+	if code := postAlice("/api/arcades/"+env.arcade.Slug+"/jobs/job-exp-legacy/archive", `{"archived":true}`); code != http.StatusNotFound {
+		t.Fatalf("archive expired legacy job = %d, want 404", code)
+	}
+}

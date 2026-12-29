@@ -885,6 +885,8 @@ func (c *CachedStore) PurgeExpired(ctx context.Context, now time.Time) (int64, e
 		c.clipsGen++
 		clear(c.pendingClips)
 		c.pendingClipsGen++
+		clear(c.jobsByUserArcade)
+		c.jobsGen++
 		clear(c.pendingCmds)
 		c.pendingCmdsGen++
 		c.mu.Unlock()

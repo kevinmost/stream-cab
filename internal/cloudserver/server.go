@@ -1551,7 +1551,13 @@ func (s *Server) handleArcadeMe(w http.ResponseWriter, r *http.Request) {
 			jobs = nil
 		}
 		if jobs != nil {
-			userJobs = jobs
+			userJobs = make([]cloudstore.Job, 0, len(jobs))
+			for _, j := range jobs {
+				if j.IsExpired(now) {
+					continue
+				}
+				userJobs = append(userJobs, j)
+			}
 		}
 	}
 
@@ -2996,7 +3002,7 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job, err := s.store.GetJob(r.Context(), r.PathValue("jobId"))
-	if err != nil || job.ArcadeSlug != arcade.Slug || job.UserSub != u.GoogleSub {
+	if err != nil || job.ArcadeSlug != arcade.Slug || job.UserSub != u.GoogleSub || job.IsExpired(time.Now().UTC()) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Upload job not found."})
 		return
 	}
@@ -3005,6 +3011,10 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
+	if job.IsExpired(now) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Upload job not found."})
+		return
+	}
 	isStaleUploading := job.Status == cloudstore.JobStatusUploading && !job.UpdatedAt.IsZero() && now.Sub(job.UpdatedAt) > staleUploadRetryAfter
 	if job.Status != cloudstore.JobStatusFailed && !isStaleUploading {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Only failed jobs or stalled uploads (inactive for over 15 minutes) can be retried."})
@@ -3028,6 +3038,7 @@ func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	job.Status = cloudstore.JobStatusQueued
+	job.ExpiresAt = time.Time{}
 	job.StatusDetail = "Queued for retry…"
 	job.BytesUploaded = 0
 	job.ErrorCode = ""
@@ -3055,7 +3066,7 @@ func (s *Server) handleSetJobArchived(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job, err := s.store.GetJob(r.Context(), r.PathValue("jobId"))
-	if err != nil || job.ArcadeSlug != arcade.Slug || job.UserSub != u.GoogleSub {
+	if err != nil || job.ArcadeSlug != arcade.Slug || job.UserSub != u.GoogleSub || job.IsExpired(time.Now().UTC()) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Upload job not found."})
 		return
 	}
@@ -3078,6 +3089,9 @@ func (s *Server) handleSetJobArchived(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job.Archived = archived
+	if job.IsTerminal() && job.ExpiresAt.IsZero() {
+		job.ExpiresAt = job.EffectiveExpiresAt()
+	}
 	if err := s.store.UpdateJob(r.Context(), job); err != nil {
 		s.cfg.Logger.Error("UpdateJob failed during archive toggle", "arcade", arcade.Slug, "job_id", job.ID, "archived", archived, "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to update upload archive state."})
@@ -3106,12 +3120,16 @@ func (s *Server) handleArchiveAllJobs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to list uploads."})
 		return
 	}
+	now := time.Now().UTC()
 	archivedCount := 0
 	for _, job := range jobs {
-		if job.Status != cloudstore.JobStatusDone || job.Archived {
+		if job.Status != cloudstore.JobStatusDone || job.Archived || job.IsExpired(now) {
 			continue
 		}
 		job.Archived = true
+		if job.ExpiresAt.IsZero() {
+			job.ExpiresAt = job.EffectiveExpiresAt()
+		}
 		if err := s.store.UpdateJob(r.Context(), job); err != nil {
 			s.cfg.Logger.Error("UpdateJob failed during archive-all", "arcade", arcade.Slug, "job_id", job.ID, "err", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to archive uploads."})

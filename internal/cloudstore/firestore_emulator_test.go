@@ -106,4 +106,31 @@ func TestFirestoreEmulatorConformance(t *testing.T) {
 		tl.Songs[0].ResultAt.Location() != time.UTC {
 		t.Fatalf("expected UTC locations on timeline timestamps, got %+v", tl)
 	}
+
+	// PurgeExpired removes expired and legacy terminal jobs while keeping live and active jobs.
+	jobCases := []Job{
+		{ID: "j-exp-" + slug, ArcadeSlug: slug, CabID: cabID, ClipID: "c1", UserSub: "u1", Status: JobStatusDone, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-31 * 24 * time.Hour), ExpiresAt: now.Add(-time.Minute)},
+		{ID: "j-live-" + slug, ArcadeSlug: slug, CabID: cabID, ClipID: "c2", UserSub: "u1", Status: JobStatusDone, CreatedAt: now.Add(-2 * 24 * time.Hour), UpdatedAt: now.Add(-2 * 24 * time.Hour), ExpiresAt: now.Add(28 * 24 * time.Hour)},
+		{ID: "j-leg-exp-" + slug, ArcadeSlug: slug, CabID: cabID, ClipID: "c3", UserSub: "u1", Status: JobStatusFailed, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-31 * 24 * time.Hour)},
+		{ID: "j-leg-live-" + slug, ArcadeSlug: slug, CabID: cabID, ClipID: "c4", UserSub: "u1", Status: JobStatusDone, CreatedAt: now.Add(-10 * 24 * time.Hour), UpdatedAt: now.Add(-10 * 24 * time.Hour)},
+		{ID: "j-active-old-" + slug, ArcadeSlug: slug, CabID: cabID, ClipID: "c5", UserSub: "u1", Status: JobStatusQueued, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-40 * 24 * time.Hour), ExpiresAt: now.Add(-time.Minute)},
+	}
+	for _, j := range jobCases {
+		if err := st.CreateJob(ctx, j); err != nil {
+			t.Fatalf("CreateJob(%s): %v", j.ID, err)
+		}
+	}
+	if _, err := st.PurgeExpired(ctx, now); err != nil {
+		t.Fatalf("PurgeExpired: %v", err)
+	}
+	for _, id := range []string{"j-exp-" + slug, "j-leg-exp-" + slug} {
+		if _, err := st.GetJob(ctx, id); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected %s purged, got %v", id, err)
+		}
+	}
+	for _, id := range []string{"j-live-" + slug, "j-leg-live-" + slug, "j-active-old-" + slug} {
+		if _, err := st.GetJob(ctx, id); err != nil {
+			t.Fatalf("expected %s kept, got %v", id, err)
+		}
+	}
 }

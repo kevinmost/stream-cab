@@ -235,8 +235,10 @@ function PrivacyPage() {
           <p>
             We keep your YouTube tokens for an arcade until you disconnect YouTube there or ask us to
             delete them. If Google reports that access was revoked or expired, we delete them the
-            next time we try to use them. We keep your account identifier and upload history,
-            including YouTube video IDs, until you ask us to delete them.
+            next time we try to use them. Completed and failed upload job records (including YouTube
+            video IDs) are deleted automatically after 30 days (videos uploaded to your YouTube
+            channel remain on YouTube). We keep your account identifier until you delete your
+            account or ask us to delete it.
           </p>
         </section>
 

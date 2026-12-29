@@ -743,6 +743,7 @@ func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.cfg.Logger.Warn("Failed to mint YouTube access token for daemon claim", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "job_id", job.ID, "err", err)
 		job.Status = cloudstore.JobStatusFailed
+		job.ExpiresAt = time.Now().UTC().Add(cloudstore.JobRetention)
 		if errors.Is(err, auth.ErrReauthRequired) || errors.Is(err, cloudstore.ErrNotFound) {
 			job.ErrorCode = "youtube_not_connected"
 			job.ErrorMessage = "Your YouTube authorization for this arcade expired or was revoked. Reconnect YouTube and tap Retry."
@@ -758,6 +759,7 @@ func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	job.Status = cloudstore.JobStatusUploading
+	job.ExpiresAt = time.Time{}
 	job.StatusDetail = "Claimed by cab daemon · uploading to YouTube…"
 	if err := s.store.UpdateJob(r.Context(), job); err != nil {
 		s.cfg.Logger.Error("UpdateJob failed during daemon claim", "cab_id", cab.ID, "job_id", job.ID, "err", err)
@@ -816,10 +818,19 @@ func (s *Server) updateDaemonJob(w http.ResponseWriter, r *http.Request, forcedS
 		return
 	}
 
+	prevStatus := job.Status
 	if forcedStatus != "" {
 		job.Status = forcedStatus
 	} else if req.Status != "" {
 		job.Status = req.Status
+	}
+	switch job.Status {
+	case cloudstore.JobStatusDone, cloudstore.JobStatusFailed:
+		if job.ExpiresAt.IsZero() || prevStatus != job.Status {
+			job.ExpiresAt = time.Now().UTC().Add(cloudstore.JobRetention)
+		}
+	case cloudstore.JobStatusQueued, cloudstore.JobStatusUploading:
+		job.ExpiresAt = time.Time{}
 	}
 	if req.StatusDetail != "" || forcedStatus == "" {
 		job.StatusDetail = req.StatusDetail

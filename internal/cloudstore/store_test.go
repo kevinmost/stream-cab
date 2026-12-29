@@ -1515,3 +1515,43 @@ func TestPlayerAccessLiveViewLevelsAndSQLiteRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLitePurgeExpiredJobs(t *testing.T) {
+	ctx := context.Background()
+	st := openTestSQLite(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	seed := []Job{
+		{ID: "done-exp", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "c1", UserSub: "u1", Status: JobStatusDone, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-31 * 24 * time.Hour), ExpiresAt: now.Add(-time.Minute)},
+		{ID: "failed-exp", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "c2", UserSub: "u1", Status: JobStatusFailed, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-31 * 24 * time.Hour), ExpiresAt: now.Add(-time.Minute)},
+		{ID: "done-live", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "c3", UserSub: "u1", Status: JobStatusDone, CreatedAt: now.Add(-2 * 24 * time.Hour), UpdatedAt: now.Add(-2 * 24 * time.Hour), ExpiresAt: now.Add(28 * 24 * time.Hour)},
+		{ID: "queued-old", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "c4", UserSub: "u1", Status: JobStatusQueued, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-40 * 24 * time.Hour), ExpiresAt: now.Add(-time.Minute)},
+		{ID: "uploading-old", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "c5", UserSub: "u1", Status: JobStatusUploading, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-40 * 24 * time.Hour)},
+		{ID: "legacy-done-exp", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "c6", UserSub: "u1", Status: JobStatusDone, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-31 * 24 * time.Hour)},
+		{ID: "legacy-failed-exp", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "c7", UserSub: "u1", Status: JobStatusFailed, CreatedAt: now.Add(-40 * 24 * time.Hour), UpdatedAt: now.Add(-31 * 24 * time.Hour)},
+		{ID: "legacy-done-live", ArcadeSlug: "arc", CabID: "cab-1", ClipID: "c8", UserSub: "u1", Status: JobStatusDone, CreatedAt: now.Add(-10 * 24 * time.Hour), UpdatedAt: now.Add(-10 * 24 * time.Hour)},
+	}
+	for _, j := range seed {
+		if err := st.CreateJob(ctx, j); err != nil {
+			t.Fatalf("CreateJob(%s): %v", j.ID, err)
+		}
+	}
+
+	n, err := st.PurgeExpired(ctx, now)
+	if err != nil {
+		t.Fatalf("PurgeExpired: %v", err)
+	}
+	if n != 4 {
+		t.Fatalf("PurgeExpired deleted %d rows, want 4", n)
+	}
+	for _, id := range []string{"done-exp", "failed-exp", "legacy-done-exp", "legacy-failed-exp"} {
+		if _, err := st.GetJob(ctx, id); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected %s purged, got err=%v", id, err)
+		}
+	}
+	for _, id := range []string{"done-live", "queued-old", "uploading-old", "legacy-done-live"} {
+		if _, err := st.GetJob(ctx, id); err != nil {
+			t.Fatalf("expected %s kept, got err=%v", id, err)
+		}
+	}
+}

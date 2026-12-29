@@ -211,7 +211,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 	error_message TEXT NOT NULL DEFAULT '',
 	archived INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
-	updated_at INTEGER NOT NULL
+	updated_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_user_arcade ON jobs(user_sub, arcade_slug, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_jobs_cab_status ON jobs(cab_id, status, created_at ASC);
@@ -269,6 +270,7 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE clips ADD COLUMN auto_saved INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE commands ADD COLUMN result_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE jobs ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`,
 	}
 	for _, stmt := range alters {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
@@ -1594,6 +1596,7 @@ func (s *SQLiteStore) PurgeExpired(ctx context.Context, now time.Time) (int64, e
 		`DELETE FROM clips WHERE expires_at > 0 AND expires_at < ?`,
 		`DELETE FROM commands WHERE expires_at > 0 AND expires_at < ?`,
 		`DELETE FROM invite_codes WHERE redeemed_by_sub = '' AND expires_at > 0 AND expires_at < ?`,
+		`DELETE FROM jobs WHERE status IN ('done', 'failed') AND expires_at > 0 AND expires_at < ?`,
 	}
 	for _, stmt := range stmts {
 		res, err := s.db.ExecContext(ctx, stmt, cutoff)
@@ -1601,6 +1604,17 @@ func (s *SQLiteStore) PurgeExpired(ctx context.Context, now time.Time) (int64, e
 			return total, err
 		}
 		n, _ := res.RowsAffected()
+		total += n
+	}
+	legacyCutoff := unixNanoOrZero(now.UTC().Add(-JobRetention))
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM jobs WHERE status IN ('done', 'failed') AND expires_at = 0 AND updated_at > 0 AND updated_at < ?`,
+		legacyCutoff,
+	)
+	if err != nil {
+		return total, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
 		total += n
 	}
 	return total, nil
@@ -1942,7 +1956,7 @@ func (s *SQLiteStore) DeleteAutoSaveClaim(ctx context.Context, claimID string) e
 
 const jobSelectCols = `id, arcade_slug, cab_id, cab_name, clip_id, user_sub, title,
 	status, status_detail, bytes_uploaded, bytes_total, duration_sec,
-	youtube_video_id, error_code, error_message, archived, created_at, updated_at`
+	youtube_video_id, error_code, error_message, archived, created_at, updated_at, expires_at`
 
 func (s *SQLiteStore) CreateJob(ctx context.Context, j Job) error {
 	now := time.Now().UTC()
@@ -1950,22 +1964,26 @@ func (s *SQLiteStore) CreateJob(ctx context.Context, j Job) error {
 	if created.IsZero() {
 		created = now
 	}
+	updated := j.UpdatedAt
+	if updated.IsZero() {
+		updated = now
+	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO jobs (`+jobSelectCols+`)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		j.ID, j.ArcadeSlug, j.CabID, j.CabName, j.ClipID, j.UserSub, j.Title,
 		string(j.Status), j.StatusDetail, j.BytesUploaded, j.BytesTotal, j.DurationSec,
-		j.YouTubeVideoID, j.ErrorCode, j.ErrorMessage, boolToInt(j.Archived), unixNanoOrZero(created), unixNanoOrZero(now))
+		j.YouTubeVideoID, j.ErrorCode, j.ErrorMessage, boolToInt(j.Archived), unixNanoOrZero(created), unixNanoOrZero(updated), unixNanoOrZero(j.ExpiresAt))
 	return err
 }
 
 func (s *SQLiteStore) UpdateJob(ctx context.Context, j Job) error {
 	res, err := s.db.ExecContext(ctx, `
 UPDATE jobs SET arcade_slug=?, status=?, status_detail=?, bytes_uploaded=?, bytes_total=?, duration_sec=?,
-                youtube_video_id=?, error_code=?, error_message=?, archived=?, updated_at=?
+                youtube_video_id=?, error_code=?, error_message=?, archived=?, updated_at=?, expires_at=?
 WHERE id=?`,
 		j.ArcadeSlug, string(j.Status), j.StatusDetail, j.BytesUploaded, j.BytesTotal, j.DurationSec,
-		j.YouTubeVideoID, j.ErrorCode, j.ErrorMessage, boolToInt(j.Archived), unixNanoOrZero(time.Now().UTC()), j.ID)
+		j.YouTubeVideoID, j.ErrorCode, j.ErrorMessage, boolToInt(j.Archived), unixNanoOrZero(time.Now().UTC()), unixNanoOrZero(j.ExpiresAt), j.ID)
 	if err != nil {
 		return err
 	}
@@ -2261,15 +2279,15 @@ func scanSQLiteClip(sc rowScanner) (Clip, error) {
 
 func scanSQLiteJob(sc rowScanner) (Job, error) {
 	var (
-		j                Job
-		status           string
-		archived         int
-		created, updated int64
+		j                         Job
+		status                    string
+		archived                  int
+		created, updated, expires int64
 	)
 	err := sc.Scan(
 		&j.ID, &j.ArcadeSlug, &j.CabID, &j.CabName, &j.ClipID, &j.UserSub, &j.Title,
 		&status, &j.StatusDetail, &j.BytesUploaded, &j.BytesTotal, &j.DurationSec,
-		&j.YouTubeVideoID, &j.ErrorCode, &j.ErrorMessage, &archived, &created, &updated,
+		&j.YouTubeVideoID, &j.ErrorCode, &j.ErrorMessage, &archived, &created, &updated, &expires,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, ErrNotFound
@@ -2281,6 +2299,7 @@ func scanSQLiteJob(sc rowScanner) (Job, error) {
 	j.Archived = archived != 0
 	j.CreatedAt = fromUnixNano(created)
 	j.UpdatedAt = fromUnixNano(updated)
+	j.ExpiresAt = fromUnixNano(expires)
 	j.CanRetry = j.Status == JobStatusFailed
 	return j, nil
 }

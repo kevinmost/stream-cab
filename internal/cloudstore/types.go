@@ -430,6 +430,9 @@ type Clip struct {
 	ExpiresAt     time.Time  `json:"expires_at" firestore:"expires_at"`
 }
 
+// JobRetention is how long finished or failed YouTube upload jobs are kept before automatic pruning.
+const JobRetention = 30 * 24 * time.Hour
+
 // JobStatus enumerates YouTube upload job lifecycle states.
 type JobStatus string
 
@@ -461,6 +464,37 @@ type Job struct {
 	CanRetry       bool      `json:"can_retry" firestore:"-"`
 	CreatedAt      time.Time `json:"created_at" firestore:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at" firestore:"updated_at"`
+	ExpiresAt      time.Time `json:"expires_at,omitzero" firestore:"expires_at"`
+}
+
+// IsTerminal reports whether the upload job has finished (done or failed).
+func (j Job) IsTerminal() bool {
+	return j.Status == JobStatusDone || j.Status == JobStatusFailed
+}
+
+// EffectiveExpiresAt returns when a terminal upload job expires (falling back to
+// UpdatedAt/CreatedAt + JobRetention for legacy jobs without ExpiresAt), or zero for active jobs.
+func (j Job) EffectiveExpiresAt() time.Time {
+	if !j.IsTerminal() {
+		return time.Time{}
+	}
+	if !j.ExpiresAt.IsZero() {
+		return j.ExpiresAt.UTC()
+	}
+	anchor := j.UpdatedAt
+	if anchor.IsZero() {
+		anchor = j.CreatedAt
+	}
+	if anchor.IsZero() {
+		return time.Time{}
+	}
+	return anchor.UTC().Add(JobRetention)
+}
+
+// IsExpired reports whether a terminal upload job is past its retention window at now.
+func (j Job) IsExpired(now time.Time) bool {
+	exp := j.EffectiveExpiresAt()
+	return !exp.IsZero() && !exp.After(now.UTC())
 }
 
 // CommandStatus enumerates remote cab command states.
