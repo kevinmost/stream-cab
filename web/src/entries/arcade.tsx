@@ -1,9 +1,8 @@
-import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { StrictMode, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AccountMenu } from "../components/AccountMenu";
 import { AccessRequests } from "../components/admin/AccessRequests";
 import type { Act } from "../components/admin/ui";
-import { AdminView } from "../components/AdminView";
 import { BrandHeader } from "../components/BrandHeader";
 import { useConfirmDialog } from "../components/ConfirmDialog";
 import { DemoBanner } from "../components/DemoBanner";
@@ -19,8 +18,13 @@ import {
   upsertByID,
   upsertRecentArcade,
 } from "../lib/hub";
+import { reloadWhenCodeIsGone } from "../lib/staleCode";
 import type { AdminPlayer, CabView, ClipItem, GameProfile, JobItem, UserProfile } from "../types";
 import "../styles.css";
+
+// Most visitors are players, who never see this view.
+const loadAdminView = () => import("../components/AdminView");
+const AdminView = lazy(() => loadAdminView().then((m) => ({ default: m.AdminView })));
 
 const FAST_POLL_INTERVAL_MS = 3_000;
 const IDLE_POLL_INTERVAL_MS = 15_000;
@@ -498,6 +502,21 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     [cfg.mode, rememberArcade, slug],
   );
 
+  // Get the code early, so that the Admin button works at once.
+  useEffect(() => {
+    if (canAccessAdmin) void loadAdminView().catch(() => {});
+  }, [canAccessAdmin]);
+  const adminView = (
+    <Suspense fallback={<p className="p-8 text-center text-sm text-muted">Loading…</p>}>
+      <AdminView
+        api={api}
+        baseUrl={cfg.base_url}
+        onArcadeUpdated={handleArcadeUpdated}
+        onChanged={handleRefreshMe}
+      />
+    </Suspense>
+  );
+
   const isAdminMode = cfg.mode === "admin";
   const isPlayerMode = cfg.mode === "player";
   const isViewingAdmin = isAdminMode || (showingAdmin && canAccessAdmin);
@@ -654,12 +673,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
         </section>
       ) : isAdminMode ? (
         canAccessAdmin ? (
-          <AdminView
-            api={api}
-            baseUrl={cfg.base_url}
-            onArcadeUpdated={handleArcadeUpdated}
-            onChanged={handleRefreshMe}
-          />
+          adminView
         ) : (
           <section className="rounded-lg border border-border bg-surface p-6">
             <h2 className="text-base font-semibold text-ink">Admin access required</h2>
@@ -680,12 +694,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
           </section>
         )
       ) : showingAdmin && canAccessAdmin ? (
-        <AdminView
-          api={api}
-          baseUrl={cfg.base_url}
-          onArcadeUpdated={handleArcadeUpdated}
-          onChanged={handleRefreshMe}
-        />
+        adminView
       ) : approved && cabs.length === 0 ? (
         <section className="rounded-lg border border-border bg-surface p-6 text-center">
           <h2 className="text-base font-semibold text-ink">No cabs yet</h2>
@@ -765,4 +774,7 @@ async function start(el: HTMLElement) {
 }
 
 const rootEl = document.getElementById("root");
-if (rootEl) void start(rootEl);
+if (rootEl) {
+  reloadWhenCodeIsGone();
+  void start(rootEl);
+}

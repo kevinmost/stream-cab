@@ -651,7 +651,7 @@ export function DvrTimeline({
       setHlsError("This browser does not support HLS video playback.");
     };
 
-    void import("hls.js")
+    void import("hls.js/light")
       .then(({ default: HlsCtor }) => {
         if (destroyed) return;
         if (!HlsCtor.isSupported()) {
