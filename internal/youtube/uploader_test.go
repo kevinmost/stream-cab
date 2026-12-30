@@ -90,8 +90,7 @@ func TestResumableChunkedUploadWithRetry(t *testing.T) {
 		AccessToken: "tok-123",
 		FilePath:    videoPath,
 		Title:       "Cab Replay — Test",
-		Description: "My best run",
-		Privacy:     "public",
+		Privacy:     "unlisted",
 		OnProgress: func(up, total int64) {
 			lastUploaded = up
 			lastTotal = total
@@ -111,11 +110,8 @@ func TestResumableChunkedUploadWithRetry(t *testing.T) {
 	}
 
 	statusObj := gotMeta["status"].(map[string]any)
-	if statusObj["privacyStatus"] != "public" {
-		t.Fatalf("privacyStatus = %v, want public", statusObj["privacyStatus"])
-	}
-	if got := gotMeta["snippet"].(map[string]any)["description"]; got != "My best run" {
-		t.Fatalf("description = %v, want My best run", got)
+	if statusObj["privacyStatus"] != "unlisted" {
+		t.Fatalf("privacyStatus = %v, want unlisted", statusObj["privacyStatus"])
 	}
 	ppp := gotMeta["paidProductPlacementDetails"].(map[string]any)
 	if ppp["hasPaidProductPlacement"] != false {

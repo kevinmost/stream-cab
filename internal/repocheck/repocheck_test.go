@@ -274,7 +274,6 @@ func TestLogsDoNotIdentifyPlayers(t *testing.T) {
 	}
 }
 
-// The checks are only useful if they still catch the mistakes they were written for.
 // The upload dialog has its own copies of what the server uses.
 func TestUploadDialogMatchesTheServer(t *testing.T) {
 	files := repoFiles(t)
@@ -295,6 +294,7 @@ func TestUploadDialogMatchesTheServer(t *testing.T) {
 	}
 }
 
+// The checks are only useful if they still catch the mistakes they were written for.
 func TestTheChecksCatchMistakes(t *testing.T) {
 	number := "80" + "31" // Split, so that this file passes its own check.
 	for _, tag := range []string{"SOMEONE#", "someone #", "NOVA#", "8BALL#", "X#", "NO-VA#", "issue#"} {

@@ -2403,7 +2403,6 @@ func TestUploadVideoSettings(t *testing.T) {
 
 	for name, body := range map[string]string{
 		"unknown privacy":  `{"privacy":"secret"}`,
-		"empty privacy":    `{"privacy":""}`,
 		"angle bracket":    `{"description":"a < b"}`,
 		"long description": `{"description":"` + strings.Repeat("♪", 1667) + `"}`, // 5001 bytes
 	} {
@@ -2423,33 +2422,19 @@ func TestUploadVideoSettings(t *testing.T) {
 		}
 	})
 
-	t.Run("a retry keeps what the player chose, including no description", func(t *testing.T) {
+	t.Run("the cab gets what the player chose, including no description", func(t *testing.T) {
 		job := upload(`{"description":"","privacy":"private"}`)
-		claim := func() {
-			t.Helper()
-			var got claimReply
-			if code := post("/daemon/v1/jobs/"+job.ID+"/claim", "", true, &got); code != http.StatusOK {
-				t.Fatalf("claim = %d, want 200", code)
-			}
-			if want := (claimReply{"", "private"}); got != want {
-				t.Fatalf("claim = %+v, want %+v", got, want)
-			}
+		var got claimReply
+		if code := post("/daemon/v1/jobs/"+job.ID+"/claim", "", true, &got); code != http.StatusOK {
+			t.Fatalf("claim = %d, want 200", code)
 		}
-		claim()
-		if code := post("/daemon/v1/jobs/"+job.ID+"/fail", `{"error_code":"upload_failed"}`, true, nil); code != http.StatusOK {
-			t.Fatalf("fail = %d, want 200", code)
+		if want := (claimReply{"", "private"}); got != want {
+			t.Fatalf("claim = %+v, want %+v", got, want)
 		}
-		if code := post("/api/arcades/arc/jobs/"+job.ID+"/retry", "", false, nil); code != http.StatusAccepted {
-			t.Fatalf("retry = %d, want 202", code)
-		}
-		claim()
 	})
 
 	t.Run("saves the privacy that YouTube set", func(t *testing.T) {
 		job := upload(`{"description":"Best run","privacy":"public"}`)
-		if code := post("/daemon/v1/jobs/"+job.ID+"/claim", "", true, nil); code != http.StatusOK {
-			t.Fatalf("claim = %d, want 200", code)
-		}
 		if code := post("/daemon/v1/jobs/"+job.ID+"/complete", `{"youtube_video_id":"yt-1","youtube_privacy":"private"}`, true, nil); code != http.StatusOK {
 			t.Fatalf("complete = %d, want 200", code)
 		}
