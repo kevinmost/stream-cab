@@ -537,6 +537,9 @@ func testCabsMembersAndTimeline(t *testing.T, st Store) {
 	if err != nil || got2.ID != "cab-2" {
 		t.Fatalf("GetCab cab-2 = (%+v, %v), want cab-2", got2, err)
 	}
+	if cabs, err := st.ListCabsByArcade(ctx, "arcade-a"); err != nil || len(cabs) != 1 || cabs[0].ID != "cab-1" {
+		t.Fatalf("ListCabsByArcade = (%+v, %v), want cab-1", cabs, err)
+	}
 
 	now := storeNow()
 	hb := CabHeartbeat{

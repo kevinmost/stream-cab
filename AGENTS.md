@@ -50,8 +50,9 @@ There are three logs:
   and `cached.go` in front of them. A new write must also update or clear the cache, or revoked access keeps working.
 - Write store tests with `onEachStore`, so that they run on both databases. `mise run test` only covers SQLite.
   After a change to `internal/cloudstore`, run `mise run test:firestore`, as CI does.
-- No query may need a composite index: do not filter on several fields, or filter on one and sort by another.
-  Store a combined field instead, like `cab_status_key`. The emulator does not warn about this.
+- No query may need a composite index: do not filter on one field and sort by another, or use `<`, `>`, or `in`
+  next to a filter on another field. Store a combined field instead, like `cab_status_key`. The store tests
+  refuse such queries, but only the ones they run, so test every new query.
 - Save records that belong together in one transaction, not as a write and a later undo.
 - Save only the fields that the request changed, so that an old page cannot undo newer changes.
 

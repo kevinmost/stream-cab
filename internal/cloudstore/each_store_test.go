@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // onEachStore runs test on an empty SQLite store and on an empty Firestore store, so that the two
@@ -23,15 +26,21 @@ var testProjects atomic.Int64
 // openTestFirestore opens an empty Firestore database on the emulator.
 func openTestFirestore(t *testing.T) *FirestoreStore {
 	t.Helper()
-	if os.Getenv("FIRESTORE_EMULATOR_HOST") == "" {
+	host := os.Getenv("FIRESTORE_EMULATOR_HOST")
+	if host == "" {
 		t.Skip("no Firestore emulator: run `mise run test:firestore`")
 	}
 	// Each project is a separate database, so a new name gives an empty one.
 	project := fmt.Sprintf("test-%d-%d", time.Now().UnixNano(), testProjects.Add(1))
-	st, err := OpenFirestore(context.Background(), project, "", testBox(t))
+	conn, err := grpc.NewClient(host, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithStreamInterceptor(refuseIndexQueries(t)))
 	if err != nil {
-		t.Fatalf("OpenFirestore: %v", err)
+		t.Fatal(err)
 	}
+	client, err := firestore.NewClient(context.Background(), project, option.WithGRPCConn(conn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &FirestoreStore{client: client, box: testBox(t)}
 	t.Cleanup(func() { _ = st.Close() })
 	return st
 }
