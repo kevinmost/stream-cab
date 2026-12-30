@@ -2,7 +2,9 @@ import { type FormEvent, useId, useState } from "react";
 import {
   DEFAULT_VIDEO_DESCRIPTION,
   PRIVACY_OPTIONS,
+  VIDEO_TITLE_MAX,
   type VideoSettings,
+  videoTitleLength,
 } from "../lib/youtube";
 import type { ClipItem, VideoPrivacy } from "../types";
 import { Field, inputClass, Notice, plainButton, primaryButton } from "./admin/ui";
@@ -20,12 +22,16 @@ export function UploadDialog({
   onClose: () => void;
 }) {
   const titleId = useId();
+  const titleCountId = useId();
   const privacyHintId = useId();
   const [title, setTitle] = useState(clip.title);
   const [description, setDescription] = useState(DEFAULT_VIDEO_DESCRIPTION);
   const [privacy, setPrivacy] = useState<VideoPrivacy>("unlisted");
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
+
+  const titleLength = videoTitleLength(title);
+  const titleTooLong = titleLength > VIDEO_TITLE_MAX;
 
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -50,15 +56,22 @@ export function UploadDialog({
           Upload to YouTube
         </h2>
 
-        <Field label="Title">
-          <input
-            type="text"
-            required
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            className={inputClass}
-          />
-        </Field>
+        <div className="space-y-1.5">
+          <Field label="Title">
+            <input
+              type="text"
+              required
+              value={title}
+              aria-invalid={titleTooLong}
+              aria-describedby={titleCountId}
+              onChange={(e) => setTitle(e.target.value)}
+              className={inputClass}
+            />
+          </Field>
+          <p id={titleCountId} className={`text-xs ${titleTooLong ? "text-danger-ink" : "text-subtle"}`}>
+            {titleLength} of {VIDEO_TITLE_MAX} characters
+          </p>
+        </div>
 
         <Field label="Description (optional)">
           <textarea
@@ -99,7 +112,7 @@ export function UploadDialog({
           <button type="button" disabled={starting} onClick={onClose} className={plainButton}>
             Cancel
           </button>
-          <button type="submit" disabled={starting} className={primaryButton}>
+          <button type="submit" disabled={starting || titleTooLong} className={primaryButton}>
             {starting ? "Starting…" : "Upload"}
           </button>
         </div>

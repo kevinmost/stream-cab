@@ -3,6 +3,14 @@ import type { JobItem, VideoPrivacy } from "../types";
 /** The same as DefaultVideoDescription in internal/cloudstore/types.go. A test compares them. */
 export const DEFAULT_VIDEO_DESCRIPTION = "Exported from Stream Cab DVR.";
 
+/** The same as maxClipTitleRunes in internal/cloudserver/server.go. A test compares them. */
+export const VIDEO_TITLE_MAX = 100;
+
+/** How long the server and YouTube take a title to be. An emoji counts once, unlike in title.length. */
+export function videoTitleLength(title: string): number {
+  return [...title.trim()].length;
+}
+
 export interface VideoSettings {
   title: string;
   description: string;
