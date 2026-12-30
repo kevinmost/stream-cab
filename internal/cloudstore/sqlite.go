@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -1799,6 +1800,13 @@ const clipSelectCols = `id, arcade_slug, cab_id, cab_name, user_sub, title,
 	status, status_detail, error_message, auto_saved, created_at, updated_at, expires_at`
 
 func (s *SQLiteStore) CreateClip(ctx context.Context, c Clip) error {
+	return insertClip(ctx, s.db, c)
+}
+
+// insertClip takes the database or a transaction.
+func insertClip(ctx context.Context, db interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, c Clip) error {
 	now := time.Now().UTC()
 	created := c.CreatedAt
 	if created.IsZero() {
@@ -1808,7 +1816,7 @@ func (s *SQLiteStore) CreateClip(ctx context.Context, c Clip) error {
 	if statusVal == "" {
 		statusVal = ClipStatusQueued
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := db.ExecContext(ctx, `
 INSERT INTO clips (`+clipSelectCols+`)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.ArcadeSlug, c.CabID, c.CabName, c.UserSub, c.Title,
@@ -1933,31 +1941,65 @@ WHERE cab_id = ? AND status = ? AND updated_at > 0 AND updated_at < ?`,
 
 // --- Auto-save claims ---
 
-func (s *SQLiteStore) RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error) {
-	claimID = strings.TrimSpace(claimID)
+func (s *SQLiteStore) ListAutoSaveClaims(ctx context.Context, claimIDs []string) (map[string]bool, error) {
+	found := map[string]bool{}
+	now := unixNanoOrZero(time.Now().UTC())
+	for ids := range slices.Chunk(claimIDs, 500) {
+		args := []any{now}
+		for _, id := range ids {
+			args = append(args, id)
+		}
+		err := func() error {
+			rows, err := s.db.QueryContext(ctx, `SELECT id FROM auto_save_claims WHERE (expires_at = 0 OR expires_at >= ?) AND id IN (?`+
+				strings.Repeat(`, ?`, len(ids)-1)+`)`, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					return err
+				}
+				found[id] = true
+			}
+			return rows.Err()
+		}()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return found, nil
+}
+
+func (s *SQLiteStore) CreateAutoSavedClip(ctx context.Context, c Clip, claimID string, claimExpiresAt time.Time) (bool, error) {
 	if claimID == "" {
 		return false, errors.New("claim id is required")
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM auto_save_claims WHERE expires_at > 0 AND expires_at < ?`, unixNanoOrZero(time.Now().UTC()))
-	res, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO auto_save_claims (id, expires_at) VALUES (?, ?)`,
-		claimID, unixNanoOrZero(expiresAt))
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
-	n, err := res.RowsAffected()
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auto_save_claims WHERE id = ? AND expires_at > 0 AND expires_at < ?`,
+		claimID, unixNanoOrZero(time.Now().UTC())); err != nil {
+		return false, err
+	}
+	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO auto_save_claims (id, expires_at) VALUES (?, ?)`,
+		claimID, unixNanoOrZero(claimExpiresAt))
 	if err != nil {
 		return false, err
 	}
-	return n > 0, nil
-}
-
-func (s *SQLiteStore) DeleteAutoSaveClaim(ctx context.Context, claimID string) error {
-	claimID = strings.TrimSpace(claimID)
-	if claimID == "" {
-		return nil
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM auto_save_claims WHERE id = ?`, claimID)
-	return err
+	if err := insertClip(ctx, tx, c); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // --- Upload jobs ---

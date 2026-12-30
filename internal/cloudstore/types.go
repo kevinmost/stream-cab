@@ -616,9 +616,13 @@ type Store interface {
 	// to queued, updating updated_at to now, and returns how many clips were requeued.
 	RequeueStaleExtractingClips(ctx context.Context, cabID string, staleBefore, now time.Time) (int, error)
 
-	// Auto-save claims
-	RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error)
-	DeleteAutoSaveClaim(ctx context.Context, claimID string) error
+	// Auto-save claims mark songs that were already saved, even if the clip is gone by now.
+
+	// ListAutoSaveClaims returns which of claimIDs exist and have not expired.
+	ListAutoSaveClaims(ctx context.Context, claimIDs []string) (map[string]bool, error)
+	// CreateAutoSavedClip creates the claim and the clip together, or neither of them. It returns false
+	// if the claim already exists.
+	CreateAutoSavedClip(ctx context.Context, c Clip, claimID string, claimExpiresAt time.Time) (bool, error)
 
 	// YouTube upload jobs
 	CreateJob(ctx context.Context, j Job) error

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -1127,31 +1128,8 @@ UPDATE arcade_profiles SET auto_save_sessions = 1, auto_save_enabled_at = ? WHER
 		t.Fatalf("unexpected pending clip priority order: %+v", pending)
 	}
 
-	// RecordAutoSaveClaim is create-once and DeleteAutoSaveClaim rolls it back.
-	expiresAt := now.Add(24 * time.Hour)
-	created, err := st.RecordAutoSaveClaim(ctx, "claim-1", expiresAt)
-	if err != nil || !created {
-		t.Fatalf("first RecordAutoSaveClaim = (%v, %v), want (true, nil)", created, err)
-	}
-	created2, err := st.RecordAutoSaveClaim(ctx, "claim-1", expiresAt)
-	if err != nil || created2 {
-		t.Fatalf("duplicate RecordAutoSaveClaim = (%v, %v), want (false, nil)", created2, err)
-	}
-	if err := st.DeleteAutoSaveClaim(ctx, "claim-1"); err != nil {
-		t.Fatalf("DeleteAutoSaveClaim: %v", err)
-	}
-	created3, err := st.RecordAutoSaveClaim(ctx, "claim-1", expiresAt)
-	if err != nil || !created3 {
-		t.Fatalf("RecordAutoSaveClaim after delete = (%v, %v), want (true, nil)", created3, err)
-	}
-	// Expired claims are lazily pruned on next RecordAutoSaveClaim.
-	if _, err := st.RecordAutoSaveClaim(ctx, "claim-expired", now.Add(-time.Hour)); err != nil {
-		t.Fatalf("RecordAutoSaveClaim expired: %v", err)
-	}
-	reclaimed, err := st.RecordAutoSaveClaim(ctx, "claim-expired", now.Add(-time.Hour))
-	if err != nil || !reclaimed {
-		t.Fatalf("RecordAutoSaveClaim should prune expired claim and re-insert: (%v, %v)", reclaimed, err)
-	}
+	testAutoSavedClips(t, st, "")
+
 	// auto_saved is serialized in JSON output.
 	gotClip, err := st.GetClip(ctx, "auto-1")
 	if err != nil {
@@ -1368,7 +1346,7 @@ func TestSQLiteCascadeDeletesDeleteUserAndPurgeExpired(t *testing.T) {
 	if err := st.CreateClip(ctx, Clip{ID: "clip-live", ArcadeSlug: "arc-b", CabID: "cab-b", UserSub: "owner-1", Title: "Live", Status: ClipStatusReady, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.RecordAutoSaveClaim(ctx, "claim-exp", now.Add(-time.Minute)); err != nil {
+	if _, err := st.CreateAutoSavedClip(ctx, Clip{ID: "clip-claimed", ArcadeSlug: "arc-b", CabID: "cab-b", UserSub: "owner-1", Title: "Claimed", ExpiresAt: now.Add(time.Hour)}, "claim-exp", now.Add(-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.CreateInviteCode(ctx, InviteCode{Code: "CO-EXPD-0001", Kind: InviteArcadeCoAdmin, ArcadeSlug: "arc-b", CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: now.Add(-time.Minute)}); err != nil {
@@ -1553,5 +1531,68 @@ func TestSQLitePurgeExpiredJobs(t *testing.T) {
 		if _, err := st.GetJob(ctx, id); err != nil {
 			t.Fatalf("expected %s kept, got err=%v", id, err)
 		}
+	}
+}
+
+// testAutoSavedClips checks that a clip and its claim are saved together or not at all.
+func testAutoSavedClips(t *testing.T, st Store, suffix string) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	hour := now.Add(time.Hour)
+	clip := func(id string) Clip {
+		return Clip{ID: id + suffix, ArcadeSlug: "arc-claims" + suffix, CabID: "cab-claims" + suffix, UserSub: "sub-claims" + suffix, Title: id, AutoSaved: true, ExpiresAt: hour}
+	}
+	for _, id := range []string{"claimed-1", "claimed-2", "claimed-3", "claimed-4"} {
+		defer func() { _ = st.DeleteClip(context.Background(), id+suffix) }()
+	}
+	create := func(id, claim string, exp time.Time, want bool) {
+		t.Helper()
+		if got, err := st.CreateAutoSavedClip(ctx, clip(id), claim+suffix, exp); err != nil || got != want {
+			t.Fatalf("CreateAutoSavedClip(%s, %s) = (%v, %v), want (%v, nil)", id, claim, got, err, want)
+		}
+		if _, err := st.GetClip(ctx, id+suffix); (err == nil) != want {
+			t.Fatalf("GetClip(%s) = %v, want a clip: %v", id, err, want)
+		}
+	}
+	claims := func(want ...string) {
+		t.Helper()
+		got, err := st.ListAutoSaveClaims(ctx, []string{"claim-1" + suffix, "claim-2" + suffix, "claim-old" + suffix, "claim-none" + suffix})
+		if err != nil || len(got) != len(want) {
+			t.Fatalf("ListAutoSaveClaims = (%v, %v), want %v", got, err, want)
+		}
+		for _, id := range want {
+			if !got[id+suffix] {
+				t.Fatalf("ListAutoSaveClaims = %v, want %v", got, want)
+			}
+		}
+	}
+
+	claims()
+	create("claimed-1", "claim-1", hour, true)
+	create("claimed-2", "claim-1", hour, false) // The song was already saved, so there is no second clip.
+	claims("claim-1")
+
+	// The clip cannot be created, so the song is not marked as saved either.
+	if got, err := st.CreateAutoSavedClip(ctx, clip("claimed-1"), "claim-2"+suffix, hour); err == nil || got {
+		t.Fatalf("CreateAutoSavedClip with a clip that exists = (%v, %v)", got, err)
+	}
+	claims("claim-1")
+	create("claimed-3", "claim-2", hour, true)
+
+	create("claimed-2", "claim-old", now.Add(-time.Hour), true)
+	claims("claim-1", "claim-2")
+	create("claimed-4", "claim-old", hour, true) // An expired claim can be used again.
+	claims("claim-1", "claim-2", "claim-old")
+
+	if got, err := st.ListAutoSaveClaims(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("ListAutoSaveClaims of nothing = (%v, %v)", got, err)
+	}
+	many := []string{"claim-1" + suffix}
+	for i := range 1200 {
+		many = append(many, fmt.Sprintf("claim-many-%d%s", i, suffix))
+	}
+	if got, err := st.ListAutoSaveClaims(ctx, append(many, "claim-2"+suffix)); err != nil || len(got) != 2 {
+		t.Fatalf("ListAutoSaveClaims of many = (%v, %v)", got, err)
 	}
 }

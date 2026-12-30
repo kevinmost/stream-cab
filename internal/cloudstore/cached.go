@@ -1363,14 +1363,18 @@ func userArcadeKey(userSub, arcadeSlug string) string {
 func (c *CachedStore) CreateClip(ctx context.Context, cl Clip) error {
 	err := c.inner.CreateClip(ctx, cl)
 	if err == nil {
-		c.mu.Lock()
-		delete(c.clipsByUserArcade, userArcadeKey(cl.UserSub, cl.ArcadeSlug))
-		c.clipsGen++
-		delete(c.pendingClips, cl.CabID)
-		c.pendingClipsGen++
-		c.mu.Unlock()
+		c.forgetClipLists(cl)
 	}
 	return err
+}
+
+func (c *CachedStore) forgetClipLists(cl Clip) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.clipsByUserArcade, userArcadeKey(cl.UserSub, cl.ArcadeSlug))
+	c.clipsGen++
+	delete(c.pendingClips, cl.CabID)
+	c.pendingClipsGen++
 }
 
 func (c *CachedStore) UpdateClip(ctx context.Context, cl Clip) error {
@@ -1507,12 +1511,16 @@ func (c *CachedStore) RequeueStaleExtractingClips(ctx context.Context, cabID str
 
 // --- Auto-save claims (pass-through) ---
 
-func (c *CachedStore) RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error) {
-	return c.inner.RecordAutoSaveClaim(ctx, claimID, expiresAt)
+func (c *CachedStore) ListAutoSaveClaims(ctx context.Context, claimIDs []string) (map[string]bool, error) {
+	return c.inner.ListAutoSaveClaims(ctx, claimIDs)
 }
 
-func (c *CachedStore) DeleteAutoSaveClaim(ctx context.Context, claimID string) error {
-	return c.inner.DeleteAutoSaveClaim(ctx, claimID)
+func (c *CachedStore) CreateAutoSavedClip(ctx context.Context, cl Clip, claimID string, claimExpiresAt time.Time) (bool, error) {
+	created, err := c.inner.CreateAutoSavedClip(ctx, cl, claimID, claimExpiresAt)
+	if created || err != nil { // The clip can exist although the reply got lost.
+		c.forgetClipLists(cl)
+	}
+	return created, err
 }
 
 // --- YouTube upload jobs ---

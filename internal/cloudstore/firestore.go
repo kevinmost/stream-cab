@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1627,7 +1628,7 @@ func (s *FirestoreStore) GetCabTimeline(ctx context.Context, cabID string) (CabT
 
 // --- Clips ---
 
-func (s *FirestoreStore) CreateClip(ctx context.Context, c Clip) error {
+func newClipDefaults(c Clip) Clip {
 	now := time.Now().UTC()
 	if c.CreatedAt.IsZero() {
 		c.CreatedAt = now
@@ -1636,7 +1637,11 @@ func (s *FirestoreStore) CreateClip(ctx context.Context, c Clip) error {
 		c.Status = ClipStatusQueued
 	}
 	c.UpdatedAt = now
-	_, err := s.client.Collection("clips").Doc(c.ID).Set(ctx, toFSClip(c))
+	return c
+}
+
+func (s *FirestoreStore) CreateClip(ctx context.Context, c Clip) error {
+	_, err := s.client.Collection("clips").Doc(c.ID).Set(ctx, toFSClip(newClipDefaults(c)))
 	return err
 }
 
@@ -1833,54 +1838,75 @@ type fsAutoSaveClaimDoc struct {
 	ExpiresAt time.Time `firestore:"expires_at"`
 }
 
-func (s *FirestoreStore) RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error) {
-	claimID = strings.TrimSpace(claimID)
+func (d fsAutoSaveClaimDoc) active(now time.Time) bool {
+	return d.ExpiresAt.IsZero() || !d.ExpiresAt.Before(now)
+}
+
+func (s *FirestoreStore) ListAutoSaveClaims(ctx context.Context, claimIDs []string) (map[string]bool, error) {
+	found := map[string]bool{}
+	now := time.Now().UTC()
+	for ids := range slices.Chunk(claimIDs, 500) {
+		refs := make([]*firestore.DocumentRef, len(ids))
+		for i, id := range ids {
+			refs[i] = s.client.Collection("auto_save_claims").Doc(id)
+		}
+		snaps, err := s.client.GetAll(ctx, refs)
+		if err != nil {
+			return nil, err
+		}
+		for _, snap := range snaps {
+			if !snap.Exists() {
+				continue
+			}
+			var doc fsAutoSaveClaimDoc
+			if err := snap.DataTo(&doc); err != nil {
+				return nil, err
+			}
+			if doc.active(now) {
+				found[snap.Ref.ID] = true
+			}
+		}
+	}
+	return found, nil
+}
+
+func (s *FirestoreStore) CreateAutoSavedClip(ctx context.Context, c Clip, claimID string, claimExpiresAt time.Time) (bool, error) {
 	if claimID == "" {
 		return false, errors.New("claim id is required")
 	}
 	var exp time.Time
-	if !expiresAt.IsZero() {
-		exp = expiresAt.UTC()
+	if !claimExpiresAt.IsZero() {
+		exp = claimExpiresAt.UTC()
 	}
-	now := time.Now().UTC()
-	ref := s.client.Collection("auto_save_claims").Doc(claimID)
-	var claimed bool
+	c = newClipDefaults(c)
+	claimRef := s.client.Collection("auto_save_claims").Doc(claimID)
+	clipRef := s.client.Collection("clips").Doc(c.ID)
+	created := false
 	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
-		claimed = false
-		snap, err := tx.Get(ref)
-		if isNotFoundErr(err) {
-			claimed = true
-			return tx.Set(ref, fsAutoSaveClaimDoc{ExpiresAt: exp})
-		}
-		if err != nil {
+		created = false
+		snap, err := tx.Get(claimRef)
+		if err != nil && !isNotFoundErr(err) {
 			return err
 		}
-		var doc fsAutoSaveClaimDoc
-		if err := snap.DataTo(&doc); err != nil {
+		if err == nil {
+			var doc fsAutoSaveClaimDoc
+			if err := snap.DataTo(&doc); err != nil {
+				return err
+			}
+			if doc.active(time.Now().UTC()) {
+				return nil
+			}
+		}
+		if err := tx.Set(claimRef, fsAutoSaveClaimDoc{ExpiresAt: exp}); err != nil {
 			return err
 		}
-		if !doc.ExpiresAt.IsZero() && doc.ExpiresAt.Before(now) {
-			claimed = true
-			return tx.Set(ref, fsAutoSaveClaimDoc{ExpiresAt: exp})
-		}
-		return nil
+		created = true
+		return tx.Create(clipRef, toFSClip(c))
 	})
 	if err != nil {
 		return false, err
 	}
-	return claimed, nil
-}
-
-func (s *FirestoreStore) DeleteAutoSaveClaim(ctx context.Context, claimID string) error {
-	claimID = strings.TrimSpace(claimID)
-	if claimID == "" {
-		return nil
-	}
-	_, err := s.client.Collection("auto_save_claims").Doc(claimID).Delete(ctx)
-	if isNotFoundErr(err) {
-		return nil
-	}
-	return err
+	return created, nil
 }
 
 // --- Upload jobs ---

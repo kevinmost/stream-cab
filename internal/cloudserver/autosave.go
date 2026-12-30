@@ -22,6 +22,8 @@ const (
 	autoSaveTailBuffer        = 5 * time.Second
 	autoSaveFallbackChunkWait = 6 * time.Minute
 	maxAutoSaveClipTitleRunes = 100
+	// autoSaveWriteTimeout limits saving one clip, which does not stop when the cab hangs up.
+	autoSaveWriteTimeout = 20 * time.Second
 )
 
 func isCompletePassedSong(song cloudstore.DVRSongAnnotation, players []cloudstore.DVRSongPlayer) bool {
@@ -435,7 +437,7 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 	if needsStampPass && !stampFailed {
 		s.markCabAutoSaveStamped(cab.ID)
 	}
-	if len(candidates) == 0 {
+	if len(candidates) == 0 || ctx.Err() != nil { // Reading the super-admins may have failed if the cab hung up.
 		return 0
 	}
 	if len(eligible) == 0 {
@@ -458,6 +460,7 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 	}
 	pendingByUser := make(map[string][]pendingAutoSave)
 	userOrder := make([]string, 0, len(eligible))
+	var claimIDs []string
 
 	for _, cand := range candidates {
 		players := cand.players
@@ -491,16 +494,28 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 				matched: *matched,
 				claimID: claimID,
 			})
+			claimIDs = append(claimIDs, claimID)
 		}
 	}
 
-	if len(pendingByUser) == 0 {
+	if len(claimIDs) == 0 {
 		return 0
+	}
+	// After a restart these can be hundreds of songs that were saved long ago.
+	claimed, err := s.store.ListAutoSaveClaims(ctx, claimIDs)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.cfg.Logger.Warn("ListAutoSaveClaims failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "songs", len(claimIDs), "err", err)
+		}
+		return 0 // The cab sends its songs again.
+	}
+	claimExp := now.Add(max(cab.ClipRetention(), minClaimLifetime))
+	for claimID := range claimed {
+		s.rememberAutoSaveClaim(claimID, claimExp, now)
 	}
 
 	loc := s.arcadeLocation(arcade)
 	prefix := s.arcadeTitlePrefix(arcade)
-	claimTTL := max(cab.ClipRetention(), minClaimLifetime)
 	created := 0
 
 	for _, userSub := range userOrder {
@@ -514,48 +529,34 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 				if s.isAutoSaveClaimed(item.claimID, now) {
 					continue
 				}
-				claimExp := now.Add(claimTTL)
-				claimed, err := s.store.RecordAutoSaveClaim(ctx, item.claimID, claimExp)
-				if err != nil {
-					s.logSkippedSong(cab, item.cand.song, "store_error", userSub, &item.matched)
-					s.cfg.Logger.Warn("RecordAutoSaveClaim failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "player", s.playerLogID(cab.ArcadeSlug, userSub), "err", err)
-					continue
+				if ctx.Err() != nil {
+					return // The cab hung up. It sends the rest again.
 				}
-				if !claimed {
-					s.rememberAutoSaveClaim(item.claimID, claimExp, now)
-					continue
-				}
-				unclaim := func() {
-					if err := s.store.DeleteAutoSaveClaim(ctx, item.claimID); err != nil {
-						s.cfg.Logger.Warn("DeleteAutoSaveClaim rollback failed", "claim_id", item.claimID, "err", err)
-					}
-				}
-
 				if shelf == nil {
+					var err error
 					if shelf, err = s.loadClipShelf(ctx, userSub, cab, now); err != nil {
-						s.cfg.Logger.Warn("Counting clips failed during auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "player", s.playerLogID(cab.ArcadeSlug, userSub), "err", err)
-						unclaim()
-						continue
+						if ctx.Err() == nil {
+							s.cfg.Logger.Warn("Counting clips failed during auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "player", s.playerLogID(cab.ArcadeSlug, userSub), "err", err)
+						}
+						return
 					}
 				}
 				var replaced *cloudstore.Clip
 				if len(shelf.clips) >= cab.ClipLimit() {
 					if replaced = shelf.oldestAutoSaved(); replaced == nil {
-						unclaim() // The song is saved later if the player makes room while it is still recorded.
+						// The song is saved later if the player makes room while it is still recorded.
 						s.logSkippedSong(cab, item.cand.song, "clip_limit", userSub, &item.matched)
 						continue
 					}
 				}
 
-				clipID := uuid.NewString()
-				title := formatAutoSaveClipTitle(item.cand.song.Title, item.matched, prefix, item.cand.clipStart, loc)
 				clip := cloudstore.Clip{
-					ID:           clipID,
+					ID:           uuid.NewString(),
 					ArcadeSlug:   cab.ArcadeSlug,
 					CabID:        cab.ID,
 					CabName:      cab.Name,
 					UserSub:      userSub,
-					Title:        title,
+					Title:        formatAutoSaveClipTitle(item.cand.song.Title, item.matched, prefix, item.cand.clipStart, loc),
 					StartTime:    item.cand.clipStart,
 					EndTime:      item.cand.clipEnd,
 					DurationSec:  item.cand.clipEnd.Sub(item.cand.clipStart).Seconds(),
@@ -566,27 +567,43 @@ func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab,
 					UpdatedAt:    now,
 					ExpiresAt:    now.Add(cab.ClipRetention()),
 				}
-				if err := s.store.CreateClip(ctx, clip); err != nil {
-					s.cfg.Logger.Warn("CreateClip failed for auto-save; rolling back claim", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "clip_id", clipID, "err", err)
-					unclaim()
+				saved, err := s.storeAutoSavedClip(ctx, clip, item.claimID, claimExp, replaced)
+				if err != nil {
+					s.logSkippedSong(cab, item.cand.song, "store_error", userSub, &item.matched)
+					s.cfg.Logger.Warn("CreateAutoSavedClip failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "clip_id", clip.ID, "err", err)
+					continue
+				}
+				s.rememberAutoSaveClaim(item.claimID, claimExp, now)
+				if !saved {
 					continue
 				}
 				created++
-				s.rememberAutoSaveClaim(item.claimID, claimExp, now)
 				s.logSavedSong(cab, clip, item.cand, item.matched, profiles)
-				if replaced != nil {
-					if err := s.deleteClip(ctx, *replaced, "replaced"); err != nil {
-						s.cfg.Logger.Warn("Deleting the oldest auto-saved clip failed", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "clip_id", replaced.ID, "err", err)
-					}
-				}
 				shelf.replace(replaced, clip)
 			}
 		}()
 	}
 	if created > 0 {
-		if err := s.store.TouchCabActivity(ctx, cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
+		touchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoSaveWriteTimeout)
+		defer cancel()
+		if err := s.store.TouchCabActivity(touchCtx, cab.ID, now.Add(s.cfg.ActiveWindow)); err != nil {
 			s.cfg.Logger.Warn("TouchCabActivity failed after auto-save", "arcade", cab.ArcadeSlug, "cab_id", cab.ID, "err", err)
 		}
 	}
 	return created
+}
+
+// storeAutoSavedClip creates a clip and then deletes the one that gives way to it, if any. It finishes
+// even if the cab hangs up in the meantime. It returns false if the song was already saved.
+func (s *Server) storeAutoSavedClip(ctx context.Context, clip cloudstore.Clip, claimID string, claimExp time.Time, replaced *cloudstore.Clip) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoSaveWriteTimeout)
+	defer cancel()
+	saved, err := s.store.CreateAutoSavedClip(ctx, clip, claimID, claimExp)
+	if err != nil || !saved || replaced == nil {
+		return saved, err
+	}
+	if err := s.deleteClip(ctx, *replaced, "replaced"); err != nil {
+		s.cfg.Logger.Warn("Deleting the oldest auto-saved clip failed", "arcade", clip.ArcadeSlug, "cab_id", clip.CabID, "clip_id", replaced.ID, "err", err)
+	}
+	return true, nil
 }

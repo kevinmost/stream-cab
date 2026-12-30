@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,6 +21,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/auth"
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/crypto"
+	"github.com/kevinmost/stream-cab/internal/events"
 	"github.com/kevinmost/stream-cab/internal/logging"
 	"github.com/kevinmost/stream-cab/internal/tunnel"
 )
@@ -936,9 +938,9 @@ type countingClaimStore struct {
 	onList     func(userSub, arcadeSlug string)
 }
 
-func (s *countingClaimStore) RecordAutoSaveClaim(ctx context.Context, claimID string, expiresAt time.Time) (bool, error) {
+func (s *countingClaimStore) ListAutoSaveClaims(ctx context.Context, claimIDs []string) (map[string]bool, error) {
 	s.claimCalls.Add(1)
-	return s.Store.RecordAutoSaveClaim(ctx, claimID, expiresAt)
+	return s.Store.ListAutoSaveClaims(ctx, claimIDs)
 }
 
 func (s *countingClaimStore) ListClipsByUserAndArcade(ctx context.Context, userSub, arcadeSlug string, limit int) ([]cloudstore.Clip, error) {
@@ -988,6 +990,151 @@ func TestAutoSaveSkipsAlreadyClaimedSongsInMemoryAndAfterRestart(t *testing.T) {
 	env2.postTimeline(t, chunks, nil, songs)
 	if got := cs.claimCalls.Load(); got != 2 {
 		t.Fatalf("after 2nd post post-restart, claimCalls = %d, want 2", got)
+	}
+}
+
+// flakyClipStore runs hooks around saving a clip.
+type flakyClipStore struct {
+	cloudstore.Store
+	before, after func(call int) error
+	calls         int
+}
+
+func (s *flakyClipStore) CreateAutoSavedClip(ctx context.Context, c cloudstore.Clip, claimID string, claimExp time.Time) (bool, error) {
+	s.calls++
+	if s.before != nil {
+		if err := s.before(s.calls); err != nil {
+			return false, err
+		}
+	}
+	saved, err := s.Store.CreateAutoSavedClip(ctx, c, claimID, claimExp)
+	if s.after != nil && err == nil {
+		err = s.after(s.calls)
+	}
+	return saved, err
+}
+
+func TestAutoSaveLosesNoSongWhenItIsCutOff(t *testing.T) {
+	broken := errors.New("the database is away")
+	for name, tc := range map[string]struct {
+		hooks       func(s *flakyClipStore, hangUp func())
+		first, next int // clips saved while things go wrong, and after that
+		storeErrors int
+	}{
+		"the cab hangs up before a clip is saved": {
+			hooks: func(s *flakyClipStore, hangUp func()) {
+				s.before = func(int) error { hangUp(); return nil }
+			},
+			first: 1, next: 2,
+		},
+		"the cab hangs up while a clip is saved": {
+			hooks: func(s *flakyClipStore, hangUp func()) {
+				s.after = func(call int) error {
+					if call == 2 {
+						hangUp()
+					}
+					return nil
+				}
+			},
+			first: 2, next: 1,
+		},
+		"the database fails once": {
+			hooks: func(s *flakyClipStore, _ func()) {
+				s.before = func(call int) error {
+					if call == 2 {
+						return broken
+					}
+					return nil
+				}
+			},
+			first: 2, next: 1, storeErrors: 1,
+		},
+		"the database saves a clip but its reply gets lost": {
+			hooks: func(s *flakyClipStore, _ func()) {
+				s.after = func(call int) error {
+					if call == 1 {
+						return broken
+					}
+					return nil
+				}
+			},
+			first: 2, next: 0, storeErrors: 1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newAutoSaveTestEnv(t)
+			now := time.Now().UTC().Truncate(time.Second)
+			env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", true, now.Add(-time.Hour))
+			tl := cloudstore.CabTimeline{CabID: env.cab.ID, ArcadeSlug: env.arcade.Slug,
+				Chunks: []cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-30 * time.Minute), EndTime: now}}}
+			for i := range 3 {
+				start := now.Add(time.Duration(-20+4*i) * time.Minute)
+				tl.Songs = append(tl.Songs, cloudstore.DVRSongAnnotation{StartTime: start, EndTime: start.Add(2 * time.Minute), Title: fmt.Sprintf("Song %d", i),
+					Players: []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S18", Score: 950000}}})
+			}
+			ctx, hangUp := context.WithCancel(context.Background())
+			defer hangUp()
+			real := env.srv.store
+			flaky := &flakyClipStore{Store: real}
+			tc.hooks(flaky, hangUp)
+			env.srv.store = flaky
+			if got := env.srv.processAutoSaveSongs(ctx, env.cab, tl, now); got != tc.first {
+				t.Errorf("saved %d clips while things went wrong, want %d", got, tc.first)
+			}
+
+			// The cab sends its songs again, also to a server that has restarted.
+			env.srv.store = real
+			clear(env.srv.autoSaveClaimed)
+			if got := env.srv.processAutoSaveSongs(context.Background(), env.cab, tl, now); got != tc.next {
+				t.Errorf("saved %d clips afterwards, want %d", got, tc.next)
+			}
+			clips, err := env.store.ListClipsByUserAndArcade(context.Background(), "sub-alice", env.arcade.Slug, 10)
+			titles := map[string]bool{}
+			for _, c := range clips {
+				titles[c.Title] = true
+			}
+			if err != nil || len(clips) != 3 || len(titles) != 3 {
+				t.Errorf("the player has %d clips of %d songs, want 3 of 3 (%v)", len(clips), len(titles), err)
+			}
+			skipped := 0
+			for _, ev := range env.cabEvents(t) {
+				if ev.Kind == events.AutoSaveSkipped && ev.Fields["reason"] == "store_error" {
+					skipped++
+				}
+			}
+			if skipped != tc.storeErrors {
+				t.Errorf("%d songs were logged as not saved because of the database, want %d", skipped, tc.storeErrors)
+			}
+		})
+	}
+}
+
+func TestAutoSaveMakesRoomEvenIfTheCabHangsUp(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1234", true, now.Add(-time.Hour))
+	if err := env.store.UpdateCabSettings(ctx, env.cab.ID, cloudstore.CabSettings{MaxClipsPerUser: new(1)}); err != nil {
+		t.Fatal(err)
+	}
+	cab, err := env.store.GetCab(ctx, env.cab.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.CreateClip(ctx, cloudstore.Clip{ID: "old", ArcadeSlug: env.arcade.Slug, CabID: cab.ID, UserSub: "sub-alice", Title: "Old",
+		Status: cloudstore.ClipStatusReady, AutoSaved: true, CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	cut, hangUp := context.WithCancel(ctx)
+	defer hangUp()
+	env.srv.store = &flakyClipStore{Store: env.srv.store, after: func(int) error { hangUp(); return nil }}
+	env.srv.processAutoSaveSongs(cut, cab, cloudstore.CabTimeline{CabID: cab.ID, ArcadeSlug: env.arcade.Slug,
+		Chunks: []cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-10 * time.Minute), EndTime: now}},
+		Songs: []cloudstore.DVRSongAnnotation{{StartTime: now.Add(-5 * time.Minute), EndTime: now.Add(-3 * time.Minute), Title: "New",
+			Players: []cloudstore.DVRSongPlayer{{RawTag: "ALICE#1234", Side: 1, Chart: "S18", Score: 950000}}}}}, now)
+	clips, err := env.store.ListClipsByUserAndArcade(ctx, "sub-alice", env.arcade.Slug, 10)
+	if err != nil || len(clips) != 1 || clips[0].ID == "old" {
+		t.Errorf("clips = %+v, %v", clips, err)
 	}
 }
 

@@ -62,18 +62,7 @@ func TestFirestoreEmulatorConformance(t *testing.T) {
 		t.Fatalf("UpdateCommand missing = %v, want ErrNotFound", err)
 	}
 
-	// RecordAutoSaveClaim reuses expired claims.
-	claimID := "claim-" + slug
-	defer func() { _ = st.DeleteAutoSaveClaim(context.Background(), claimID) }()
-	if ok, err := st.RecordAutoSaveClaim(ctx, claimID, now.Add(-time.Minute)); err != nil || !ok {
-		t.Fatalf("initial claim = (%v, %v)", ok, err)
-	}
-	if ok, err := st.RecordAutoSaveClaim(ctx, claimID, now.Add(time.Hour)); err != nil || !ok {
-		t.Fatalf("reclaim expired = (%v, %v), want (true, nil)", ok, err)
-	}
-	if ok, err := st.RecordAutoSaveClaim(ctx, claimID, now.Add(time.Hour)); err != nil || ok {
-		t.Fatalf("duplicate active claim = (%v, %v), want (false, nil)", ok, err)
-	}
+	testAutoSavedClips(t, st, "-"+slug)
 
 	// ListActiveJobsByCab returns queued and uploading jobs ordered oldest first.
 	if err := st.CreateJob(ctx, Job{ID: "j1-" + slug, ArcadeSlug: slug, CabID: cabID, ClipID: "c1", UserSub: "u1", Status: JobStatusQueued, CreatedAt: now.Add(-time.Minute)}); err != nil {
