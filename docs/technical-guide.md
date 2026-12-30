@@ -94,7 +94,7 @@ At a player's clip limit, a new automatic clip replaces their oldest automatic c
   journalctl -u stream-cab -n 100 --no-pager
   journalctl -u caddy -n 100 --no-pager
   ```
-- **Windows Cab Daemon:** Rotating structured logs are written to `C:\stream-cab-daemon\data-daemon\daemon.log` (backups `daemon.log.1`–`daemon.log.3`). Arcade admins can inspect the last 250 lines live from **Daemon logs** inside each cab card on `/admin/<slug>` (fetched over the cab tunnel with secrets redacted, with **Refresh**, **Auto-tail (5s)**, **All / Warn+Error** filter, and **Download .log**). Or tail locally in PowerShell:
+- **Windows Cab Daemon:** Rotating structured logs are written to `C:\stream-cab-daemon\data-daemon\daemon.log` (backups `daemon.log.1`–`daemon.log.3`), without player names, account IDs, or clip titles. Arcade admins can inspect the last 250 lines live from **Daemon logs** inside each cab card on `/admin/<slug>` (fetched over the cab tunnel with secrets redacted, with **Refresh**, **Auto-tail (5s)**, **All / Warn+Error** filter, and **Download .log**). Or tail locally in PowerShell:
   ```powershell
   Get-Content "C:\stream-cab-daemon\data-daemon\daemon.log" -Tail 50 -Wait
   ```

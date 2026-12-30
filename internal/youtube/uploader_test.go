@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 )
 
 func TestResumableChunkedUploadWithRetry(t *testing.T) {
@@ -129,6 +131,48 @@ func TestFriendlyYouTubeErrorMapping(t *testing.T) {
 	}
 	if apiErr.FriendlyMsg == "" {
 		t.Fatal("expected FriendlyMsg for videoTooLong")
+	}
+}
+
+type fakeTransport func(*http.Request) (*http.Response, error)
+
+func (f fakeTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Upload errors end up in logs and on the clip's page.
+func TestUploadErrorsLeaveOutTheTitleAndTheSession(t *testing.T) {
+	const title, session = "NOVA Gargoyle S21", "secret-session"
+	video := filepath.Join(t.TempDir(), "v.mp4")
+	if err := os.WriteFile(video, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	respond := func(status int, body string) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}
+	for name, reply := range map[string]func() (*http.Response, error){
+		"no video ID":        func() (*http.Response, error) { return respond(http.StatusOK, `{"snippet":{"title":"`+title+`"}}`) },
+		"not JSON":           func() (*http.Response, error) { return respond(http.StatusBadRequest, "bad title "+title) },
+		"dropped connection": func() (*http.Response, error) { return nil, io.ErrUnexpectedEOF },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { // Skips the waits between retries.
+				u := NewUploader()
+				u.HTTPClient = &http.Client{Transport: fakeTransport(func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodPost {
+						resp, err := respond(http.StatusOK, "")
+						resp.Header.Set("Location", "https://upload.example/?upload_id="+session)
+						return resp, err
+					}
+					return reply()
+				})}
+				_, err := u.Upload(t.Context(), UploadRequest{AccessToken: "t", FilePath: video, Title: title})
+				if err == nil {
+					t.Fatal("the upload did not fail")
+				}
+				if s := err.Error(); strings.Contains(s, title) || strings.Contains(s, session) {
+					t.Errorf("error = %q", s)
+				}
+			})
+		})
 	}
 }
 

@@ -79,8 +79,8 @@ describe("dvrTimelineMath", () => {
             key: "p1-me",
             startMs: t(15),
             endMs: t(30),
-            label: "kmost",
-            shortLabel: "kmost",
+            label: "robin",
+            shortLabel: "robin",
             isMe: true,
             anyMapped: true,
             basicMode: false,
@@ -93,7 +93,7 @@ describe("dvrTimelineMath", () => {
             endMs: t(19),
             title: "Full Moon",
             pillLabel: "Full Moon S16 950k AAA",
-            playerLabel: "kmost",
+            playerLabel: "robin",
             chart: "S16",
           },
           {
@@ -101,7 +101,7 @@ describe("dvrTimelineMath", () => {
             endMs: t(23),
             title: "Gargoyle",
             pillLabel: "Gargoyle S21 940k AA+",
-            playerLabel: "kmost",
+            playerLabel: "robin",
             chart: "S21",
           },
         ],
@@ -122,15 +122,15 @@ describe("dvrTimelineMath", () => {
             colorKey: "__basic__",
           },
           {
-            key: "p2-sasha",
+            key: "p2-maple",
             startMs: t(20),
             endMs: t(40),
-            label: "sasha",
-            shortLabel: "sasha",
+            label: "maple",
+            shortLabel: "maple",
             isMe: false,
             anyMapped: true,
             basicMode: false,
-            colorKey: "sasha",
+            colorKey: "maple",
           },
           {
             key: "p2-walnut",
@@ -155,26 +155,26 @@ describe("dvrTimelineMath", () => {
     // Active song & both players at t(22).
     const activeCtx = findActiveTimelineContext(t(22), lanes);
     expect(activeCtx.basicModeBoth).toBe(false);
-    expect(activeCtx.p1?.player?.shortLabel).toBe("kmost");
+    expect(activeCtx.p1?.player?.shortLabel).toBe("robin");
     expect(activeCtx.p1?.song?.title).toBe("Gargoyle");
-    expect(activeCtx.p2?.player?.shortLabel).toBe("sasha");
+    expect(activeCtx.p2?.player?.shortLabel).toBe("maple");
     expect(activeCtx.p2?.song).toBeUndefined();
 
     // Sessions sorted newest-first with songCount per lane.
     const sessions = buildDvrSessionList(lanes);
     expect(sessions.map((s) => s.key)).toEqual([
       "p2-walnut",
-      "p2-sasha",
+      "p2-maple",
       "p1-me",
       "p1-basic",
       "p2-basic",
     ]);
     expect(sessions.find((s) => s.key === "p1-me")?.songCount).toBe(2);
-    expect(sessions.find((s) => s.key === "p2-sasha")?.songCount).toBe(0);
+    expect(sessions.find((s) => s.key === "p2-maple")?.songCount).toBe(0);
 
     // Players sorted: isMe first, others by latest endMs desc, Basic Mode last.
     const players = summarizeDvrPlayers(lanes);
-    expect(players.map((p) => p.shortLabel)).toEqual(["kmost", "WALNUT", "sasha", "Basic Mode"]);
+    expect(players.map((p) => p.shortLabel)).toEqual(["robin", "WALNUT", "maple", "Basic Mode"]);
     expect(players[3].sets).toHaveLength(2);
   });
 });

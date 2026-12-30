@@ -170,6 +170,8 @@ func TestNewDaemonLogger(t *testing.T) {
 		t.Fatalf("NewDaemonLogger: %v", err)
 	}
 	logger.Info("daemon booted", "version", "test-1.0")
+	const account = "109876543210987654321"
+	logger.Warn("failed for "+account, "err", errors.New("no document users/"+account))
 	if err := closer.Close(); err != nil {
 		t.Fatalf("closer.Close: %v", err)
 	}
@@ -181,6 +183,9 @@ func TestNewDaemonLogger(t *testing.T) {
 	content := string(data)
 	if !strings.Contains(content, "daemon booted") || !strings.Contains(content, "version=test-1.0") {
 		t.Errorf("log file missing expected output: %q", content)
+	}
+	if strings.Contains(content, account) || strings.Count(content, "[account]") != 2 {
+		t.Errorf("the cab's log shows an account ID: %q", content)
 	}
 
 	// Disabled file logging ("") should still succeed with non-nil closer.

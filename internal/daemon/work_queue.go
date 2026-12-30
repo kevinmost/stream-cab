@@ -51,7 +51,6 @@ type clipClaimResponse struct {
 	ClipID    string    `json:"clip_id"`
 	StartTime time.Time `json:"start_time"`
 	EndTime   time.Time `json:"end_time"`
-	Title     string    `json:"title"`
 	// ThumbnailAt is when to take the thumbnail. It is zero if the clip shows no results screen.
 	ThumbnailAt time.Time `json:"thumbnail_at"`
 }
@@ -420,7 +419,7 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 		return
 	}
 	d.recordInflightClip(clipID)
-	d.logger.Info("Claimed clip extraction", "clip_id", clipID, "start", claim.StartTime, "end", claim.EndTime, "title", claim.Title)
+	d.logger.Info("Claimed clip extraction", "clip_id", clipID, "start", claim.StartTime, "end", claim.EndTime)
 	requestedSec := claim.EndTime.Sub(claim.StartTime).Seconds()
 	claimed := events.F{"clip_id": clipID, "clip_start": claim.StartTime, "clip_end": claim.EndTime, "want_sec": requestedSec}
 	if !clip.CreatedAt.IsZero() {
@@ -430,7 +429,7 @@ func (d *Daemon) executeClip(ctx context.Context, clip cloudstore.Clip) {
 
 	var finalizedChunks []media.DVRChunk
 	fail := func(reason, msg string, cause error) {
-		d.logger.Warn("Clip extraction failed", "clip_id", clipID, "err", msg)
+		d.logger.Warn("Clip extraction failed", "clip_id", clipID, "reason", reason, "detail", msg, "err", cause)
 		d.events.Record(events.ClipFailed, events.F{"clip_id": clipID, "reason": reason, "chunks": len(finalizedChunks),
 			"footage_end": latestFinalizedChunkEnd(finalizedChunks)}.AddError(cause))
 		err := d.reportClipProgressWithRetry(ctx, clipID, map[string]any{
@@ -720,10 +719,16 @@ func (d *Daemon) executeJob(ctx context.Context, job cloudstore.Job) {
 		return
 	}
 	d.recordInflightJob(jobID)
-	d.logger.Info("Claimed upload job", "job_id", jobID, "clip_id", claim.ClipID, "title", claim.Title)
+	d.logger.Info("Claimed upload job", "job_id", jobID, "clip_id", claim.ClipID)
 
 	fail := func(code, msg string, cause error) {
-		d.logger.Warn("Upload job failed on daemon", "job_id", jobID, "clip_id", claim.ClipID, "code", code, "err", msg)
+		// YouTube's own messages can repeat what we sent, such as the title, so they stay out of the log.
+		var apiErr *youtube.APIError
+		if errors.As(cause, &apiErr) {
+			d.logger.Warn("Upload job failed on daemon", "job_id", jobID, "clip_id", claim.ClipID, "code", code, "http_status", apiErr.HTTPStatus)
+		} else {
+			d.logger.Warn("Upload job failed on daemon", "job_id", jobID, "clip_id", claim.ClipID, "code", code, "err", cause)
+		}
 		d.logUploadFailure(jobID, claim.ClipID, code, cause)
 		err := d.reportJobProgressWithRetry(ctx, jobID, map[string]any{
 			"status":        cloudstore.JobStatusFailed,

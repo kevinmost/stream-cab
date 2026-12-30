@@ -269,10 +269,10 @@ func TestClipLogExplainsWhereFootageCameFrom(t *testing.T) {
 		for i, chunkEnd := range chunks {
 			writeFakeChunk(t, dvrDir, "2026-12-22 10-0"+string(rune('0'+i))+"-00.mkv", []byte("source"), chunkEnd)
 		}
-		// This is what must never be in the log.
-		h.claim = clipClaimResponse{ClipID: clipID, StartTime: start, EndTime: stop, Title: "ALICE plays Secret Song"}
+		h.claim = clipClaimResponse{ClipID: clipID, StartTime: start, EndTime: stop}
 		d := h.daemon(newFakeOBS(obs.Status{Connected: true}), dvr)
-		d.executeClip(context.Background(), cloudstore.Clip{ID: clipID, CreatedAt: time.Now().Add(-2 * time.Second)})
+		// The title is what must never be in the log.
+		d.executeClip(context.Background(), cloudstore.Clip{ID: clipID, Title: "ALICE plays Secret Song", CreatedAt: time.Now().Add(-2 * time.Second)})
 		evs := h.local(t)
 		raw, _ := json.Marshal(evs)
 		for _, private := range []string{"ALICE", "Secret", ".mkv", h.dir, dvrDir} {

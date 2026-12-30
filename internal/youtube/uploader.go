@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -221,6 +222,10 @@ func (u *Uploader) uploadChunkWithRetry(
 				return "", st.nextOffset, nil
 			}
 			if attempt == maxChunkRetries-1 {
+				// Anyone with the session's address can write to the upload, so keep it out of the error.
+				if urlErr, ok := errors.AsType[*url.Error](doErr); ok {
+					doErr = urlErr.Err
+				}
 				return "", offset, fmt.Errorf("upload chunk failed after retries: %w", doErr)
 			}
 			if err := sleepCtx(ctx, backoff); err != nil {
@@ -239,7 +244,8 @@ func (u *Uploader) uploadChunkWithRetry(
 				ID string `json:"id"`
 			}
 			if err := json.Unmarshal(body, &out); err != nil || out.ID == "" {
-				return "", totalSize, fmt.Errorf("decode YouTube upload completion response: %s", strings.TrimSpace(string(body)))
+				// The reply repeats the video's title and channel, so it must not end up in a log.
+				return "", totalSize, errors.New("YouTube's reply after the upload had no video ID")
 			}
 			return out.ID, totalSize, nil
 
@@ -337,7 +343,7 @@ func parseRangeNextOffset(hdr string) (int64, bool) {
 func parseYouTubeError(statusCode int, body []byte) *APIError {
 	apiErr := &APIError{
 		HTTPStatus: statusCode,
-		Message:    strings.TrimSpace(string(body)),
+		Message:    http.StatusText(statusCode),
 	}
 
 	var parsed struct {

@@ -48,3 +48,4 @@ For Windows installation commands, OBS setup details, troubleshooting logs, and 
 - [Self-Hosting Guide](docs/self-hosting.md) — full VPS deployment, backups, TLS, and environment reference
 - [Public Demo Setup](docs/demo.md) — hosting your own `/a/demo` instance
 - [Design Document](DESIGN.md) — architecture and design decisions
+- [Rules for Contributors & Coding Agents](AGENTS.md) — read this before changing the code

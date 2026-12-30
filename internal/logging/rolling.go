@@ -169,10 +169,14 @@ func (w *RollingWriter) backupPath(index int) string {
 // NewDaemonLogger returns a structured text logger for the Windows Cab Daemon.
 // When logPath is non-empty, log entries are teed to both os.Stdout and a RollingWriter (10 MiB, 3 backups)
 // so headless runs under conhost.exe --headless persist logs to disk while interactive runs also see stdout.
+// Arcade admins can open this log, so account IDs are replaced like in the server's log.
 // The returned io.Closer is always non-nil when err is nil.
 func NewDaemonLogger(logPath string, level slog.Level) (*slog.Logger, io.Closer, error) {
 	logPath = strings.TrimSpace(logPath)
-	opts := &slog.HandlerOptions{Level: level}
+	opts := &slog.HandlerOptions{
+		Level:       level,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr { return hideAccounts(a) },
+	}
 	if logPath == "" {
 		return slog.New(slog.NewTextHandler(os.Stdout, opts)), nopCloser{}, nil
 	}

@@ -53,7 +53,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - Sign-in requests only `openid`, keying accounts by Google's opaque `sub` identifier. `email` and `profile` are never requested or stored.
    - Super-admins are stored in the database (`platform_config/singleton` in Firestore, `super_admins` table in SQLite). On startup with zero super-admins, the server logs a one-time `super_admin` bootstrap invite code (`SA-XXXX-XXXX`) redeemed via the `/super-admin` claim flow (`mise run vps:bootstrap-code`).
    - Players choose a per-arcade `display_name` when requesting access. One request covers every cab in the arcade. Arcade admins approve, block or promote players by display name without seeing any Google account data.
-   - Approved players have two admin-controlled permissions: `auto_save` (songs under their linked game tag are saved as clips; on for new players) and `live_view` (watch the live timeline and cut clips from it; off for new players). The server enforces both. Admins always have both.
+   - Approved players have two admin-controlled permissions: `auto_save` (songs under their linked game tag are saved as clips; on for new players) and `live_view_level`: `none`, `anonymized` (when the cab was played, without names; the default for new players), `names` (the same with names), or `full` (also watch the live timeline and cut clips from it). The server enforces both and leaves out names that a player may not see. Admins always have both in full.
    - `https://www.googleapis.com/auth/youtube.upload` is requested incrementally only when a user opts to send a clip directly to YouTube.
 
 3. **Invite Codes & Admin Approvals:**
@@ -86,7 +86,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `ENCRYPTION_KEY_HEX` (AES-256-GCM) live exclusively in Secret Manager / server environment.
    - Refresh tokens are encrypted with AES-256-GCM before storage in Firestore/SQLite.
    - The Windows daemon vault (`daemon-secrets.dpapi`) holds only `cab_token` and `obs_ws_password`, sealed with Windows DPAPI (`CryptProtectData`).
-   - Automated daemon updates verify SHA-256 checksums against GitHub Releases and pin to the server's exact release tag.
+   - Automated daemon updates pin to the server's exact release tag. They must match a SHA-256 checksum list signed with the project's Ed25519 release key; an update with a missing or wrong signature is refused.
 
 9. **Embedded Web UI & Hermetic Ops:**
    - All browser views (`index`, `users`, `adminHome`, `superAdmin`, `privacy`, `terms`) live in `web/` (React 19, TypeScript, Vite, Tailwind CSS v4, `pnpm`) and compile into `internal/webui/dist/`, embedded directly into `cmd/server`.
@@ -138,14 +138,16 @@ stream-cab/
 │   ├── daemon/             # Outbound daemon sync, live HLS tailer, clip extraction & YT uploader
 │   ├── auth/               # Google OAuth2 (PKCE, state, openid + youtube.upload, token refresh)
 │   ├── crypto/             # AES-256-GCM encryption & token hashing
+│   ├── gamedetect/         # Finds songs, charts, scores, and players in video frames
 │   ├── logging/            # Structured Cloud Logging JSON & rolling file logger
 │   ├── media/              # DVR chunk manager, live fMP4/HLS segmenter, 240×136 filmstrips, waveforms
 │   ├── obs/                # OBS WebSocket v5 client (GetRecordStatus, StartRecord, SplitRecordFile)
+│   ├── repocheck/          # Tests for the rules in AGENTS.md that a computer can check
 │   ├── secrets/            # Windows DPAPI vault
 │   ├── tunnel/             # Always-on outbound cab connection: server-initiated file & byte-range reads
-│   ├── updater/            # SHA-256 verified GitHub Releases tag-pinned updater
+│   ├── updater/            # Signature-verified (Ed25519 + SHA-256), tag-pinned GitHub Releases updater
 │   └── youtube/            # YouTube Data API v3 resumable chunked uploader
-├── Dockerfile              # Multi-stage Vite + distroless container image for cmd/server (published to GHCR)
+├── AGENTS.md               # Rules for contributors and coding agents
 ├── mise.toml               # Hermetic toolchain & task runner
 ├── fnox.toml               # age-encrypted deployment configuration & secrets
 ├── deploy/

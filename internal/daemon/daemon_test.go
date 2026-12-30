@@ -1001,7 +1001,6 @@ func TestExecuteClipReadyImmediatelyAndAutoSplitsLiveEdge(t *testing.T) {
 					ClipID:    "clip-1",
 					StartTime: end.Add(-30 * time.Second),
 					EndTime:   end,
-					Title:     "Test Clip",
 				})
 			case "/daemon/v1/clips/clip-1/progress":
 				var p map[string]any
@@ -1061,7 +1060,6 @@ func TestExecuteClipReadyImmediatelyAndAutoSplitsLiveEdge(t *testing.T) {
 					ClipID:    "clip-live",
 					StartTime: nowEnd.Add(-20 * time.Second),
 					EndTime:   nowEnd,
-					Title:     "Live Edge Clip",
 				})
 			case "/daemon/v1/clips/clip-live/progress":
 				var p map[string]any

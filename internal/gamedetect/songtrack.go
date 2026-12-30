@@ -498,7 +498,7 @@ func (t *AnnotationTracker) recordOutcomeLocked(now time.Time, outcome string, s
 		return false
 	}
 	if t.Warn != nil {
-		t.Warn("Song ended without a STAGE sighting; guessing its start time", "outcome", outcome, "title", title)
+		t.Warn("Song ended without a STAGE sighting; guessing its start time", "outcome", outcome, "song", title)
 	}
 	next.StartTime = t.guessSongStartLocked(now)
 	if outcome == cloudstore.SongOutcomeFailed {

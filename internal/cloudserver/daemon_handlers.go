@@ -137,6 +137,9 @@ func (s *Server) handleDaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 	if pendingCmds == nil {
 		pendingCmds = []cloudstore.Command{}
 	}
+	for i := range pendingCmds {
+		pendingCmds[i].RequestedBySub = "" // The cab has no use for the account, and would log it.
+	}
 	pendingClips, err := s.store.ListPendingClipsByCab(r.Context(), cab.ID, 5)
 	if err != nil {
 		s.cfg.Logger.Warn("ListPendingClipsByCab failed", "cab_id", cab.ID, "err", err)
@@ -640,7 +643,6 @@ func (s *Server) handleDaemonClaimClip(w http.ResponseWriter, r *http.Request) {
 		"clip_id":    clip.ID,
 		"start_time": clip.StartTime,
 		"end_time":   clip.EndTime,
-		"title":      clip.Title,
 	}
 	tl, err := s.getCabTimelineCached(r.Context(), cab.ID)
 	if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
@@ -880,7 +882,7 @@ func (s *Server) updateDaemonJob(w http.ResponseWriter, r *http.Request, forcedS
 	}
 
 	if job.Status == cloudstore.JobStatusFailed {
-		s.cfg.Logger.Warn("Upload job reported failed by cab daemon", "cab_id", cab.ID, "job_id", job.ID, "error_code", job.ErrorCode, "error_message", job.ErrorMessage)
+		s.cfg.Logger.Warn("Upload job reported failed by cab daemon", "cab_id", cab.ID, "job_id", job.ID, "error_code", job.ErrorCode)
 	}
 
 	if err := s.store.UpdateJob(r.Context(), job); err != nil {

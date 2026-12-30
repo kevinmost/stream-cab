@@ -261,8 +261,10 @@ function PrivacyPage() {
               server only if an arcade admin turns that on for a cab, or sends them once. They
               follow the same rules, which are checked on the capture PC and again on the server.
               Each capture PC also keeps its own technical log, which that arcade&apos;s admins can
-              open. It can contain opaque account identifiers and the titles of clips. That log is
-              limited by size instead of age: the oldest entries go once it reaches about 40 MB.
+              open. It does not record your name, game tag, Google account identifier, or clip
+              titles. Entries written by older versions of the software can contain account
+              identifiers and clip titles. That log is limited by size instead of age: the oldest
+              entries go once it reaches about 40 MB.
             </li>
             <li>
               <strong className="font-semibold text-ink">Server request logs</strong> are separate.

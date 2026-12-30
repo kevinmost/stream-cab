@@ -853,7 +853,7 @@ func (d *Daemon) executeRestart(ctx context.Context, cmd cloudstore.Command) {
 		return
 	}
 
-	d.logger.Info("Restarting on server command", "cmd_id", cmd.ID, "requested_by_sub", cmd.RequestedBySub)
+	d.logger.Info("Restarting on server command", "cmd_id", cmd.ID)
 	reportCtx, cancel := context.WithTimeout(ctx, restartDoneReportTimeout)
 	defer cancel()
 	_ = d.reportCommand(reportCtx, cmd.ID, cloudstore.CommandDone, "Restart started; the cab daemon should reconnect shortly.", "")
@@ -949,14 +949,14 @@ func (d *Daemon) executeCommand(ctx context.Context, cmd cloudstore.Command) {
 	}
 
 	if cmd.Type != "split_now" {
-		d.logger.Warn("Unsupported command type received", "cmd_id", cmd.ID, "type", cmd.Type, "requested_by_sub", cmd.RequestedBySub)
+		d.logger.Warn("Unsupported command type received", "cmd_id", cmd.ID, "type", cmd.Type)
 		errMsg := "Unsupported command type: " + cmd.Type
 		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, errMsg, errMsg)
 		return
 	}
 
 	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandRunning, "Splitting active OBS recording chunk…", "")
-	d.logger.Info("Executing split_now command", "cmd_id", cmd.ID, "requested_by_sub", cmd.RequestedBySub)
+	d.logger.Info("Executing split_now command", "cmd_id", cmd.ID)
 
 	closedPath, err := d.splitActiveChunk(ctx)
 	if err != nil {

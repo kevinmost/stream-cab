@@ -9,9 +9,9 @@ import {
 describe("timelinePlayerStyle", () => {
   it("strips #digits from player labels and preserves multi-player separators", () => {
     expect(formatShortPlayerLabel("STARFISH#1234")).toBe("STARFISH");
-    expect(formatShortPlayerLabel("WALNUT#1234 · sasha")).toBe("WALNUT · sasha");
+    expect(formatShortPlayerLabel("WALNUT#1234 · maple")).toBe("WALNUT · maple");
     expect(formatShortPlayerLabel("Basic Mode")).toBe("Basic Mode");
-    expect(formatShortPlayerLabel("  kmost  ")).toBe("kmost");
+    expect(formatShortPlayerLabel("  robin  ")).toBe("robin");
     expect(formatShortPlayerLabel("")).toBe("");
   });
 
@@ -20,21 +20,21 @@ describe("timelinePlayerStyle", () => {
     expect(playerColorKey({ label: "Bob", basicMode: true })).toBe("__basic__");
     expect(playerColorKey({ label: "Basic Mode" })).toBe("__basic__");
     expect(playerColorKey({ label: "Me", isMe: true })).toBe("__me__");
-    expect(playerColorKey({ label: "  Sasha  " })).toBe("sasha");
+    expect(playerColorKey({ label: "  Maple  " })).toBe("maple");
 
     const anonA = getPlayerColor({ label: "Alice", anonymized: true });
     const anonB = getPlayerColor({ label: "Bob", anonymized: true, isMe: true });
     expect(anonA).toEqual(anonB);
 
-    const me = getPlayerColor({ label: "kmost", isMe: true });
+    const me = getPlayerColor({ label: "robin", isMe: true });
     expect(me.bar).toContain("sky-");
 
     const basic = getPlayerColor({ label: "Basic Mode", basicMode: true });
     expect(basic.bar).toContain("elevated");
 
-    const mapped1 = getPlayerColor({ label: "sasha", mapped: true });
-    const mapped2 = getPlayerColor({ label: "SASHA", mapped: true });
-    const unmapped = getPlayerColor({ label: "sasha", mapped: false });
+    const mapped1 = getPlayerColor({ label: "maple", mapped: true });
+    const mapped2 = getPlayerColor({ label: "MAPLE", mapped: true });
+    const unmapped = getPlayerColor({ label: "maple", mapped: false });
     expect(mapped1).toEqual(mapped2);
     expect(unmapped.bar).not.toEqual(mapped1.bar);
     // Mapped and unmapped share the same base hue dot family.
@@ -44,7 +44,7 @@ describe("timelinePlayerStyle", () => {
   it("places wide labels inside, spills cramped labels into gaps, and avoids neighbor overlap", () => {
     // Wide bar fits inside.
     const wide = computeLaneLabelPlacements(
-      [{ leftPct: 10, widthPct: 20, displayLabel: "sasha" }],
+      [{ leftPct: 10, widthPct: 20, displayLabel: "maple" }],
       1000,
     );
     expect(wide[0].mode).toBe("inside");
@@ -83,7 +83,7 @@ describe("timelinePlayerStyle", () => {
       [
         { leftPct: 10, widthPct: 1, displayLabel: "WALNUT" },
         { leftPct: 22, widthPct: 1, displayLabel: "STARFISH" },
-        { leftPct: 23.2, widthPct: 20, displayLabel: "sasha" },
+        { leftPct: 23.2, widthPct: 20, displayLabel: "maple" },
       ],
       1000,
     );

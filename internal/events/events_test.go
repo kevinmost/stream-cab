@@ -25,7 +25,7 @@ var t0 = time.Date(2026, 12, 29, 22, 0, 0, 0, time.UTC)
 
 // secrets are things that must never be in a log.
 var secrets = []string{
-	"NOVA", "NOVA#1234", "Sasha Example", "sasha@example.com", "108234567890123456789",
+	"NOVA", "NOVA#1234", "Maple Example", "maple@example.com", "108234567890123456789",
 	"203.0.113.7", "2001:db8::1", `C:\OBS\Robin\2026-12-29.mkv`, "/Users/robin/clips/a.mp4",
 	"NOVA Gargoyle S21 946k AA+ RG", "ya29.a0AfH6SMBx", "stream-cab-secret-token", "https://stream.cab/a/goog?token=abc",
 	"data:image/jpeg;base64,/9j/4AAQSkZJRg", "964321",
@@ -34,7 +34,7 @@ var secrets = []string{
 func assertNoSecrets(t *testing.T, what string, got []byte) {
 	t.Helper()
 	lower := strings.ToLower(string(got))
-	for _, s := range append([]string{"nova", "sasha", "robin", "ya29", "203.0.113", "db8::"}, secrets...) {
+	for _, s := range append([]string{"nova", "maple", "robin", "ya29", "203.0.113", "db8::"}, secrets...) {
 		if strings.Contains(lower, strings.ToLower(s)) {
 			t.Errorf("%s leaked %q: %s", what, s, got)
 		}
@@ -78,7 +78,7 @@ func TestSanitizeNeverLeaks(t *testing.T) {
 					for _, n := range names {
 						fields[n] = val
 					}
-					if secret == "Sasha Example" || secret == "stream-cab-secret-token" {
+					if secret == "Maple Example" || secret == "stream-cab-secret-token" {
 						delete(fields, "song")
 					}
 					ev, ok := Sanitize(Event{
@@ -152,16 +152,16 @@ func TestSanitizeKeepsGoodValues(t *testing.T) {
 
 func TestSongTitle(t *testing.T) {
 	for _, title := range []string{"King's Tomb", "Ultimate Eyes", "POINT ZERO 2", "1948", "Yo! Say!! Fairy!!!", "F(R)IEND", "Love is a Danger Zone pt.2", "베토벤 바이러스"} {
-		if got := SongTitle(title, "SASHA#1234", "OCTANE"); got != title {
+		if got := SongTitle(title, "MAPLE#1234", "WALNUT"); got != title {
 			t.Errorf("SongTitle(%q) = %q", title, got)
 		}
 	}
 	for _, title := range []string{
-		"NOVA#1234", "NOVA # 1234", "sasha", "SASHA", "Sa-sha", "SASHA King's Tomb", "someone@example.com", "https://x.y",
+		"NOVA#1234", "NOVA # 1234", "maple", "MAPLE", "Ma-ple", "MAPLE King's Tomb", "someone@example.com", "https://x.y",
 		`C:\OBS\a.mkv`, "a/b", "123456", strings.Repeat("a", 81), "", "???", "bad\x00title",
 		"203.0.113.7", "2001:db8::1", "ya29.a0AfH6SMBx", "stream.cab", "eyJhbGciOiJIUzI1NiIsInR5cCI6",
 	} {
-		if got := SongTitle(title, "SASHA#1234"); got != "" {
+		if got := SongTitle(title, "MAPLE#1234"); got != "" {
 			t.Errorf("SongTitle(%q) = %q, want it dropped", title, got)
 		}
 	}
@@ -172,7 +172,7 @@ func TestCleanText(t *testing.T) {
 		"dial tcp 203.0.113.7:443: connect: connection refused":                               "dial tcp … connect: connection refused",
 		"OBS StartRecord failed (code 207): NOVA is busy":                                     "obs startrecord failed code 207: … is busy",
 		`open C:\OBS\Robin\a.mkv: The process cannot access the file`:                         "open … the process cannot access the file",
-		"websocket: close 4009: Sasha Example":                                                "websocket: close 4009: …",
+		"websocket: close 4009: Maple Example":                                                "websocket: close 4009: …",
 		"no document to update: projects/p/databases/d/documents/users/108234567890123456789": "no document to update: …",
 		"NOVA#1234": "",
 		"1234 5678": "",
@@ -245,7 +245,7 @@ func TestHandlerRecordsProblemsWithoutTheirText(t *testing.T) {
 	log.Info("NOVA started playing")
 	log.Warn("NOVA Gargoyle could not be saved", "user_sub", "108234567890123456789", "title", "NOVA Gargoyle", "clip_id", clip,
 		"arcade", "goog", "cab_id", "piu", "path", secrets[7], "err", &fs.PathError{Op: "open", Path: secrets[7], Err: fs.ErrNotExist})
-	log.With("arcade", "goog").WithGroup("g").Error("Sasha Example", "clip_id", clip)
+	log.With("arcade", "goog").WithGroup("g").Error("Maple Example", "clip_id", clip)
 	log.Warn("odd types", "err", "NOVA#1234 is a string", "clip_id", 7)
 	rec.Close()
 

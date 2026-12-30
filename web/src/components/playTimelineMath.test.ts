@@ -133,7 +133,7 @@ describe("playTimelineMath", () => {
         window_start: isoAt(-60),
         window_end: isoAt(0),
         anonymized: true,
-        spans: [{ side: 1, start_time: isoAt(-5), end_time: isoAt(-0.5), label: "sasha" }],
+        spans: [{ side: 1, start_time: isoAt(-5), end_time: isoAt(-0.5), label: "maple" }],
       }),
     ).toEqual([]);
     expect(
@@ -141,7 +141,7 @@ describe("playTimelineMath", () => {
         window_start: isoAt(-60),
         window_end: isoAt(0),
         anonymized: false,
-        spans: [{ side: 1, start_time: isoAt(-30), end_time: isoAt(-10), label: "sasha" }],
+        spans: [{ side: 1, start_time: isoAt(-30), end_time: isoAt(-10), label: "maple" }],
       }),
     ).toEqual([]);
     expect(
@@ -171,10 +171,10 @@ describe("playTimelineMath", () => {
         anonymized: false,
         spans: [
           { side: 1, start_time: isoAt(-10), end_time: isoAt(-0.5), label: "STARFISH#1234" },
-          { side: 2, start_time: isoAt(-10), end_time: isoAt(-0.5), label: "sasha", mapped: true },
+          { side: 2, start_time: isoAt(-10), end_time: isoAt(-0.5), label: "maple", mapped: true },
         ],
       }).map((p) => p.shortLabel),
-    ).toEqual(["STARFISH", "sasha"]);
+    ).toEqual(["STARFISH", "maple"]);
     // Same player on both sides dedupes cleanly.
     expect(
       getActiveOnPadPlayers({
@@ -182,8 +182,8 @@ describe("playTimelineMath", () => {
         window_end: isoAt(0),
         anonymized: false,
         spans: [
-          { side: 1, start_time: isoAt(-5), end_time: isoAt(-0.5), label: "sasha", mapped: true },
-          { side: 2, start_time: isoAt(-5), end_time: isoAt(-0.5), label: "SASHA", mapped: true },
+          { side: 1, start_time: isoAt(-5), end_time: isoAt(-0.5), label: "maple", mapped: true },
+          { side: 2, start_time: isoAt(-5), end_time: isoAt(-0.5), label: "MAPLE", mapped: true },
         ],
       }),
     ).toHaveLength(1);
@@ -196,16 +196,16 @@ describe("playTimelineMath", () => {
       anonymized: false,
       spans: [
         { side: 1, start_time: isoAt(-50), end_time: isoAt(-40), label: "Basic Mode", basic_mode: true },
-        { side: 1, start_time: isoAt(-35), end_time: isoAt(-20), label: "kmost", is_me: true, mapped: true },
-        { side: 2, start_time: isoAt(-15), end_time: isoAt(-5), label: "sasha", mapped: true },
-        { side: 1, start_time: isoAt(-25), end_time: isoAt(-18), label: "sasha", mapped: true },
+        { side: 1, start_time: isoAt(-35), end_time: isoAt(-20), label: "robin", is_me: true, mapped: true },
+        { side: 2, start_time: isoAt(-15), end_time: isoAt(-5), label: "maple", mapped: true },
+        { side: 1, start_time: isoAt(-25), end_time: isoAt(-18), label: "maple", mapped: true },
         { side: 2, start_time: isoAt(-30), end_time: isoAt(-10), label: "WALNUT#1234" },
       ],
     };
     const layout = layoutPlayTimelineSpans(tl);
     expect(summarizePlayTimelinePlayers(layout, true)).toEqual([]);
     const summary = summarizePlayTimelinePlayers(layout, false);
-    expect(summary.map((p) => p.shortLabel)).toEqual(["kmost", "sasha", "WALNUT", "Basic Mode"]);
+    expect(summary.map((p) => p.shortLabel)).toEqual(["robin", "maple", "WALNUT", "Basic Mode"]);
     expect(summary[1].count).toBe(2);
     expect(summary[1].latestEndMs).toBe(BASE - 5 * 60_000);
   });

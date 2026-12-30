@@ -225,7 +225,7 @@ func (d *Daemon) stopRecordingForAdmin(ctx context.Context, ctl obsConfigurer) {
 
 func (d *Daemon) executeConfigureOBS(ctx context.Context, cmd cloudstore.Command) {
 	fail := func(msg string) {
-		d.logger.Warn("configure_obs command failed", "cmd_id", cmd.ID, "err", msg)
+		d.logger.Warn("configure_obs command failed", "cmd_id", cmd.ID, "detail", msg)
 		_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandFailed, msg, msg)
 	}
 	ctl, ok := d.obs.(obsConfigurer)
@@ -243,7 +243,7 @@ func (d *Daemon) executeConfigureOBS(ctx context.Context, cmd cloudstore.Command
 		fail(err.Error())
 		return
 	}
-	d.logger.Info("Applied recommended OBS settings", "cmd_id", cmd.ID, "profile", res.ProfileName, "changes", len(res.Applied), "requested_by_sub", cmd.RequestedBySub)
+	d.logger.Info("Applied recommended OBS settings", "cmd_id", cmd.ID, "profile", res.ProfileName, "changes", len(res.Applied))
 	detail := fmt.Sprintf("Changed %d OBS settings.", len(res.Applied))
 	switch {
 	case len(res.Applied) == 0:
@@ -426,7 +426,7 @@ func (d *Daemon) executeLaunchOBS(ctx context.Context, cmd cloudstore.Command) {
 		fail(err.Error())
 		return
 	}
-	d.logger.Info("Launched OBS Studio", "cmd_id", cmd.ID, "requested_by_sub", cmd.RequestedBySub)
+	d.logger.Info("Launched OBS Studio", "cmd_id", cmd.ID)
 	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, "OBS Studio launched and connected.", "")
 }
 
@@ -448,7 +448,7 @@ func (d *Daemon) executeRestartOBS(ctx context.Context, cmd cloudstore.Command) 
 		fail(err.Error())
 		return
 	}
-	d.logger.Info("Restarted OBS Studio", "cmd_id", cmd.ID, "requested_by_sub", cmd.RequestedBySub)
+	d.logger.Info("Restarted OBS Studio", "cmd_id", cmd.ID)
 	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, "OBS Studio restarted and connected.", "")
 }
 
@@ -476,7 +476,7 @@ func (d *Daemon) executeInstallFFmpeg(ctx context.Context, cmd cloudstore.Comman
 	}
 	d.refreshFFmpegStatus()
 	d.NotifyDVRChanged()
-	d.logger.Info("Installed FFmpeg remotely", "cmd_id", cmd.ID, "ffmpeg", ffBin, "ffprobe", fpBin, "requested_by_sub", cmd.RequestedBySub)
+	d.logger.Info("Installed FFmpeg remotely", "cmd_id", cmd.ID, "ffmpeg", ffBin, "ffprobe", fpBin)
 	_ = d.reportCommand(ctx, cmd.ID, cloudstore.CommandDone, "FFmpeg is installed and ready.", "")
 }
 

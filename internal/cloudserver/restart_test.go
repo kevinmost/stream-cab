@@ -114,6 +114,9 @@ func TestAdminRestartCabQueuesOnceReusesPendingAndDeliversViaHeartbeat(t *testin
 	if len(pending) != 1 || pending[0].ID != cmd1.ID || pending[0].Type != "restart" {
 		t.Fatalf("heartbeat pending_commands = %+v, want single restart %q", pending, cmd1.ID)
 	}
+	if pending[0].RequestedBySub != "" {
+		t.Fatalf("heartbeat sent the account %q to the cab", pending[0].RequestedBySub)
+	}
 	if nextPoll != e.srv.cfg.ActivePollSec {
 		t.Fatalf("next_poll_sec = %d, want active %d", nextPoll, e.srv.cfg.ActivePollSec)
 	}
