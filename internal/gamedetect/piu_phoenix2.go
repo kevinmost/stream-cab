@@ -242,9 +242,14 @@ func (det piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, oc
 		stageCrops := map[string]image.Image{
 			spec.Key: preprocessWhiteTextForOCR(rawCrops[spec.Key]),
 		}
-		var hasPlate [2]bool
-		for i, plateSpec := range []RegionSpec{piuPhoenix2Regions.P1Plate, piuPhoenix2Regions.P2Plate} {
-			hasPlate[i] = plateTemplates[i].matchContrast(frame, plateContrastMin) >= screenMatchMin
+		var (
+			hasPlate   [2]bool
+			plateMatch [2]float64
+			plateSpecs = [2]RegionSpec{piuPhoenix2Regions.P1Plate, piuPhoenix2Regions.P2Plate}
+		)
+		for i, plateSpec := range plateSpecs {
+			plateMatch[i] = plateTemplates[i].matchContrast(frame, plateContrastMin)
+			hasPlate[i] = plateMatch[i] >= screenMatchMin
 			if hasPlate[i] {
 				stageCrops[plateSpec.Key] = preprocessColoredTextForOCR(cropNormalized(frame, plateSpec))
 				stageDebugSpecs = append(stageDebugSpecs, plateSpec)
@@ -256,6 +261,9 @@ func (det piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, oc
 		}
 		if stageTexts == nil {
 			stageTexts = make(map[string]string, 5)
+		}
+		for i, plateSpec := range plateSpecs {
+			res.Plates[i] = newPlateReading(plateMatch[i], hasPlate[i], stageTexts[plateSpec.Key])
 		}
 		readSide := func(isRival bool, chartSpec, scoreSpec RegionSpec) {
 			if isRival && !includeDebug {

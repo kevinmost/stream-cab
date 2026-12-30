@@ -62,6 +62,28 @@ type DetectedSongPlayer struct {
 	Plate    string `json:"plate,omitempty"`
 }
 
+// PlateReading is how well one side's plate could be read, for the diagnostic log.
+type PlateReading struct {
+	// State is a value of the log's "plate" field: "read", "misread", "blank" or "not_seen".
+	State string
+	// Match is how much the frame looks like it has a plate there, from 0 to 1.
+	Match float64
+}
+
+func newPlateReading(match float64, seen bool, text string) PlateReading {
+	r := PlateReading{State: "not_seen", Match: max(0, match)}
+	switch {
+	case !seen:
+	case parsePlate(text) != "":
+		r.State = "read"
+	case strings.TrimSpace(text) != "":
+		r.State = "misread"
+	default:
+		r.State = "blank"
+	}
+	return r
+}
+
 // DetectedSongResult holds song metadata detected from a single Stage Result screen.
 type DetectedSongResult struct {
 	Title   string               `json:"title,omitempty"`
@@ -101,6 +123,7 @@ type DetectionResult struct {
 	IgnoredRivals []string            `json:"ignored_rivals,omitempty"`
 	IsStageResult bool                `json:"is_stage_result,omitempty"`
 	Song          *DetectedSongResult `json:"song,omitempty"`
+	Plates        [2]PlateReading     `json:"-"` // P1 and P2, on Stage Result.
 	Screen        Screen              `json:"screen,omitempty"`
 	Regions       []DebugRegion       `json:"regions,omitempty"`
 	FrameDataURL  string              `json:"frame_data_url,omitempty"`

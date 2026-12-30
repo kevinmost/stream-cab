@@ -523,6 +523,7 @@ func (t *AnnotationTracker) markPlayersWithoutPlateLocked(now time.Time, song *D
 	if !t.noPlateSong.Equal(last.StartTime) {
 		t.noPlateSong = last.StartTime
 		t.noPlateSince = [3]time.Time{}
+		t.plateLogged = [3]string{}
 	}
 	for _, p := range song.Players {
 		if p.Side < 1 || p.Side > 2 || p.HasPlate || p.Score <= 0 {

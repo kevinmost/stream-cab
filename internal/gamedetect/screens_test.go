@@ -185,6 +185,21 @@ func TestPlatesOnRealResults(t *testing.T) {
 	}
 }
 
+func TestPlateReadingsOnRealResults(t *testing.T) {
+	for text, want := range map[string]string{"TALENTED": "read", "TALFNTED": "read", "1A1 ~": "misread", " ": "blank"} {
+		res, err := piuPhoenix2Detector{}.Detect(context.Background(), loadImage(t, "testdata/results_pass_fail.jpg"), mockOCR{texts: map[string]string{"p1_plate": text}}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := res.Plates[0]; p.State != want || p.Match < screenMatchMin {
+			t.Errorf("%q: passed side = %+v, want %s", text, p, want)
+		}
+		if p := res.Plates[1]; p.State != "not_seen" || p.Match >= screenMatchMin {
+			t.Errorf("%q: failed side = %+v", text, p)
+		}
+	}
+}
+
 func TestPlateInDarkColor(t *testing.T) {
 	img := loadImage(t, "testdata/results_pass_pass.jpg")
 	// Turn P1's yellow plate dark blue.

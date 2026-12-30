@@ -252,11 +252,11 @@ function PrivacyPage() {
             <li>
               <strong className="font-semibold text-ink">Diagnostic logs</strong> say what the
               server and the cabs did: which arcade and cab, when a song was played, its title and
-              chart, whether the P1 or P2 side could be read, and whether a clip was saved or why
-              not. They never contain your display name, game tag, Google account identifier, IP
-              address, scores, clip titles, video, or audio. The server can record that two events
-              were about the same player by using a scrambled code that is different at each arcade.
-              Only the server has the key to that code.
+              chart, whether the P1 or P2 side could be read, whether a pass was found there, and
+              whether a clip was saved or why not. They never contain your display name, game tag,
+              Google account identifier, IP address, scores, clip titles, video, or audio. The
+              server can record that two events were about the same player by using a scrambled code
+              that is different at each arcade. Only the server has the key to that code.
             </li>
             <li>
               <strong className="font-semibold text-ink">Logs from capture PCs</strong> reach the

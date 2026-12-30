@@ -2,6 +2,7 @@ package gamedetect
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -63,6 +64,36 @@ func TestSongLog(t *testing.T) {
 	}
 	if f := evs[2].Fields; f["p1_scored"] != true || f["result_at"] == nil {
 		t.Fatalf("result: %v", f)
+	}
+}
+
+func TestSongLogSaysWhetherPlatesWereRead(t *testing.T) {
+	evs := logged(t, func(tr *AnnotationTracker) {
+		feed(tr, 0, 30, ScreenStage)
+		feed(tr, 34, 50, ScreenResult)
+		result := func(sec, score int, p1 PlateReading) {
+			tr.RecordFrame(at(sec), DetectionResult{
+				IsStageResult: true,
+				Plates:        [2]PlateReading{p1, {State: "not_seen", Match: 0.104}},
+				Song: &DetectedSongResult{Title: "Song", Players: []DetectedSongPlayer{
+					{RawTag: "ALICE#1234", Side: 1, Chart: "D22", Score: score, HasPlate: p1.State != "not_seen"},
+					{Side: 2, Chart: "S18", Score: score},
+				}},
+			})
+		}
+		result(35, 0, PlateReading{State: "not_seen"}) // Too early to say anything.
+		result(38, 987654, PlateReading{State: "not_seen", Match: 0.2})
+		result(41, 987654, PlateReading{State: "misread", Match: 0.93})
+		result(44, 987654, PlateReading{State: "misread", Match: 0.91}) // Says nothing new.
+	})
+	var got []string
+	for _, ev := range evs {
+		if ev.Kind == events.PlateChecked {
+			got = append(got, fmt.Sprint(ev.Fields["side"], " ", ev.Fields["chart"], " ", ev.Fields["plate"], " ", ev.Fields["plate_match"], " ", ev.Fields["song_start"] != nil))
+		}
+	}
+	if want := []string{"P1 D22 not_seen 20 true", "P2 S18 not_seen 10 true", "P1 D22 misread 93 true"}; !slices.Equal(got, want) {
+		t.Fatalf("logged %q, want %q", got, want)
 	}
 }
 

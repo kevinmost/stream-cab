@@ -68,6 +68,8 @@ type AnnotationTracker struct {
 	// song starting at noPlateSong.
 	noPlateSince [3]time.Time
 	noPlateSong  time.Time
+	// plateLogged is what the log already says about each side's plate in that song.
+	plateLogged [3]string
 }
 
 // NewAnnotationTracker creates a tracker optionally backed by path.
@@ -173,6 +175,7 @@ func (t *AnnotationTracker) RecordFrame(now time.Time, res DetectionResult) bool
 	if res.IsStageResult {
 		if t.recordOutcomeLocked(now, cloudstore.SongOutcomeFinished, res.Song) {
 			t.markPlayersWithoutPlateLocked(now, res.Song)
+			t.logPlatesLocked(res)
 			changed = true
 		}
 	} else if hasAnyTag {
