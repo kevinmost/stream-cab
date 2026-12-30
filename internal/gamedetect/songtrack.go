@@ -52,8 +52,8 @@ const (
 	// noPlateWait is how long a final score must show without a plate to count as a fail. The
 	// plate normally appears about half a second after the score.
 	noPlateWait = 2 * time.Second
-	// setSongGap is the longest time between two songs of a set.
-	setSongGap = 5 * time.Minute
+	// SetSongGap is the longest time between two songs of a set.
+	SetSongGap = 5 * time.Minute
 	// openSongSaveInterval limits how often an in-progress song is written to disk.
 	openSongSaveInterval = 5 * time.Second
 )
@@ -159,7 +159,7 @@ func (t *AnnotationTracker) correctChartsLocked(now time.Time, side int, charts 
 		if next.Sub(songs[i].EndTime) > maxGap {
 			return false
 		}
-		next, maxGap = songs[i].StartTime, setSongGap
+		next, maxGap = songs[i].StartTime, SetSongGap
 		for j := range songs[i].Players {
 			if songs[i].Players[j].Side == side {
 				players[i] = &songs[i].Players[j]

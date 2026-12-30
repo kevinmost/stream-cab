@@ -112,9 +112,10 @@ function PrivacyPage() {
             annotate the rolling DVR timeline. Arcade admins control what each approved player sees
             using a 4-tier Live View permission: <strong className="font-semibold text-ink">None</strong>{" "}
             (hidden), <strong className="font-semibold text-ink">Anonymized</strong> (default: P1/P2
-            occupancy blocks over the last 2 hours with no names, tags, or video),{" "}
+            occupancy blocks over the last 6 hours with no names, tags, or video),{" "}
             <strong className="font-semibold text-ink">With names</strong> (player display names,
-            unlinked game tags, and Basic Mode over the last 2 hours, no song details or video), and{" "}
+            unlinked game tags, &ldquo;Anonymous player&rdquo; for anyone without a game tag, and
+            Basic Mode over the last 6 hours, no song details or video), and{" "}
             <strong className="font-semibold text-ink">Full</strong> (play timeline plus full live
             DVR video, song annotations, and clip extraction). Data is kept only for the
             cabinet&apos;s rolling live-view retention window (6 hours by default, up to 24 hours).

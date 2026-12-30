@@ -50,6 +50,7 @@ import {
   computeLaneLabelPlacements,
   formatShortPlayerLabel,
   getPlayerColor,
+  playerBadge,
   playerColorKey,
 } from "./timelinePlayerStyle";
 
@@ -1561,7 +1562,7 @@ export function DvrTimeline({
         const endStr = formatClockTime(ann.endMs, timezone, false);
         return {
           title: ann.label,
-          badge: ann.isMe ? "You" : !ann.anyMapped && !ann.basicMode ? "Unlinked" : undefined,
+          badge: playerBadge({ ...ann, mapped: ann.anyMapped }),
           subtitle: `${lane.label} · ${startStr}–${endStr}${dur ? ` · ${dur}` : ""}`,
           detail: "Click to select this set",
           dotClass: color.dot,
@@ -2168,7 +2169,7 @@ export function DvrTimeline({
                                   placement.mode === "outside-left") ? (
                                   <span
                                     aria-hidden="true"
-                                    className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-semibold leading-none transition-opacity ${color.spillText} ${
+                                    className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-semibold leading-3.5 transition-opacity ${color.spillText} ${
                                       dimmed ? "opacity-25" : ""
                                     }`}
                                     style={
@@ -2301,7 +2302,7 @@ export function DvrTimeline({
                                     placement.mode === "outside-left") ? (
                                     <span
                                       aria-hidden="true"
-                                      className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-medium leading-none transition-opacity ${
+                                      className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-medium leading-3.5 transition-opacity ${
                                         song.isMe ? "text-sky-200" : "text-muted"
                                       } ${dimmed ? "opacity-25" : ""}`}
                                       style={
