@@ -50,45 +50,34 @@ export function LiveView({ cabs, liveViewLevel, ...rest }: LiveViewProps) {
         const showBar =
           Boolean(cab.play_timeline) &&
           (cab.online || (cab.play_timeline?.spans.length ?? 0) > 0);
-        const activeOnPad = cab.online ? getActiveOnPadPlayers(cab.play_timeline) : [];
-        const hasMeOnPad = activeOnPad.some((p) => p.isMe);
-        const onPadPill =
-          activeOnPad.length > 0 ? (
+        const activePlayers = cab.online ? getActiveOnPadPlayers(cab.play_timeline) : [];
+        const playingNow =
+          activePlayers.length > 0 ? (
             <span
-              className={`inline-flex max-w-[220px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
-                hasMeOnPad
-                  ? "border-sky-400/45 bg-sky-500/15 text-sky-100"
-                  : "border-emerald-400/35 bg-emerald-500/12 text-emerald-100"
-              }`}
-              title={`On pad: ${activeOnPad.map((p) => p.label).join(" · ")}`}
+              className="flex min-w-0 max-w-64 items-center gap-2 text-xs font-medium text-ink"
+              title={`Playing: ${activePlayers.map((p) => p.label).join(" · ")}`}
             >
-              <span
-                className={`h-2 w-2 shrink-0 rounded-full animate-pulse-dot ${
-                  hasMeOnPad ? "bg-sky-400" : "bg-ok"
-                }`}
-                aria-hidden="true"
-              />
-              <span className="truncate">
-                <span className="text-muted">On pad: </span>
-                {activeOnPad.map((p, idx) => {
-                  const color = getPlayerColor({
-                    label: p.label,
-                    mapped: p.mapped,
-                    isMe: p.isMe,
-                    basicMode: p.basicMode,
-                  });
-                  return (
-                    <span key={`${p.side}-${p.label}`} className="inline-flex items-center gap-1">
-                      {idx > 0 ? <span className="mx-0.5 text-subtle">·</span> : null}
-                      <span
-                        className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`}
-                        aria-hidden="true"
-                      />
-                      <span>{p.shortLabel}</span>
-                    </span>
-                  );
-                })}
-              </span>
+              <span className="shrink-0 text-muted">Playing:</span>
+              {activePlayers.map((p) => {
+                const color = getPlayerColor({
+                  label: p.label,
+                  mapped: p.mapped,
+                  isMe: p.isMe,
+                  basicMode: p.basicMode,
+                });
+                return (
+                  <span
+                    key={`${p.side}-${p.label}`}
+                    className="flex min-w-0 items-center gap-1.5"
+                  >
+                    <span
+                      className={`h-2 w-2 shrink-0 rounded-xs ${color.dot}`}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{p.shortLabel}</span>
+                  </span>
+                );
+              })}
             </span>
           ) : null;
         const bar =
@@ -105,14 +94,14 @@ export function LiveView({ cabs, liveViewLevel, ...rest }: LiveViewProps) {
           return (
             <div
               key={cab.id}
-              className="rounded-2xl border border-border bg-surface px-4 py-3 shadow-xl shadow-black/25 sm:px-5"
+              className="rounded-lg border border-border bg-surface px-4 py-3 sm:px-5"
             >
               <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
                 <h3 className="max-w-full shrink-0 truncate text-base font-semibold text-ink">
                   {cab.name}
                 </h3>
                 <div className="flex flex-wrap items-center gap-1.5 justify-end">
-                  {onPadPill ?? <StatusChip {...cabActivityStatus(cab)} />}
+                  {playingNow ?? <StatusChip {...cabActivityStatus(cab)} />}
                 </div>
               </div>
               {bar ? <div className="mt-2 min-w-0">{bar}</div> : null}
@@ -124,7 +113,7 @@ export function LiveView({ cabs, liveViewLevel, ...rest }: LiveViewProps) {
           <CollapsibleCard
             key={cab.id}
             title={cab.name}
-            headerMeta={onPadPill}
+            headerMeta={playingNow}
             headerBottom={bar}
             chips={[cabStatus(cab)]}
             open={openCabID === cab.id}
@@ -311,7 +300,7 @@ function CabLivePanel({
       }
     } catch (err) {
       if (mountedRef.current) {
-        onAlert(err instanceof Error ? err.message : "Failed to queue clip extraction.");
+        onAlert(err instanceof Error ? err.message : "Could not save that clip.");
       }
       return false;
     } finally {
@@ -339,7 +328,6 @@ function CabLivePanel({
           timezone={timezone}
           loading={loadingTimeline}
           extracting={extracting}
-          onRefresh={() => void loadTimeline()}
           onExtract={handleExtractClip}
         />
       </Suspense>

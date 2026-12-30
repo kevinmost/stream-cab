@@ -1,20 +1,34 @@
 @import "tailwindcss";
 
+/*
+ * Direction: the footage is the loudest thing on screen, so everything around it is quiet graphite.
+ * - accent means "yours" (your songs on the timeline) and the one main action of a view. Nothing else.
+ * - ok, warn and danger only ever mean that. Use the -ink variants for text.
+ * - control is the edge of inputs, selects and switches: 3:1 against the surfaces it sits on.
+ * - Radii: rounded-lg for cards, rounded-md for controls, rounded-sm for what sits inside them.
+ * - Only what floats (menus, dialogs, tooltips) has a shadow.
+ */
 @theme {
-  --color-bg: #0b0e14;
-  --color-surface: #121722;
-  --color-elevated: #1a2130;
-  --color-border: #242d40;
-  --color-border-strong: #323e57;
-  --color-ink: #edf2ff;
-  --color-muted: #9aa7bd;
-  --color-subtle: #8390aa;
-  --color-accent: #6062f0;
-  --color-accent-hover: #5255e5;
-  --color-ok: #10b981;
-  --color-warn: #f59e0b;
-  --color-danger: #ef4444;
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  --color-bg: #0c0d10;
+  --color-surface: #14161a;
+  --color-elevated: #1d2026;
+  --color-border: #282c34;
+  --color-border-strong: #3b414c;
+  --color-control: #626b7a;
+  --color-ink: #edf0f5;
+  --color-muted: #a5adb9;
+  --color-subtle: #868f9e;
+  --color-accent: #45b8f5;
+  --color-accent-hover: #74cbf8;
+  --color-on-accent: #06141d;
+  --color-ok: #4cc38a;
+  --color-ok-ink: #8fdcb8;
+  --color-warn: #e6a835;
+  --color-warn-ink: #f0cb85;
+  --color-danger: #ec5b60;
+  --color-danger-ink: #f4a3a5;
+  --shadow-float: 0 12px 32px rgb(0 0 0 / 0.55);
+  --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -25,7 +39,7 @@
 
   html,
   body {
-    background: radial-gradient(circle at 18% 0%, #161e31 0%, #0b0e14 55%) fixed;
+    background: var(--color-bg);
     color: var(--color-ink);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
@@ -44,7 +58,7 @@
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: #2c374e transparent;
+    scrollbar-color: var(--color-border-strong) transparent;
   }
 
   *::-webkit-scrollbar {
@@ -53,7 +67,7 @@
   }
 
   *::-webkit-scrollbar-thumb {
-    background: #2c374e;
+    background: var(--color-border-strong);
     border-radius: 9999px;
   }
 }
@@ -84,8 +98,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-pulse-dot,
-  .animate-pulse {
+  .animate-pulse-dot {
     animation: none;
   }
 }
@@ -97,10 +110,6 @@ dialog:modal {
 dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
-}
-
-dialog.confirm-dialog::backdrop {
-  backdrop-filter: blur(2px);
 }
 
 dialog.confirm-dialog[open] {
@@ -125,11 +134,11 @@ dialog.confirm-dialog[open] {
 }
 
 dialog.confirm-dialog[open]::backdrop {
-  background-color: rgb(4 6 12 / 0.72);
+  background-color: rgb(6 7 9 / 0.78);
   transition: background-color 0.15s ease-out;
 
   @starting-style {
-    background-color: rgb(4 6 12 / 0);
+    background-color: rgb(6 7 9 / 0);
   }
 }
 

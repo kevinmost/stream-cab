@@ -12,11 +12,12 @@ export interface Chip {
   pulse?: boolean;
 }
 
-const PILL: Record<Tone, string> = {
-  ok: "border-ok/35 bg-ok/12 text-emerald-200",
-  warn: "border-warn/35 bg-warn/12 text-amber-200",
-  danger: "border-danger/35 bg-danger/10 text-red-200",
-  neutral: "border-border bg-elevated text-muted",
+// Only a state that needs someone's attention gets a box.
+const CHIP: Record<Tone, string> = {
+  ok: "text-muted",
+  warn: "rounded-sm border border-warn/35 bg-warn/12 px-2 py-1 text-warn-ink",
+  danger: "rounded-sm border border-danger/35 bg-danger/10 px-2 py-1 text-danger-ink",
+  neutral: "text-subtle",
 };
 const DOT: Record<Tone, string> = {
   ok: "bg-ok",
@@ -28,7 +29,7 @@ const DOT: Record<Tone, string> = {
 export function StatusChip({ label, tone, pulse }: Chip) {
   return (
     <span
-      className={`inline-flex shrink-0 items-center gap-2 rounded-full border px-2.5 py-1 text-xs font-medium ${PILL[tone]}`}
+      className={`inline-flex shrink-0 items-center gap-2 text-xs font-medium tabular-nums ${CHIP[tone]}`}
     >
       <span
         className={`h-2 w-2 rounded-full ${DOT[tone]} ${pulse ? "animate-pulse-dot" : ""}`}
@@ -46,7 +47,7 @@ export function cabStatus(cab: CabView | AdminCabSummary): Chip {
   if (!cab.recording_active) return { label: "Online · Recording off", tone: "warn" };
   const buffered =
     cab.dvr_span_sec > 0 ? ` · ${formatSpanDuration(cab.dvr_span_sec)} buffered` : "";
-  return { label: `Live · Recording${buffered}`, tone: "ok", pulse: true };
+  return { label: `Recording${buffered}`, tone: "ok", pulse: true };
 }
 
 /** Simple activity state for non-Full play timeline cards. */
@@ -63,7 +64,7 @@ export interface CollapsibleCardProps {
   headerMeta?: ReactNode;
   headerBottom?: ReactNode;
   chips?: Chip[];
-  /** Red, for things that are hard to undo. */
+  /** Red while open, for things that are hard to undo. */
   danger?: boolean;
   open: boolean;
   onToggle: () => void;
@@ -95,8 +96,8 @@ export function CollapsibleCard({
   return (
     <div
       ref={cardRef}
-      className={`scroll-mt-4 rounded-2xl border bg-surface shadow-xl shadow-black/25 ${
-        danger ? "border-danger/50" : "border-border"
+      className={`scroll-mt-4 rounded-lg border bg-surface ${
+        danger && open ? "border-danger/35" : "border-border"
       }`}
     >
       <h3>
@@ -107,20 +108,20 @@ export function CollapsibleCard({
           onClick={onToggle}
           className={`flex min-h-14 w-full items-center gap-3 px-4 text-left transition sm:px-5 ${
             headerBottom ? "pt-3 pb-2" : "py-3"
-          } ${danger ? "bg-danger/10 hover:bg-danger/20" : "hover:bg-elevated/60"} ${
-            open || headerBottom ? "rounded-t-2xl" : "rounded-2xl"
+          } ${danger && open ? "hover:bg-danger/10" : "hover:bg-elevated/60"} ${
+            open || headerBottom ? "rounded-t-lg" : "rounded-lg"
           }`}
         >
           <span className="flex min-w-0 flex-1 flex-col items-start gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
             <span
               className={`max-w-full truncate text-base font-semibold ${
-                danger ? "text-red-200" : "text-ink"
+                danger && open ? "text-danger-ink" : "text-ink"
               }`}
             >
               {title}
             </span>
             {headerMeta || chips.length > 0 ? (
-              <span className="flex flex-wrap items-center gap-1.5 sm:justify-end">
+              <span className="flex flex-wrap items-center gap-x-4 gap-y-1.5 sm:justify-end">
                 {headerMeta}
                 {chips.map((chip) => (
                   <StatusChip key={chip.label} {...chip} />

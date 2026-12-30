@@ -46,13 +46,13 @@ Windows OBS PC (stream-cab-daemon.exe)
 The server redirects `/install-daemon.exe` to the GitHub Release that matches its version. It is the daemon under another name: run that way, it pairs (sealing the cab token with Windows DPAPI), copies itself to `C:\stream-cab-daemon`, installs `ffmpeg` via `winget` if missing, and registers a silent `conhost.exe --headless` startup Scheduled Task (`StreamCab-Daemon`).
 
 After pairing, finish setup from the **Setup checklist** inside the cab card on `/admin/<slug>` (auto-hides once all 5 steps pass, and reappears if any step regresses):
-- **Daemon online:** Run the installer on the PC and enter its code here. A working cab can be paired to another PC at any time; **Danger Zone → Rotate token** disconnects the old one immediately.
+- **Daemon online:** Run the installer on the PC and enter its code here. A working cab can be paired to another PC at any time; **Danger zone → Rotate token** disconnects the old one immediately.
 - **FFmpeg ready:** Click **Install FFmpeg** to install via `winget` and hot-swap FFmpeg paths without restarting the daemon.
 - **OBS WebSocket self-healing & safe control:** If OBS WebSocket is already on, the daemon silently syncs the port and password into DPAPI (and re-syncs on auth failure). If OBS is closed with WebSocket off, it enables WebSocket in `config.json` automatically. It never modifies `config.json` while OBS is running and never force-kills OBS (**Launch OBS** / **Restart OBS** refuse while live streaming and abort if graceful close exceeds 15s).
 - **Recommended DVR settings:** Click **Apply recommended settings** (sets Output Mode to `Advanced`, Recording Format to `Matroska Video (.mkv)`, Recording Type to `Standard`, and time-based splitting). If switching from Simple to Advanced requires a restart, click **Restart OBS to finish setup**.
-- **Game & capture source:** Pick a game and OBS capture source, or click **Skip — DVR only**.
+- **Game & capture source:** Pick a game and OBS capture source, or click **Skip, DVR only**.
 
-> **Existing cabs / profile switches:** Use **Apply recommended settings** under **Recording** on `/admin/<slug>`, or run `C:\stream-cab-daemon\stream-cab-daemon.exe configure-obs` on the PC, to inspect or re-apply recommended OBS DVR settings. The daemon also monitors your active OBS profile for drift and surfaces an amber **OBS Config Warning** on `/admin/<slug>` if settings change.
+> **Existing cabs / profile switches:** Use **Apply recommended settings** in the cab's **Setup checklist** on `/admin/<slug>`, or run `C:\stream-cab-daemon\stream-cab-daemon.exe configure-obs` on the PC, to inspect or re-apply recommended OBS DVR settings. The daemon also monitors your active OBS profile for drift and surfaces an amber **OBS Config Warning** on `/admin/<slug>` if settings change.
 
 <details>
 <summary>Manual OBS setup reference</summary>
@@ -94,7 +94,7 @@ At a player's clip limit, a new automatic clip replaces their oldest automatic c
   ```powershell
   Get-Content "C:\stream-cab-daemon\data-daemon\daemon.log" -Tail 50 -Wait
   ```
-  You can also restart an online cab daemon remotely using **Restart Daemon** on `/admin/<slug>` (refuses safely if clips, uploads, or commands are active).
+  You can also restart an online cab daemon remotely using **Tools → Restart** in its card on `/admin/<slug>` (refuses safely if clips, uploads, or commands are active).
 
 ### Diagnostic Log
 

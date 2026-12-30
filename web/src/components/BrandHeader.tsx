@@ -9,7 +9,7 @@ interface BrandHeaderProps {
 
 export function BrandHeader({
   title = "Stream Cab",
-  subtitle = "Preview replays & upload straight to YouTube",
+  subtitle = "",
   href,
   action,
 }: BrandHeaderProps) {
@@ -21,11 +21,11 @@ export function BrandHeader({
         width={44}
         height={44}
         aria-hidden="true"
-        className="h-11 w-11 shrink-0 rounded-xl shadow-inner shadow-indigo-500/15"
+        className="h-11 w-11 shrink-0"
       />
       <div className="min-w-0">
-        <h1 className="truncate text-xl font-bold tracking-tight text-ink">{title}</h1>
-        {subtitle ? <p className="truncate text-sm text-muted">{subtitle}</p> : null}
+        <h1 className="text-xl text-balance break-words leading-tight font-semibold tracking-[-0.01em] text-ink decoration-border-strong underline-offset-4 group-hover:underline">{title}</h1>
+        {subtitle ? <p className="text-sm text-balance text-muted">{subtitle}</p> : null}
       </div>
     </div>
   );
@@ -33,7 +33,7 @@ export function BrandHeader({
   return (
     <header className="mb-5 flex items-center justify-between gap-4">
       {href ? (
-        <a href={href} className="min-w-0 rounded-xl transition hover:opacity-90">
+        <a href={href} className="group min-w-0 rounded-md">
           {brandInner}
         </a>
       ) : (

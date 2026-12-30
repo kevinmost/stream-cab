@@ -1,15 +1,26 @@
 import { useEffect, useId, useState } from "react";
 import type { ArcadeAPI } from "../../lib/api";
 import { formatSeenAgo, slugify } from "../../lib/hub";
-import { formatClipRetention, formatGB, lowDiskBytes } from "../../lib/storage";
+import { formatClipRetention, formatGB, formatHours, lowDiskBytes } from "../../lib/storage";
 import type { AdminCabSummary, GameProfile } from "../../types";
 import { type Chip, cabStatus, CollapsibleCard } from "../CollapsibleCard";
 import { type ConfirmDialogOptions, useConfirmDialog } from "../ConfirmDialog";
 import { CabDiagnostics } from "./CabDiagnostics";
 import { CabLogViewer } from "./CabLogViewer";
 import { CabRecording } from "./CabRecording";
+import { CabSaveBar } from "./CabSaveBar";
+import {
+  type CabBasics,
+  cabChanges,
+  type CabEdits,
+  NO_EDITS,
+  savedBasics,
+  type SettingsGroup,
+  withoutSaved,
+} from "./cabSettings";
 import { CabSetupChecklist } from "./CabSetupChecklist";
 import { CabStorageSettings } from "./CabStorageSettings";
+import { type CabTab, CabTabList, CabTabPanel } from "./CabTabs";
 import { DetectionResult } from "./DetectionResult";
 import { PairPC } from "./PairPC";
 import {
@@ -35,15 +46,12 @@ export interface CabsSectionProps {
   onRefresh: () => void | Promise<void>;
   openCabID: string;
   onOpenCab: (cabID: string) => void;
+  /** The open tab. It stays the same when another cab is opened, to compare them. */
+  tab: CabTab;
+  onTab: (tab: CabTab) => void;
 }
 
-export function CabsSection({
-  cabs,
-  publicURL,
-  openCabID,
-  onOpenCab,
-  ...rest
-}: CabsSectionProps) {
+export function CabsSection({ cabs, publicURL, openCabID, onOpenCab, ...rest }: CabsSectionProps) {
   const headingId = useId();
   const [adding, setAdding] = useState(false);
   const { confirm, dialog: confirmDialog } = useConfirmDialog();
@@ -132,8 +140,8 @@ function AddCab({
     <div className={`${cardClass} space-y-5 p-4 sm:p-5`}>
       {created ? (
         <Notice tone="ok">
-          {created.name} is added. Waiting for its PC to connect — this card opens automatically
-          once it pairs.
+          {created.name} is added. Waiting for its PC to connect. This card opens automatically once
+          it pairs.
         </Notice>
       ) : (
         <form
@@ -192,17 +200,9 @@ function AddCab({
   );
 }
 
-interface CabForm {
-  name: string;
-  game_type: string;
-  obs_capture_source: string;
-  auto_save_disabled: boolean;
-  low_bitrate_preview: boolean;
-}
-
 type CabCardProps = Pick<
   CabsSectionProps,
-  "api" | "games" | "daemonVersion" | "publicURL" | "act" | "onRefresh"
+  "api" | "games" | "daemonVersion" | "publicURL" | "act" | "onRefresh" | "tab" | "onTab"
 > & {
   cab: AdminCabSummary;
   open: boolean;
@@ -218,27 +218,26 @@ function CabCard({
   publicURL,
   act,
   onRefresh,
+  tab,
+  onTab,
   open,
   onToggle,
   confirm,
 }: CabCardProps) {
-  // Only what was typed, so that a reload does not undo it. Kept here so closing the card does not either.
-  const [edits, setEdits] = useState<Partial<CabForm>>({});
+  // Kept here, so that closing the card does not undo them.
+  const [edits, setEdits] = useState<CabEdits>(NO_EDITS);
   const [saving, setSaving] = useState(false);
+  const formID = useId();
   const [pairing, setPairing] = useState(false);
   const { job, runJob } = useCabJob(api);
   const isGone = useIsGone();
 
-  const saved: CabForm = {
-    name: cab.name,
-    game_type: cab.game_type ?? "",
-    obs_capture_source: cab.obs_capture_source ?? "",
-    auto_save_disabled: Boolean(cab.auto_save_disabled),
-    low_bitrate_preview: Boolean(cab.low_bitrate_preview),
-  };
-  const form: CabForm = { ...saved, ...edits };
-  const dirty = (Object.keys(saved) as (keyof CabForm)[]).some((key) => form[key] !== saved[key]);
-  const edit = (patch: Partial<CabForm>) => setEdits((prev) => ({ ...prev, ...patch }));
+  const saved = savedBasics(cab);
+  const form: CabBasics = { ...saved, ...edits.basics };
+  const changes = cabChanges(cab, edits);
+  const dirty = changes.labels.length > 0;
+  const editBasics = (patch: Partial<CabBasics>) =>
+    setEdits((prev) => ({ ...prev, basics: { ...prev.basics, ...patch } }));
 
   const status = cabStatus(cab);
   const chips: Chip[] = [status];
@@ -250,17 +249,40 @@ function CabCard({
   if (dirty) chips.push({ label: "Unsaved changes", tone: "warn" });
 
   const save = async () => {
+    const { send, problem, footageLostHours } = changes;
+    if (saving || problem || Object.keys(send).length === 0) return;
+    if (
+      footageLostHours > 0 &&
+      send.storage &&
+      !(await confirm({
+        title: `Keep only ${formatHours(send.storage.live_retention_hours)} of live view on ${cab.name}?`,
+        message: `This deletes about ${formatHours(footageLostHours)} of footage. Saved clips stay.`,
+        confirmLabel: "Delete footage",
+      }))
+    ) {
+      return;
+    }
+    if (isGone()) return;
     setSaving(true);
-    const sent = edits;
-    const ok = await act(() =>
-      api.updateCab(cab.id, {
-        ...form,
-        name: form.name.trim(),
-        obs_capture_source: form.obs_capture_source.trim(),
-      }),
-    );
+    const done: SettingsGroup[] = [];
+    const ok = await act(async () => {
+      if (send.basics) {
+        await api.updateCab(cab.id, send.basics);
+        done.push("basics");
+      }
+      if (send.storage) {
+        await api.updateCabStorage(cab.id, send.storage);
+        done.push("storage");
+      }
+      if (send.splitMinutes !== undefined) {
+        await api.updateCabRecording(cab.id, { split_minutes: send.splitMinutes });
+        done.push("splitMinutes");
+      }
+    });
+    // After an error, the page still has the old values for what did get saved.
+    if (!ok && done.length > 0) await onRefresh();
     setSaving(false);
-    if (ok) setEdits((now) => (now === sent ? {} : now));
+    setEdits((now) => withoutSaved(now, edits, done));
   };
 
   const restart = async () => {
@@ -321,143 +343,180 @@ function CabCard({
           onRefresh={onRefresh}
         />
 
-        {pairing && cab.online ? (
-          <div className="space-y-2 rounded-xl border border-accent/35 bg-accent/5 p-3.5">
-            <p className="text-xs font-semibold text-ink">
-              The current PC keeps working until the new one pairs.
-            </p>
-            <PairPC api={api} cabID={cab.id} publicURL={publicURL} act={act} />
-          </div>
-        ) : null}
-
-        <form
-          className="space-y-3"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void save();
-          }}
-        >
-          <Field label="Name">
-            <input
-              type="text"
-              required
-              maxLength={80}
-              value={form.name}
-              onChange={(e) => edit({ name: e.target.value })}
-              className={inputClass}
-            />
-          </Field>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <Field label="Game to detect">
-              <select
-                value={form.game_type}
-                onChange={(e) => edit({ game_type: e.target.value })}
-                className={inputClass}
-              >
-                <option value="">None</option>
-                {games.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.name}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field label="OBS source that shows the game">
-              {sources.length > 0 ? (
-                <select
-                  value={form.obs_capture_source}
-                  onChange={(e) => edit({ obs_capture_source: e.target.value })}
-                  className={inputClass}
-                >
-                  <option value="">Choose source…</option>
-                  {[...new Set([form.obs_capture_source, ...sources])].filter(Boolean).map((src) => (
-                    <option key={src} value={src}>
-                      {src}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  type="text"
-                  value={form.obs_capture_source}
-                  onChange={(e) => edit({ obs_capture_source: e.target.value })}
-                  placeholder="Connect OBS to see a list"
-                  className={inputClass}
-                />
-              )}
-            </Field>
-          </div>
-          {form.game_type ? (
-            <CheckRow
-              label="Save players' songs as clips"
-              hint={`For players with a linked game tag and Auto-save turned on. Clips delete after ${formatClipRetention(cab.clip_retention_days)}.`}
-              checked={!form.auto_save_disabled}
-              onChange={(on) => edit({ auto_save_disabled: !on })}
-            />
-          ) : null}
-          <CheckRow
-            label="Low-bandwidth live view"
-            hint="Streams live view in 720p to save the cab's upload speed. Clips keep full quality."
-            checked={form.low_bitrate_preview}
-            onChange={(on) => edit({ low_bitrate_preview: on })}
+        <div className="space-y-4">
+          <CabTabList
+            cabID={cab.id}
+            tab={tab}
+            onTab={onTab}
+            attention={lowDisk !== null ? { storage: "low disk space" } : {}}
           />
-          <button type="submit" disabled={!dirty || saving} className={primaryButton}>
-            {saving ? "Saving…" : "Save"}
-          </button>
-        </form>
+          {/* noValidate: the browser cannot point at a field on a hidden tab. The save bar says what is wrong. */}
+          <form
+            id={formID}
+            noValidate
+            onSubmit={(e) => {
+              e.preventDefault();
+              void save();
+            }}
+          >
+            <CabTabPanel cabID={cab.id} id="setup" tab={tab}>
+              <div className="space-y-3">
+                <Field label="Name">
+                  <input
+                    type="text"
+                    maxLength={80}
+                    value={form.name}
+                    onChange={(e) => editBasics({ name: e.target.value })}
+                    className={inputClass}
+                  />
+                </Field>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Field label="Game to detect">
+                    <select
+                      value={form.game_type}
+                      onChange={(e) => editBasics({ game_type: e.target.value })}
+                      className={inputClass}
+                    >
+                      <option value="">None</option>
+                      {games.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="OBS source that shows the game">
+                    {sources.length > 0 ? (
+                      <select
+                        value={form.obs_capture_source}
+                        onChange={(e) => editBasics({ obs_capture_source: e.target.value })}
+                        className={inputClass}
+                      >
+                        <option value="">Choose source…</option>
+                        {[...new Set([form.obs_capture_source, ...sources])]
+                          .filter(Boolean)
+                          .map((src) => (
+                            <option key={src} value={src}>
+                              {src}
+                            </option>
+                          ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={form.obs_capture_source}
+                        onChange={(e) => editBasics({ obs_capture_source: e.target.value })}
+                        placeholder="Connect OBS to see a list"
+                        className={inputClass}
+                      />
+                    )}
+                  </Field>
+                </div>
+                {form.game_type ? (
+                  <CheckRow
+                    label="Save players' songs as clips"
+                    hint={`For players with a linked game tag and Auto-save turned on. Clips delete after ${formatClipRetention(cab.clip_retention_days)}.`}
+                    checked={!form.auto_save_disabled}
+                    onChange={(on) => editBasics({ auto_save_disabled: !on })}
+                  />
+                ) : null}
+                <CheckRow
+                  label="Low-bandwidth live view"
+                  hint="Streams live view in 720p to save the cab's upload speed. Clips keep full quality."
+                  checked={form.low_bitrate_preview}
+                  onChange={(on) => editBasics({ low_bitrate_preview: on })}
+                />
+              </div>
+            </CabTabPanel>
+            <CabTabPanel cabID={cab.id} id="storage" tab={tab}>
+              <CabStorageSettings
+                cab={cab}
+                edits={edits.storage}
+                onEdit={(patch) =>
+                  setEdits((prev) => ({ ...prev, storage: { ...prev.storage, ...patch } }))
+                }
+              />
+            </CabTabPanel>
+            <CabTabPanel cabID={cab.id} id="recording" tab={tab}>
+              <CabRecording
+                api={api}
+                cab={cab}
+                act={act}
+                confirm={confirm}
+                splitMinutes={edits.splitMinutes ?? cab.split_minutes}
+                onSplitMinutes={(splitMinutes) => setEdits((prev) => ({ ...prev, splitMinutes }))}
+              />
+            </CabTabPanel>
+          </form>
+          <CabTabPanel cabID={cab.id} id="tools" tab={tab}>
+            <div className="space-y-5">
+              <div className="space-y-3">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={Boolean(noDetection) || job?.running}
+                    onClick={() =>
+                      void runJob("detection", () => api.testCabDetection(cab.id), 45_000)
+                    }
+                    className={plainButton}
+                  >
+                    Test detection
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(noSplit) || job?.running}
+                    onClick={() => void runJob("split", () => api.splitDVR(cab.id), 90_000)}
+                    className={plainButton}
+                  >
+                    Test recording
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!cab.online || job?.running}
+                    onClick={() => void restart()}
+                    className={plainButton}
+                  >
+                    Restart
+                  </button>
+                  {/* An offline cab has the same steps in its setup checklist. */}
+                  {cab.online ? (
+                    <button
+                      type="button"
+                      aria-expanded={pairing}
+                      onClick={() => setPairing((prev) => !prev)}
+                      className={plainButton}
+                    >
+                      Pair another PC
+                    </button>
+                  ) : null}
+                </div>
+                {noDetection || noSplit ? (
+                  <p className="text-xs text-subtle">{noDetection || noSplit}</p>
+                ) : null}
+                {job ? <Notice tone={job.tone}>{job.message}</Notice> : null}
+                {job?.detection ? <DetectionResult result={job.detection} /> : null}
+                {pairing && cab.online ? (
+                  <div className="space-y-3 rounded-md border border-border bg-bg p-3.5">
+                    <p className="text-sm font-medium text-ink">
+                      The current PC keeps working until the new one pairs.
+                    </p>
+                    <PairPC api={api} cabID={cab.id} publicURL={publicURL} act={act} />
+                  </div>
+                ) : null}
+              </div>
 
-        <CabStorageSettings api={api} cab={cab} act={act} />
-        <CabRecording api={api} cab={cab} act={act} onRefresh={onRefresh} />
-
-        <div className="space-y-3 border-t border-border/70 pt-4">
-          <h4 className="text-sm font-semibold text-ink">Tests &amp; pairing</h4>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={Boolean(noDetection) || job?.running}
-              onClick={() => void runJob("detection", () => api.testCabDetection(cab.id), 45_000)}
-              className={plainButton}
-            >
-              Test detection
-            </button>
-            <button
-              type="button"
-              disabled={Boolean(noSplit) || job?.running}
-              onClick={() => void runJob("split", () => api.splitDVR(cab.id), 90_000)}
-              className={plainButton}
-            >
-              Test recording
-            </button>
-            <button
-              type="button"
-              disabled={!cab.online || job?.running}
-              onClick={() => void restart()}
-              className={plainButton}
-            >
-              Restart
-            </button>
-            {/* An offline cab has the same steps in its setup checklist. */}
-            {cab.online ? (
-              <button
-                type="button"
-                aria-expanded={pairing}
-                onClick={() => setPairing((prev) => !prev)}
-                className={plainButton}
-              >
-                Pair another PC
-              </button>
-            ) : null}
-          </div>
-          {noDetection || noSplit ? (
-            <p className="text-xs text-subtle">{noDetection || noSplit}</p>
-          ) : null}
-          {job ? <Notice tone={job.tone}>{job.message}</Notice> : null}
-          {job?.detection ? <DetectionResult result={job.detection} /> : null}
+              <CabDiagnostics api={api} cab={cab} act={act} />
+              <CabLogViewer api={api} cab={cab} visible={tab === "tools"} />
+            </div>
+          </CabTabPanel>
         </div>
 
-        <CabDiagnostics api={api} cab={cab} act={act} />
-
-        <CabLogViewer api={api} cab={cab} />
+        <CabSaveBar
+          changes={changes}
+          formID={formID}
+          saving={saving}
+          onDiscard={() => setEdits(NO_EDITS)}
+        />
       </div>
     </CollapsibleCard>
   );

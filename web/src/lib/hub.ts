@@ -58,6 +58,26 @@ export function songClipTitle(
   return [name, title, stats].filter(Boolean).join(" ");
 }
 
+const CLIP_CHART = String.raw`[SD]\d{1,2}|CO-OP`;
+const CLIP_SCORE = String.raw`PG|\d{1,3}k (?:${SCORE_GRADES.map(([, grade]) => grade.replace(/\+/g, "\\+")).join("|")}|F)(?: [A-Z]G)?`;
+const CLIP_TITLE = new RegExp(`^(.+?) (${CLIP_CHART})(?: (${CLIP_SCORE}))?$`);
+
+/**
+ * Splits an automatic title (see songClipTitle) into its parts, without the player's own name.
+ * Returns null for anything else, so that typed titles show exactly as typed.
+ */
+export function splitSongClipTitle(
+  title: string,
+  gameTags: string[],
+): { song: string; chart: string; score: string } | null {
+  const name = gameTags
+    .map((tag) => tag.split("#")[0].trim())
+    .find((n) => n && title.toUpperCase().startsWith(`${n.toUpperCase()} `));
+  if (!name) return null;
+  const parts = CLIP_TITLE.exec(title.slice(name.length + 1));
+  return parts && { song: parts[1], chart: parts[2], score: parts[3] ?? "" };
+}
+
 /** Shown on YouTube buttons in the demo, where they do nothing. */
 export const YOUTUBE_DEMO_HINT = "Available in non-demo mode";
 

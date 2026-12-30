@@ -571,7 +571,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
           role="alert"
           className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-black/85 px-5 text-center"
         >
-          <p className="max-w-sm text-sm leading-relaxed text-red-100">{mediaError}</p>
+          <p className="max-w-sm text-sm leading-relaxed text-danger-ink">{mediaError}</p>
           <button
             type="button"
             onClick={() => {
@@ -583,7 +583,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
                 void video.play().catch(() => {});
               }
             }}
-            className="inline-flex min-h-11 items-center justify-center rounded-xl bg-accent px-4 text-xs font-semibold text-white transition hover:bg-accent-hover"
+            className="inline-flex min-h-11 items-center justify-center rounded-md bg-accent px-4 text-sm font-medium text-on-accent transition hover:bg-accent-hover"
           >
             Retry
           </button>
@@ -594,7 +594,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
       {stalled && !mediaError ? (
         <div
           role="status"
-          className="pointer-events-none absolute top-4 right-4 rounded-full border border-white/15 bg-black/75 px-3 py-1 text-xs font-medium text-white shadow-md backdrop-blur-xs"
+          className="pointer-events-none absolute top-4 right-4 rounded-sm bg-black/75 px-3 py-1 text-xs font-medium text-white shadow-float"
         >
           Buffering…
         </div>
@@ -610,7 +610,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
             containerRef.current?.focus({ preventScroll: true });
             togglePlay(false);
           }}
-          className="absolute top-1/2 left-1/2 flex h-14 w-14 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/25 bg-black/65 text-white shadow-lg backdrop-blur-xs transition hover:scale-105 hover:bg-black/80"
+          className="absolute top-1/2 left-1/2 flex h-14 w-14 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/70 text-white transition hover:bg-black/85"
         >
           <svg className="ml-0.5 h-7 w-7" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path d="M8 5.14v14l11-7-11-7z" />
@@ -618,17 +618,17 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
         </button>
       ) : null}
 
-      {/* On-screen feedback pill (YouTube-style OSD) */}
+      {/* On-screen feedback for keyboard shortcuts */}
       {osdText ? (
         <div
           aria-live="polite"
-          className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 rounded-full border border-white/15 bg-black/75 px-3.5 py-1 font-mono text-xs font-semibold text-white shadow-md backdrop-blur-xs"
+          className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 rounded-sm bg-black/75 px-3.5 py-1 text-xs tabular-nums font-semibold text-white shadow-float"
         >
           {osdText}
         </div>
       ) : null}
 
-      {/* Bottom YouTube-style control overlay */}
+      {/* Bottom control overlay */}
       <div
         className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-3 pt-8 pb-2.5 transition-opacity duration-200 ${
           showControls
@@ -665,7 +665,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
         >
           {hoverSeekSec !== null ? (
             <div
-              className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded bg-black/85 px-1.5 py-0.5 font-mono text-[11px] font-medium text-white shadow"
+              className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded-sm bg-black/85 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-white"
               style={{ left: `${hoverSeekPct}%` }}
             >
               {formatPlayerTime(hoverSeekSec)}
@@ -678,12 +678,12 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
               style={{ width: `${bufferedPct}%` }}
             />
             <div
-              className="absolute inset-y-0 left-0 bg-indigo-400"
+              className="absolute inset-y-0 left-0 bg-accent"
               style={{ width: `${playedPct}%` }}
             />
           </div>
           <span
-            className={`pointer-events-none absolute h-3 w-3 -translate-x-1/2 rounded-full bg-indigo-400 shadow transition-opacity ${
+            className={`pointer-events-none absolute h-3 w-3 -translate-x-1/2 rounded-full bg-accent transition-opacity ${
               draggingSeek ? "scale-110 opacity-100" : "opacity-0 group-hover/seek:opacity-100"
             }`}
             style={{ left: `${playedPct}%` }}
@@ -700,7 +700,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
               aria-label={playing ? "Pause (k)" : "Play (k)"}
               title={playing ? "Pause (k)" : "Play (k)"}
               onClick={() => togglePlay(false)}
-              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-md text-white/95 transition hover:bg-white/15 hover:text-white"
+              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-sm text-white/95 transition hover:bg-white/15 hover:text-white"
             >
               {playing ? (
                 <svg className="h-5 w-5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -719,7 +719,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
               aria-label="Previous frame (,)"
               title="Previous frame (,)"
               onClick={() => stepFrame(-1)}
-              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
+              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-sm text-white/90 transition hover:bg-white/15 hover:text-white"
             >
               <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                 <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z" />
@@ -732,7 +732,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
               aria-label="Next frame (.)"
               title="Next frame (.)"
               onClick={() => stepFrame(1)}
-              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
+              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-sm text-white/90 transition hover:bg-white/15 hover:text-white"
             >
               <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                 <path d="M16 6h2v12h-2zM6 6l8.5 6L6 18z" />
@@ -746,7 +746,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
                 aria-label={effectiveVolume === 0 ? "Unmute (m)" : "Mute (m)"}
                 title={effectiveVolume === 0 ? "Unmute (m)" : "Mute (m)"}
                 onClick={toggleMute}
-                className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
+                className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-sm text-white/90 transition hover:bg-white/15 hover:text-white"
               >
                 {effectiveVolume === 0 ? (
                   <svg className="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -778,7 +778,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
             </div>
 
             {/* Timestamp */}
-            <div className="ml-1 truncate font-mono text-[11px] text-white/90 sm:text-xs">
+            <div className="ml-1 truncate text-[11px] tabular-nums text-white/90 sm:text-xs">
               {formatPlayerTime(currentTime)}{" "}
               <span className="text-white/55">/ {formatPlayerTime(duration)}</span>
             </div>
@@ -795,7 +795,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
                 aria-label="Playback speed"
                 title="Playback speed (Shift + < / >)"
                 onClick={() => setSpeedMenuOpen((open) => !open)}
-                className="flex h-8 min-w-[2.75rem] pointer-coarse:h-11 items-center justify-center rounded-md px-2 font-mono text-xs font-semibold text-white/95 transition hover:bg-white/15 hover:text-white"
+                className="flex h-8 min-w-[2.75rem] pointer-coarse:h-11 items-center justify-center rounded-sm px-2 text-xs font-semibold tabular-nums text-white/95 transition hover:bg-white/15 hover:text-white"
               >
                 {formatRateLabel(playbackRate)}
               </button>
@@ -808,7 +808,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
                   }}
                   // Scrolls when the player is too small for the whole list.
                   style={{ maxHeight: Math.max(96, (containerRef.current?.clientHeight ?? 320) - 72) }}
-                  className="absolute right-0 bottom-10 pointer-coarse:bottom-12 z-30 min-w-[7.5rem] overflow-y-auto overscroll-contain rounded-xl border border-white/15 bg-neutral-900/95 p-1 shadow-xl backdrop-blur-md"
+                  className="absolute right-0 bottom-10 pointer-coarse:bottom-12 z-30 min-w-[7.5rem] overflow-y-auto overscroll-contain rounded-md border border-border-strong bg-elevated p-1 shadow-float"
                 >
                   {PLAYBACK_RATES.map((rate) => {
                     const active = Math.abs(playbackRate - rate) < 0.01;
@@ -820,10 +820,10 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
                         tabIndex={-1}
                         aria-checked={active}
                         onClick={() => setRate(rate)}
-                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 pointer-coarse:min-h-11 font-mono text-xs transition ${
+                        className={`flex w-full items-center justify-between rounded-sm px-2.5 py-1.5 pointer-coarse:min-h-11 text-xs tabular-nums transition ${
                           active
-                            ? "bg-indigo-500/25 font-semibold text-indigo-200"
-                            : "text-white/85 hover:bg-white/10 hover:text-white"
+                            ? "bg-border font-semibold text-ink"
+                            : "text-muted hover:bg-border hover:text-ink"
                         }`}
                       >
                         <span>{rate === 1 ? "1× (Normal)" : formatRateLabel(rate)}</span>
@@ -831,7 +831,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
                       </button>
                     );
                   })}
-                  <div className="mt-1 border-t border-white/10 px-2.5 pt-1 pb-0.5 text-[10px] text-white/45">
+                  <div className="mt-1 border-t border-border-strong px-2.5 pt-1 pb-0.5 text-[11px] text-muted">
                     Shift + &lt; / &gt;
                   </div>
                 </MenuList>
@@ -844,7 +844,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
               aria-label={isFullscreen ? "Exit fullscreen (f)" : "Fullscreen (f)"}
               title={isFullscreen ? "Exit fullscreen (f)" : "Fullscreen (f)"}
               onClick={toggleFullscreen}
-              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-md text-white/90 transition hover:bg-white/15 hover:text-white"
+              className="flex h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-9 items-center justify-center rounded-sm text-white/90 transition hover:bg-white/15 hover:text-white"
             >
               {isFullscreen ? (
                 <svg className="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">

@@ -5,6 +5,7 @@ import {
   formatResultShort,
   slugify,
   songClipTitle,
+  splitSongClipTitle,
   upsertByID,
 } from "./hub";
 
@@ -40,6 +41,28 @@ describe("hub helpers", () => {
     expect(formatExpiresIn("2026-06-01T12:35:00Z", now)).toBe("in 35m");
     expect(formatExpiresIn("2026-06-01T14:15:00Z", now)).toBe("in 2h 15m");
     expect(formatExpiresIn("2026-06-03T15:00:00Z", now)).toBe("in 2d 3h");
+  });
+
+  it("splits automatic clip titles and leaves the others alone", () => {
+    const tags = ["NOVA#7410"];
+    const made = (song: string, player: Parameters<typeof songClipTitle>[1]) =>
+      splitSongClipTitle(songClipTitle(song, player), tags);
+    const nova = { raw_tag: "NOVA#7410", chart: "S21", score: 946_500, plate: "ROUGH" };
+    expect(made("Gargoyle", nova)).toEqual({ song: "Gargoyle", chart: "S21", score: "946k AA+ RG" });
+    expect(made("Gargoyle", { ...nova, score: 1_000_000 })).toMatchObject({ chart: "S21", score: "PG" });
+    expect(made("Gargoyle", { ...nova, chart: "CO-OP", score: 0, plate: "" })).toEqual({
+      song: "Gargoyle",
+      chart: "CO-OP",
+      score: "",
+    });
+    // Every grade must be known here, or those clips would show the long title.
+    for (const score of [1, 500_000, 700_000, 900_000, 975_000, 995_000]) {
+      expect(made("Final Audition 2 S21", { ...nova, score, plate: "" })?.song).toBe("Final Audition 2 S21");
+    }
+    expect(made("", nova)).toBeNull();
+    expect(made("Gargoyle", { ...nova, raw_tag: "BOB#2222" })).toBeNull();
+    expect(splitSongClipTitle("NOVA tournament finals", tags)).toBeNull();
+    expect(splitSongClipTitle("NOVA Gargoyle S21 946k AA+ RG", [])).toBeNull();
   });
 
   it("formats results, clip titles, and durations", () => {

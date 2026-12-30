@@ -19,6 +19,7 @@ import {
 } from "./playTimelineMath";
 import { TimelineHoverCard } from "./TimelineHoverCard";
 import {
+  LANE_LABEL_SIZE,
   computeLaneLabelPlacements,
   formatShortPlayerLabel,
   getPlayerColor,
@@ -37,6 +38,9 @@ interface AnchorState {
   key: string;
   anchorX: number;
 }
+
+/** Room that the "Now" label and half of a clock label need. */
+const NOW_LABEL_PX = 60;
 
 function rawSpanLabel(item: LayoutPlaySpan): string {
   return item.span.label?.trim() || (item.span.basic_mode ? "Basic Mode" : `P${item.side}`);
@@ -105,6 +109,7 @@ export function PlayTimelineBar({
           displayLabel: formatShortPlayerLabel(rawSpanLabel(item)),
         })),
         canvasPx,
+        LANE_LABEL_SIZE,
       ),
       2: computeLaneLabelPlacements(
         layout.lanes[2].map((item) => ({
@@ -113,6 +118,7 @@ export function PlayTimelineBar({
           displayLabel: formatShortPlayerLabel(rawSpanLabel(item)),
         })),
         canvasPx,
+        LANE_LABEL_SIZE,
       ),
     };
   }, [canvasPx, layout, timeline.anonymized]);
@@ -322,13 +328,13 @@ export function PlayTimelineBar({
         />
       ) : null}
 
-      <div className="relative flex overflow-hidden rounded-lg border border-border/80 bg-bg/85">
+      <div className="relative flex overflow-hidden rounded-md border border-border/80 bg-bg/85">
         {/* Fixed lane labels */}
         <div className="flex shrink-0 flex-col border-r border-border/60 bg-bg/95 py-1.5 pl-2 pr-1.5">
-          <span className="flex h-5 items-center font-mono text-[9px] font-semibold leading-none text-subtle">
+          <span className="flex h-5 items-center text-[11px] font-semibold leading-none text-subtle">
             P1
           </span>
-          <span className="flex h-5 items-center font-mono text-[9px] font-semibold leading-none text-subtle">
+          <span className="flex h-5 items-center text-[11px] font-semibold leading-none text-subtle">
             P2
           </span>
           <span className="mt-1 h-3.5" aria-hidden="true" />
@@ -399,9 +405,9 @@ export function PlayTimelineBar({
                             ? "px-1.5"
                             : "px-0";
 
-                      const cls = `absolute inset-y-0 flex items-center rounded-[3px] border text-left transition-opacity ${padClass} ${
+                      const cls = `absolute inset-y-0 flex items-center rounded-sm border text-left transition-opacity ${padClass} ${
                         isPeeked
-                          ? `z-20 overflow-hidden shadow-md shadow-black/60 ${color.barPeek}`
+                          ? `z-20 overflow-hidden shadow-float ${color.barPeek}`
                           : `overflow-clip ${color.bar} ${color.barHover}`
                       } ${dimmed ? "opacity-25" : ""} ${
                         emphasized ? "brightness-115 ring-1 ring-white/80" : ""
@@ -435,8 +441,8 @@ export function PlayTimelineBar({
                         <span
                           className={
                             isPeeked
-                              ? "whitespace-nowrap text-[10px] font-medium leading-none"
-                              : "sticky left-0 max-w-full truncate text-[10px] font-medium leading-none"
+                              ? "whitespace-nowrap text-[11px] font-medium leading-none"
+                              : "sticky left-0 max-w-full truncate text-[11px] font-medium leading-none"
                           }
                         >
                           {shortLabel}
@@ -450,7 +456,7 @@ export function PlayTimelineBar({
                         (placement.mode === "outside-right" || placement.mode === "outside-left") ? (
                           <span
                             aria-hidden="true"
-                            className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[10px] font-medium leading-none transition-opacity ${color.spillText} ${
+                            className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-medium leading-none transition-opacity ${color.spillText} ${
                               dimmed ? "opacity-25" : ""
                             }`}
                             style={
@@ -533,9 +539,10 @@ export function PlayTimelineBar({
               ))}
 
               {/* Time axis */}
-              <div className="relative mt-1 h-3.5 font-mono text-[10px] leading-none text-subtle">
+              <div className="relative mt-1 h-3.5 text-[11px] leading-none tabular-nums text-subtle">
                 {ticks.map((tick) =>
-                  tick.leftPct < 2 ? null : (
+                  // Leave out ticks that would run into the lane labels or "Now".
+                  tick.leftPct < 2 || ((100 - tick.leftPct) / 100) * canvasPx < NOW_LABEL_PX ? null : (
                     <span
                       key={tick.ms}
                       className={`absolute top-0 -translate-x-1/2 whitespace-nowrap ${
@@ -564,9 +571,9 @@ export function PlayTimelineBar({
             <button
               type="button"
               onClick={jumpToLive}
-              className="absolute right-1.5 top-1.5 z-10 cursor-pointer rounded-full border border-border-strong bg-surface/95 px-2 py-0.5 text-[10px] font-semibold text-ink shadow-md shadow-black/50 backdrop-blur-xs transition hover:bg-elevated"
+              className="absolute right-1.5 top-1.5 z-10 cursor-pointer rounded-sm border border-border-strong bg-elevated px-2 py-0.5 text-[11px] font-medium text-ink shadow-float transition hover:bg-border"
             >
-              Now →
+              Back to now
             </button>
           ) : null}
         </div>
@@ -608,14 +615,14 @@ export function PlayTimelineBar({
                     return summary.key;
                   });
                 }}
-                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-tight transition ${
+                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-sm border px-2 py-0.5 text-[11px] font-medium leading-tight transition ${
                   isPinned ? color.chipActive : color.chipIdle
                 }`}
               >
-                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`} aria-hidden="true" />
+                <span className={`h-2 w-2 shrink-0 rounded-xs ${color.dot}`} aria-hidden="true" />
                 <span className="max-w-[140px] truncate">
                   {summary.shortLabel}
-                  {summary.isMe ? <span className="ml-1 opacity-75">(you)</span> : null}
+                  {summary.isMe && summary.shortLabel !== "You" ? <span className="ml-1 opacity-75">(you)</span> : null}
                 </span>
               </button>
             );

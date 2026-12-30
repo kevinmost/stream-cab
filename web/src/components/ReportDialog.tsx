@@ -120,7 +120,7 @@ export function ReportDialog({
       onClose={() => {
         if (!dialogRef.current?.open) onClose();
       }}
-      className="confirm-dialog m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-2xl border border-border-strong bg-surface p-0 text-ink shadow-2xl shadow-black/60"
+      className="confirm-dialog m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-lg border border-border-strong bg-surface p-0 text-ink shadow-float"
     >
       {report ? (
         <div className="space-y-4 p-5 sm:p-6">
@@ -129,7 +129,7 @@ export function ReportDialog({
               id={titleId}
               ref={resultRef}
               tabIndex={-1}
-              className="text-base font-semibold tracking-tight text-ink outline-none"
+              className="text-base font-semibold text-ink outline-none"
             >
               Report saved
             </h2>
@@ -137,7 +137,7 @@ export function ReportDialog({
               Send this code to the person who runs Stream Cab. It lets them look up what happened.
             </p>
           </div>
-          <p className="rounded-xl border border-border bg-bg px-3 py-3 text-center font-mono text-xl font-semibold tracking-wider text-ink select-all">
+          <p className="rounded-md border border-border bg-bg px-3 py-3 text-center font-mono text-xl font-semibold tracking-wider text-ink select-all">
             {report.code}
           </p>
           <p className="text-xs text-subtle">
@@ -154,7 +154,7 @@ export function ReportDialog({
       ) : (
         <form onSubmit={(e) => void submit(e)} className="space-y-4 p-5 sm:p-6">
           <div className="space-y-1">
-            <h2 id={titleId} className="text-base font-semibold tracking-tight text-ink">
+            <h2 id={titleId} className="text-base font-semibold text-ink">
               Report a problem
             </h2>
             {clip ? (

@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { APIError, type ArcadeAPI } from "../lib/api";
 import {
+  clipPlayedMs,
+  formatSessionDay,
+  formatSessionTimes,
+  groupClipSessions,
+} from "../lib/clipSessions";
+import {
   type ClipFilterState,
   DEFAULT_CLIP_FILTER,
   clipIsFailed,
@@ -11,7 +17,7 @@ import { arcadeLoginURL, scrollBehavior, upsertByID } from "../lib/hub";
 import { clipRetentionText, clipsFullMessage } from "../lib/storage";
 import type { CabView, ClipItem, JobItem, PlayerAccess } from "../types";
 import { AccessGate } from "./AccessGate";
-import { ClipCard } from "./ClipCard";
+import { ClipRow, clipRowID } from "./ClipRow";
 import { useConfirmDialog } from "./ConfirmDialog";
 import { LiveView } from "./LiveView";
 import { LowSpaceBanner } from "./LowSpaceBanner";
@@ -42,7 +48,9 @@ export interface PlayerViewProps {
   onAlert: (msg: string) => void;
 }
 
-const CLIPS_PAGE_SIZE = 10;
+const CLIPS_PAGE_SIZE = 20;
+/** How long a clip that was just saved by hand stands out in the list. */
+const NEW_CLIP_MS = 4_000;
 
 export function PlayerView({
   api,
@@ -70,6 +78,7 @@ export function PlayerView({
 }: PlayerViewProps) {
   const { confirm, dialog: confirmDialog } = useConfirmDialog();
   const [activeClipID, setActiveClipID] = useState<string | null>(null);
+  const [newClipID, setNewClipID] = useState<string | null>(null);
   const [clipFilter, setClipFilter] = useState<ClipFilterState>(DEFAULT_CLIP_FILTER);
   const [visibleClipCount, setVisibleClipCount] = useState(CLIPS_PAGE_SIZE);
   const [uploadingClipIDs, setUploadingClipIDs] = useState<Set<string>>(() => new Set());
@@ -110,23 +119,18 @@ export function PlayerView({
   }, [activeClipID, clips]);
 
   const approved = access.status === "approved";
-  const hasLinkedTag = useMemo(
-    () => Object.values(gameTags || {}).some((tag) => Boolean(tag?.trim())),
+  const ownTags = useMemo(
+    () => Object.values(gameTags || {}).filter((tag) => Boolean(tag?.trim())),
     [gameTags],
   );
+  const hasLinkedTag = ownTags.length > 0;
   const autoClipsAvailable = useMemo(
     () => cabs.some((c) => Boolean(c.game_type?.trim()) && !c.auto_save_disabled),
     [cabs],
   );
 
   const sortedClips = useMemo(
-    () =>
-      clips.toSorted(
-        (a, b) =>
-          new Date(b.created_at).getTime() - new Date(a.created_at).getTime() ||
-          // Songs auto-saved in one batch share created_at.
-          new Date(b.start_time).getTime() - new Date(a.start_time).getTime(),
-      ),
+    () => clips.toSorted((a, b) => clipPlayedMs(b) - clipPlayedMs(a)),
     [clips],
   );
 
@@ -148,10 +152,30 @@ export function PlayerView({
   const showCabFilter = cabs.length > 1 || Boolean(clipFilter.cabID);
   const showClipFilterBar = sortedClips.length > 1 || clipFilterActive;
 
-  // Keep the playing clip mounted when newer clips push it past the visible count.
-  const activeClipIndex = filteredClips.findIndex((c) => c.id === activeClipID);
-  const visibleClips = filteredClips.slice(0, Math.max(visibleClipCount, activeClipIndex + 1));
-  const hiddenClipCount = filteredClips.length - visibleClips.length;
+  // Keep the playing clip mounted when newer clips push it past the visible count, and show a clip
+  // that was just saved, which can be from hours ago.
+  const lastNeededIndex = filteredClips.findLastIndex(
+    (c) => c.id === activeClipID || c.id === newClipID,
+  );
+  const shownClipCount = Math.min(
+    filteredClips.length,
+    Math.max(visibleClipCount, lastNeededIndex + 1),
+  );
+  const hiddenClipCount = filteredClips.length - shownClipCount;
+  const sessions = useMemo(() => {
+    let left = shownClipCount;
+    return groupClipSessions(filteredClips).flatMap((session) => {
+      const shown = session.clips.slice(0, left);
+      left -= shown.length;
+      return shown.length > 0 ? [{ ...session, shown }] : [];
+    });
+  }, [filteredClips, shownClipCount]);
+
+  useEffect(() => {
+    if (!newClipID) return;
+    const timer = window.setTimeout(() => setNewClipID(null), NEW_CLIP_MS);
+    return () => window.clearTimeout(timer);
+  }, [newClipID]);
 
   const cabByID = useMemo(() => new Map(cabs.map((c) => [c.id, c])), [cabs]);
 
@@ -188,8 +212,14 @@ export function PlayerView({
           clip,
         ),
       );
+      setNewClipID(clip.id);
       window.requestAnimationFrame(() => {
-        clipsSectionRef.current?.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+        const row = document.getElementById(clipRowID(clip.id));
+        // The list's filters can hide the row.
+        (row ?? clipsSectionRef.current)?.scrollIntoView({
+          behavior: scrollBehavior(),
+          block: row ? "center" : "start",
+        });
       });
     },
     [onClipsUpdated],
@@ -262,7 +292,7 @@ export function PlayerView({
     [api, confirm, onAlert, onClipsUpdated],
   );
 
-  const showCabName = cabs.length > 1;
+  const hasManyCabs = cabs.length > 1;
   // Why new songs are not saved, if they are not.
   const noticeMessage = !approved
     ? ""
@@ -291,7 +321,7 @@ export function PlayerView({
             <button
               type="button"
               onClick={() => setReport({})}
-              className="min-h-11 shrink-0 rounded-xl border border-border-strong bg-elevated px-3.5 text-xs font-semibold text-ink transition hover:bg-border"
+              className="-mr-2 min-h-11 shrink-0 rounded-md px-2 text-xs font-medium text-muted transition hover:text-ink hover:underline"
             >
               Report a problem
             </button>
@@ -302,36 +332,36 @@ export function PlayerView({
           <p
             key={cab.id}
             role="status"
-            className="rounded-xl border border-warn/35 bg-warn/10 px-3.5 py-2.5 text-xs text-amber-200"
+            className="rounded-md border border-warn/35 bg-warn/10 px-3.5 py-2.5 text-xs text-warn-ink"
           >
-            {showCabName ? `${cab.name}: ` : ""}
+            {hasManyCabs ? `${cab.name}: ` : ""}
             {message}
           </p>
         ))}
 
         {noticeMessage && sortedClips.length > 0 ? (
-          <p className="rounded-xl border border-border bg-surface/70 px-3.5 py-2.5 text-xs text-muted">
+          <p className="rounded-md border border-border bg-surface/70 px-3.5 py-2.5 text-xs text-muted">
             {noticeMessage}
           </p>
         ) : null}
 
         {showClipFilterBar ? (
-          <div className="space-y-2.5 rounded-2xl border border-border bg-surface/70 p-3">
+          <div className="space-y-2.5">
             <div className="relative">
               <input
                 type="search"
                 aria-label="Search clips"
-                placeholder="Search clips (song, chart, cab)…"
+                placeholder="Search by song, chart, or cab"
                 value={clipFilter.query}
                 onChange={(e) => updateClipFilter((prev) => ({ ...prev, query: e.target.value }))}
-                className="min-h-11 w-full rounded-xl border border-border-strong bg-bg px-3.5 pr-12 text-base text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:min-h-9 sm:pr-10 sm:text-sm"
+                className="min-h-11 w-full rounded-md border border-control bg-bg px-3.5 pr-12 text-base text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:min-h-9 sm:pr-10 sm:text-sm"
               />
               {clipFilter.query ? (
                 <button
                   type="button"
                   aria-label="Clear clip search"
                   onClick={() => updateClipFilter((prev) => ({ ...prev, query: "" }))}
-                  className="absolute inset-y-0 right-0 inline-flex min-w-11 items-center justify-center rounded-r-xl text-sm font-semibold text-subtle transition hover:text-ink sm:min-w-9"
+                  className="absolute inset-y-0 right-0 inline-flex min-w-11 items-center justify-center rounded-r-md text-sm font-semibold text-subtle transition hover:text-ink sm:min-w-9"
                 >
                   ×
                 </button>
@@ -344,7 +374,7 @@ export function PlayerView({
                   <div
                     role="group"
                     aria-label="Filter clips by source"
-                    className="inline-flex flex-wrap items-center gap-1"
+                    className="inline-flex rounded-md border border-border bg-bg p-0.5"
                   >
                     {(
                       [
@@ -360,10 +390,10 @@ export function PlayerView({
                           type="button"
                           aria-pressed={active}
                           onClick={() => updateClipFilter((prev) => ({ ...prev, source: value }))}
-                          className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition sm:min-h-8 ${
+                          className={`min-h-11 rounded-sm px-3 text-xs font-medium transition sm:min-h-8 ${
                             active
-                              ? "border-accent/65 bg-accent/20 text-ink"
-                              : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
+                              ? "bg-elevated text-ink"
+                              : "text-muted hover:text-ink"
                           }`}
                         >
                           {label}
@@ -377,11 +407,11 @@ export function PlayerView({
                   <div
                     role="group"
                     aria-label="Filter clips by outcome"
-                    className="inline-flex flex-wrap items-center gap-1"
+                    className="inline-flex rounded-md border border-border bg-bg p-0.5"
                   >
                     {(
                       [
-                        ["all", "All"],
+                        ["all", "Any result"],
                         ["passed", "Passed"],
                         ["failed", "Failed"],
                       ] as const
@@ -393,10 +423,10 @@ export function PlayerView({
                           type="button"
                           aria-pressed={active}
                           onClick={() => updateClipFilter((prev) => ({ ...prev, outcome: value }))}
-                          className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition sm:min-h-8 ${
+                          className={`min-h-11 rounded-sm px-3 text-xs font-medium transition sm:min-h-8 ${
                             active
-                              ? "border-accent/65 bg-accent/20 text-ink"
-                              : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
+                              ? "bg-elevated text-ink"
+                              : "text-muted hover:text-ink"
                           }`}
                         >
                           {label}
@@ -413,7 +443,7 @@ export function PlayerView({
                     onChange={(e) =>
                       updateClipFilter((prev) => ({ ...prev, cabID: e.target.value }))
                     }
-                    className="min-h-11 rounded-lg border border-border-strong bg-bg px-2.5 text-base text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:min-h-8 sm:text-sm"
+                    className="min-h-11 rounded-md border border-control bg-bg px-2.5 text-base text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:min-h-8 sm:text-sm"
                   >
                     <option value="">All cabs</option>
                     {cabs.map((cab) => (
@@ -432,7 +462,7 @@ export function PlayerView({
                     <button
                       type="button"
                       onClick={resetClipFilter}
-                      className="min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 text-xs font-semibold text-ink transition hover:bg-border sm:min-h-8"
+                      className="min-h-11 rounded-md border border-border-strong bg-elevated px-2.5 text-sm font-medium text-ink transition hover:bg-border sm:min-h-8"
                     >
                       Clear filters
                     </button>
@@ -444,47 +474,65 @@ export function PlayerView({
         ) : null}
 
         {sortedClips.length === 0 ? (
-          <div className="rounded-2xl border border-border bg-surface px-5 py-8 text-center text-sm text-muted">
+          <div className="rounded-lg border border-border bg-surface px-5 py-8 text-center text-sm text-muted">
             {noticeMessage || "Songs you play show up here automatically."}
           </div>
         ) : filteredClips.length === 0 ? (
-          <div className="rounded-2xl border border-border bg-surface px-5 py-8 text-center">
+          <div className="rounded-lg border border-border bg-surface px-5 py-8 text-center">
             <p className="text-sm text-muted">No clips match your filters.</p>
             <button
               type="button"
               onClick={resetClipFilter}
-              className="mt-3 inline-flex min-h-11 items-center justify-center rounded-xl border border-border-strong bg-elevated px-4 text-sm font-semibold text-ink transition hover:bg-border sm:min-h-9"
+              className="mt-3 inline-flex min-h-11 items-center justify-center rounded-md border border-border-strong bg-elevated px-4 text-sm font-medium text-ink transition hover:bg-border sm:min-h-9"
             >
               Clear filters
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {visibleClips.map((clip) => {
-              const latestJob = latestJobByClipID.get(clip.id);
-              return (
-                <ClipCard
-                  key={clip.id}
-                  clip={clip}
-                  timezone={timezone}
-                  showCabName={showCabName}
-                  cabOnline={cabByID.get(clip.cab_id)?.online ?? true}
-                  latestJob={latestJob}
-                  youtubeConnected={youtubeConnected}
-                  needsReconnect={needsReconnect}
-                  connectHref={connectHref}
-                  youtubeDisabledHint={youtubeDisabledHint}
-                  isPlaying={activeClipID === clip.id}
-                  isUploadingToYT={uploadingClipIDs.has(clip.id)}
-                  isDeleting={deletingClipIDs.has(clip.id)}
-                  isRetryingJob={Boolean(latestJob && retryingJobIDs.has(latestJob.id))}
-                  onPlay={(clipID) => setActiveClipID(clipID)}
-                  onUpload={(c) => void handleUploadClip(c)}
-                  onDelete={(c) => void handleDeleteClip(c)}
-                  onReport={approved ? (c) => setReport({ clip: c }) : undefined}
-                  onRetryJob={onRetryJob}
-                />
-              );
+          <div>
+            {/* One flat list, so that a clip keeps playing when its session changes around it. */}
+            {sessions.flatMap((session) => {
+              const sessionCabs = new Map(session.clips.map((c) => [c.cab_id, c.cab_name || c.cab_id]));
+              return [
+                <SessionHeader
+                  key={`session-${session.clips.at(-1)?.id}`}
+                  day={formatSessionDay(session.startMs, timezone)}
+                  times={formatSessionTimes(session.startMs, session.endMs, timezone)}
+                  clipCount={session.clips.length}
+                  cabNames={hasManyCabs ? [...sessionCabs.values()] : []}
+                  offlineCabs={[...sessionCabs]
+                    .filter(([id]) => cabByID.get(id)?.online === false)
+                    .map(([, name]) => name)}
+                />,
+                ...session.shown.map((clip) => {
+                  const latestJob = latestJobByClipID.get(clip.id);
+                  return (
+                    <ClipRow
+                      key={clip.id}
+                      clip={clip}
+                      timezone={timezone}
+                      gameTags={ownTags}
+                      showCabName={sessionCabs.size > 1}
+                      cabOnline={cabByID.get(clip.cab_id)?.online ?? true}
+                      latestJob={latestJob}
+                      youtubeConnected={youtubeConnected}
+                      needsReconnect={needsReconnect}
+                      connectHref={connectHref}
+                      youtubeDisabledHint={youtubeDisabledHint}
+                      isOpen={activeClipID === clip.id}
+                      isNew={newClipID === clip.id}
+                      isUploadingToYT={uploadingClipIDs.has(clip.id)}
+                      isDeleting={deletingClipIDs.has(clip.id)}
+                      isRetryingJob={Boolean(latestJob && retryingJobIDs.has(latestJob.id))}
+                      onToggle={(id) => setActiveClipID((prev) => (prev === id ? null : id))}
+                      onUpload={(c) => void handleUploadClip(c)}
+                      onDelete={(c) => void handleDeleteClip(c)}
+                      onReport={approved ? (c) => setReport({ clip: c }) : undefined}
+                      onRetryJob={onRetryJob}
+                    />
+                  );
+                }),
+              ];
             })}
           </div>
         )}
@@ -492,8 +540,8 @@ export function PlayerView({
         {hiddenClipCount > 0 ? (
           <button
             type="button"
-            onClick={() => setVisibleClipCount(visibleClips.length + CLIPS_PAGE_SIZE)}
-            className="min-h-11 w-full rounded-xl border border-border-strong bg-elevated px-4 text-sm font-semibold text-ink transition hover:bg-border"
+            onClick={() => setVisibleClipCount(shownClipCount + CLIPS_PAGE_SIZE)}
+            className="min-h-11 w-full rounded-md border border-border-strong bg-elevated px-4 text-sm font-semibold text-ink transition hover:bg-border"
           >
             Show more ({hiddenClipCount})
           </button>
@@ -550,6 +598,38 @@ export function PlayerView({
           clip={report.clip}
           onClose={() => setReport(null)}
         />
+      ) : null}
+    </div>
+  );
+}
+
+/** A visit to the arcade, above its clips. */
+function SessionHeader({
+  day,
+  times,
+  clipCount,
+  cabNames,
+  offlineCabs,
+}: {
+  day: string;
+  times: string;
+  clipCount: number;
+  cabNames: string[];
+  offlineCabs: string[];
+}) {
+  const facts = [clipCount === 1 ? "1 clip" : `${clipCount} clips`, cabNames.join(", ")];
+  return (
+    <div className="flex flex-wrap items-baseline justify-between gap-x-4 pt-5 pb-2.5 first:pt-2">
+      <h3 className="text-sm font-semibold text-ink">
+        {day}
+        <span className="ml-2 font-normal tabular-nums text-muted">{times}</span>
+      </h3>
+      <p className="text-xs text-subtle">{facts.filter(Boolean).join(" · ")}</p>
+      {offlineCabs.length > 0 ? (
+        <p role="status" className="w-full pt-1 text-xs text-warn-ink">
+          {offlineCabs.join(" and ")} {offlineCabs.length === 1 ? "is" : "are"} offline. You can
+          watch, download, and upload these clips once it is back.
+        </p>
       ) : null}
     </div>
   );

@@ -47,17 +47,17 @@ export function AccessGate({
 
   if (status === "pending") {
     return (
-      <section className="rounded-2xl border border-warn/35 bg-warn/10 p-5 shadow-lg shadow-black/20 sm:p-6">
+      <section className="rounded-lg border border-warn/35 bg-warn/10 p-5 sm:p-6">
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-amber-100">Access request pending</h2>
-            <p className="mt-1.5 text-sm leading-relaxed text-amber-100/85">
+            <h2 className="text-base font-semibold text-warn-ink">Access request pending</h2>
+            <p className="mt-1.5 text-sm leading-relaxed text-warn-ink">
               Your request to join{" "}
-              <strong className="font-semibold text-white">{arcadeName}</strong>
+              <strong className="font-semibold text-ink">{arcadeName}</strong>
               {savedName ? (
                 <>
                   {" "}
-                  as <strong className="font-semibold text-white">{savedName}</strong>
+                  as <strong className="font-semibold text-ink">{savedName}</strong>
                 </>
               ) : null}{" "}
               is waiting for an arcade admin to approve it. This page refreshes automatically.
@@ -71,7 +71,7 @@ export function AccessGate({
         <button
           type="button"
           onClick={onRefresh}
-          className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl border border-warn/40 bg-bg/50 px-4 text-sm font-semibold text-amber-100 transition hover:bg-bg/80"
+          className="mt-4 inline-flex min-h-11 items-center justify-center rounded-md border border-warn/40 bg-bg/50 px-4 text-sm font-semibold text-warn-ink transition hover:bg-bg/80"
         >
           Check status
         </button>
@@ -81,10 +81,10 @@ export function AccessGate({
 
   if (status === "blocked") {
     return (
-      <section className="rounded-2xl border border-danger/35 bg-danger/10 p-5 shadow-lg shadow-black/20 sm:p-6">
-        <h2 className="text-base font-semibold text-red-100">Access blocked</h2>
-        <p className="mt-1.5 text-sm leading-relaxed text-red-100/85">
-          An admin of <strong className="font-semibold text-white">{arcadeName}</strong> has blocked
+      <section className="rounded-lg border border-danger/35 bg-danger/10 p-5 sm:p-6">
+        <h2 className="text-base font-semibold text-danger-ink">Access blocked</h2>
+        <p className="mt-1.5 text-sm leading-relaxed text-danger-ink">
+          An admin of <strong className="font-semibold text-ink">{arcadeName}</strong> has blocked
           your access. Contact the arcade if you think this is a mistake.
         </p>
       </section>
@@ -92,7 +92,7 @@ export function AccessGate({
   }
 
   return (
-    <section className="rounded-2xl border border-border bg-surface p-5 shadow-xl shadow-black/25 sm:p-6">
+    <section className="rounded-lg border border-border bg-surface p-5 sm:p-6">
       <h2 className="text-lg font-semibold text-ink">Request access to {arcadeName}</h2>
       <p className="mt-1.5 text-sm leading-relaxed text-muted">
         Pick a display name. Admins and players at this arcade can see it, but never your Google
@@ -102,7 +102,7 @@ export function AccessGate({
       {error ? (
         <div
           role="alert"
-          className="mt-4 rounded-xl border border-danger/35 bg-danger/10 px-3.5 py-2.5 text-sm text-red-200"
+          className="mt-4 rounded-md border border-danger/35 bg-danger/10 px-3.5 py-2.5 text-sm text-danger-ink"
         >
           {error}
         </div>
@@ -123,14 +123,14 @@ export function AccessGate({
             }}
             placeholder="Your handle or nickname"
             autoComplete="nickname"
-            className="min-h-11 w-full rounded-xl border border-border-strong bg-bg px-3.5 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+            className="min-h-11 w-full rounded-md border border-control bg-bg px-3.5 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
           />
         </label>
 
         <button
           type="submit"
           disabled={joining}
-          className="inline-flex min-h-11 w-full items-center justify-center rounded-xl bg-accent px-5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55 sm:w-auto"
+          className="inline-flex min-h-11 w-full items-center justify-center rounded-md bg-accent px-5 text-sm font-medium text-on-accent transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-elevated disabled:text-subtle sm:w-auto"
         >
           {joining ? "Submitting…" : "Request access"}
         </button>

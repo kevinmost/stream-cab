@@ -36,7 +36,7 @@ function InviteCodeList({
     return <p className="text-xs text-subtle">{emptyText}</p>;
   }
   return (
-    <ul className="divide-y divide-border rounded-xl border border-border bg-bg/50">
+    <ul className="divide-y divide-border rounded-md border border-border bg-bg/50">
       {invites.map((inv) => {
         const st = inviteStatus(inv);
         const revoking = Boolean(revokingCodes[inv.code]);
@@ -48,11 +48,7 @@ function InviteCodeList({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <code className="font-mono text-xs font-semibold text-ink">{inv.code}</code>
-                <span
-                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${st.className}`}
-                >
-                  {st.label}
-                </span>
+                <span className={`text-xs ${st.className}`}>{st.label}</span>
               </div>
               {inv.label ? (
                 <div className="mt-0.5 truncate text-xs text-subtle">{inv.label}</div>
@@ -63,7 +59,7 @@ function InviteCodeList({
                 <button
                   type="button"
                   onClick={() => onCopy(inv.code)}
-                  className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
+                  className="min-h-6 pointer-coarse:min-h-11 rounded-md border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
                 >
                   {copiedCode === inv.code ? "Copied ✓" : "Copy"}
                 </button>
@@ -71,7 +67,7 @@ function InviteCodeList({
                   type="button"
                   disabled={revoking}
                   onClick={() => onRevoke(inv.code)}
-                  className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="min-h-6 pointer-coarse:min-h-11 rounded-md border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-danger-ink transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {revoking ? "Revoking…" : "Revoke"}
                 </button>
@@ -327,11 +323,11 @@ function SuperAdminApp() {
     <main className="mx-auto flex min-h-screen w-full max-w-3xl flex-col px-4 py-10 sm:px-6 sm:py-12">
       <BrandHeader
         title="Stream Cab Super-Admin"
-        subtitle="Platform administration · Arcades & Super-Admins"
+        subtitle="Every arcade on this server, and who can run it"
         action={
           <a
             href="/admin"
-            className="inline-flex items-center rounded-xl border border-border bg-surface px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
+            className="inline-flex items-center rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
           >
             ← Admin Hub
           </a>
@@ -341,13 +337,13 @@ function SuperAdminApp() {
       {error ? (
         <div
           role="alert"
-          className="mb-4 flex items-start justify-between gap-3 rounded-xl border border-danger/35 bg-danger/10 px-4 py-3 text-sm text-red-200"
+          className="mb-4 flex items-start justify-between gap-3 rounded-md border border-danger/35 bg-danger/10 px-4 py-3 text-sm text-danger-ink"
         >
           <span>{error}</span>
           <button
             type="button"
             onClick={() => setError("")}
-            className="shrink-0 text-xs font-medium text-red-200/80 hover:text-white"
+            className="shrink-0 text-xs font-medium text-danger-ink hover:text-ink"
           >
             Dismiss
           </button>
@@ -357,13 +353,13 @@ function SuperAdminApp() {
       {status ? (
         <div
           role="status"
-          className="mb-4 flex items-start justify-between gap-3 rounded-xl border border-ok/35 bg-ok/10 px-4 py-3 text-sm text-emerald-200"
+          className="mb-4 flex items-start justify-between gap-3 rounded-md border border-ok/35 bg-ok/10 px-4 py-3 text-sm text-ok-ink"
         >
           <span>{status}</span>
           <button
             type="button"
             onClick={() => setStatus("")}
-            className="shrink-0 text-xs font-medium text-emerald-200/80 hover:text-white"
+            className="shrink-0 text-xs font-medium text-ok-ink hover:text-ink"
           >
             Dismiss
           </button>
@@ -371,34 +367,34 @@ function SuperAdminApp() {
       ) : null}
 
       {loading ? (
-        <div className="rounded-2xl border border-border bg-surface p-8 text-center text-sm text-muted">
-          Loading Super-Admin Console…
+        <div className="rounded-lg border border-border bg-surface p-8 text-center text-sm text-muted">
+          Loading…
         </div>
       ) : !me?.authenticated || !user ? (
-        <section className="rounded-2xl border border-border bg-surface p-6 shadow-xl shadow-black/25 sm:p-8">
-          <h2 className="text-xl font-bold tracking-tight text-ink">
+        <section className="rounded-lg border border-border bg-surface p-6 sm:p-8">
+          <h2 className="text-xl font-semibold text-ink">
             Sign in for Super-Admin access
           </h2>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-muted">
             Sign in with Google to open the Super-Admin console or redeem a one-time{" "}
-            <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">
+            <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap text-xs text-ink">
               SA-XXXX-XXXX
             </code>{" "}
             invite code. Only{" "}
-            <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">openid</code> is
+            <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap text-xs text-ink">openid</code> is
             requested.
           </p>
 
           {me?.needs_bootstrap ? (
             <div
               role="status"
-              className="mt-4 rounded-xl border border-indigo-400/40 bg-indigo-500/10 px-4 py-3 text-xs leading-relaxed text-indigo-100"
+              className="mt-4 rounded-md border border-border-strong bg-elevated px-4 py-3 text-xs leading-relaxed text-muted"
             >
-              <strong className="font-semibold text-white">First-time setup:</strong> No Hub
+              <strong className="font-semibold text-ink">First-time setup:</strong> No Hub
               Super-Admin is configured yet. Sign in with Google, fetch your one-time{" "}
-              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">SA-XXXX-XXXX</code>{" "}
+              <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap">SA-XXXX-XXXX</code>{" "}
               bootstrap code with{" "}
-              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">
+              <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap">
                 mise run vps:bootstrap-code
               </code>{" "}
               (or from server startup logs), and redeem it here.
@@ -408,19 +404,19 @@ function SuperAdminApp() {
           {me && !me.oauth_configured ? (
             <div
               role="status"
-              className="mt-4 rounded-xl border border-warn/35 bg-warn/10 px-4 py-3 text-xs leading-relaxed text-amber-200"
+              className="mt-4 rounded-md border border-warn/35 bg-warn/10 px-4 py-3 text-xs leading-relaxed text-warn-ink"
             >
               Google OAuth is not configured on this server yet. Set{" "}
-              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">GOOGLE_CLIENT_ID</code>{" "}
+              <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap">GOOGLE_CLIENT_ID</code>{" "}
               and{" "}
-              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">GOOGLE_CLIENT_SECRET</code>{" "}
+              <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap">GOOGLE_CLIENT_SECRET</code>{" "}
               to enable sign-in.
             </div>
           ) : (
             <div className="mt-6">
               <a
                 href={signInHref}
-                className="inline-flex items-center gap-2.5 rounded-xl bg-white px-5 py-2.5 text-sm font-semibold text-slate-900 shadow-md transition hover:bg-slate-100"
+                className="inline-flex items-center gap-2.5 rounded-md bg-white px-5 py-2.5 text-sm font-semibold text-[#1f1f1f] transition hover:bg-[#e8eaed]"
               >
                 <GoogleIcon />
                 <span>Sign in with Google</span>
@@ -431,27 +427,18 @@ function SuperAdminApp() {
       ) : (
         <div className="space-y-6">
           {/* Zero-PII session bar */}
-          <div className="space-y-3 rounded-2xl border border-border bg-surface px-4 py-3.5 shadow-md shadow-black/20">
+          <div className="space-y-3 rounded-lg border border-border bg-surface px-4 py-3.5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
-                <div
-                  aria-hidden="true"
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-indigo-400/35 bg-indigo-500/15 text-xs font-bold text-indigo-200"
-                >
-                  SA
-                </div>
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-ink">Signed in</span>
                     {me.is_super_admin ? (
-                      <span className="rounded-full border border-indigo-400/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
-                        Super-Admin
-                      </span>
+                      <span className="text-xs text-muted">Super-Admin</span>
                     ) : null}
                   </div>
                   <div className="text-xs text-muted">
-                    Zero Google profile data stored (opaque{" "}
-                    <code className="font-mono text-ink">openid</code> session)
+                    We store your account ID, not your name, email, or photo.
                   </div>
                 </div>
               </div>
@@ -459,7 +446,7 @@ function SuperAdminApp() {
               <div className="flex flex-wrap items-center gap-2">
                 <a
                   href="/admin"
-                  className="rounded-xl border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-border"
+                  className="rounded-md border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-border"
                 >
                   Admin Hub
                 </a>
@@ -467,14 +454,14 @@ function SuperAdminApp() {
                   type="button"
                   disabled={signingOut}
                   onClick={() => void handleSignOut()}
-                  className="rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                  className="rounded-md border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {signingOut ? "Signing out…" : "Sign out"}
                 </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-bg px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-bg px-3 py-2">
               <span className="shrink-0 text-[11px] font-medium text-subtle">
                 Account ID (<code className="font-mono text-muted">sub</code>):
               </span>
@@ -484,7 +471,7 @@ function SuperAdminApp() {
               <button
                 type="button"
                 onClick={() => void handleCopySub()}
-                className="min-h-6 pointer-coarse:min-h-11 shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
+                className="min-h-6 pointer-coarse:min-h-11 shrink-0 rounded-md border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
               >
                 {subCopied ? "Copied ✓" : "Copy"}
               </button>
@@ -496,21 +483,21 @@ function SuperAdminApp() {
               {me.needs_bootstrap ? (
                 <div
                   role="status"
-                  className="rounded-2xl border border-indigo-400/45 bg-indigo-500/12 px-5 py-4 text-xs leading-relaxed text-indigo-100 shadow-md shadow-black/20"
+                  className="rounded-md border border-border-strong bg-elevated px-4 py-3 text-xs leading-relaxed text-muted"
                 >
-                  <strong className="font-semibold text-white">First-time setup:</strong> No Hub
+                  <strong className="font-semibold text-ink">First-time setup:</strong> No Hub
                   Super-Admin is configured yet. Find the one-time{" "}
-                  <code className="rounded bg-black/30 px-1 py-0.5 font-mono">SA-XXXX-XXXX</code>{" "}
+                  <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap">SA-XXXX-XXXX</code>{" "}
                   bootstrap code using{" "}
-                  <code className="rounded bg-black/30 px-1 py-0.5 font-mono">
+                  <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap">
                     mise run vps:bootstrap-code
                   </code>{" "}
                   (or in server startup logs) and redeem it below.
                 </div>
               ) : null}
 
-              <section className="rounded-2xl border border-indigo-400/35 bg-gradient-to-br from-indigo-500/10 via-surface to-surface p-5 shadow-lg shadow-black/20 sm:p-6">
-                <h2 className="text-base font-semibold text-ink">Claim Super-Admin Access</h2>
+              <section className="rounded-lg border border-border bg-surface p-5 sm:p-6">
+                <h2 className="text-base font-semibold text-ink">Claim Super-Admin access</h2>
                 <p className="mt-1 text-xs text-muted">
                   Enter a one-time Super-Admin invite code (starts with{" "}
                   <code className="font-mono text-ink">SA-</code>) to access platform management.
@@ -518,7 +505,7 @@ function SuperAdminApp() {
 
                 <form onSubmit={(e) => void handleClaimSuperAdmin(e)} className="mt-5 space-y-4">
                   <label className="block max-w-md space-y-1.5">
-                    <span className="text-xs font-medium text-muted">Super-Admin Invite Code</span>
+                    <span className="text-xs font-medium text-muted">Super-Admin invite code</span>
                     <input
                       type="text"
                       required
@@ -528,16 +515,16 @@ function SuperAdminApp() {
                       autoComplete="off"
                       autoCapitalize="characters"
                       spellCheck={false}
-                      className="w-full rounded-xl border border-border-strong bg-elevated px-3.5 py-2.5 font-mono text-sm tracking-wider text-ink placeholder:tracking-normal placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                      className="w-full rounded-md border border-control bg-bg px-3.5 py-2.5 font-mono text-sm tracking-wider text-ink placeholder:tracking-normal placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
                     />
                   </label>
 
                   <button
                     type="submit"
                     disabled={redeeming}
-                    className="inline-flex items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+                    className="inline-flex items-center justify-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-on-accent transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-elevated disabled:text-subtle"
                   >
-                    {redeeming ? "Redeeming…" : "Claim Super-Admin Access"}
+                    {redeeming ? "Redeeming…" : "Claim Super-Admin access"}
                   </button>
                 </form>
 
@@ -545,7 +532,7 @@ function SuperAdminApp() {
                   Looking to create an arcade (
                   <code className="font-mono text-muted">AR-XXXX-XXXX</code>) or join an arcade as
                   Co-Admin (<code className="font-mono text-muted">CO-XXXX-XXXX</code>)? Go to the{" "}
-                  <a href="/admin" className="font-medium text-indigo-300 underline hover:text-indigo-200">
+                  <a href="/admin" className="font-medium text-accent underline hover:text-accent-hover">
                     Admin Hub
                   </a>
                   .
@@ -555,7 +542,7 @@ function SuperAdminApp() {
           ) : (
             <>
               {/* Section 1: Arcades */}
-              <section className="space-y-6 rounded-2xl border border-border bg-surface p-5 shadow-lg shadow-black/20 sm:p-6">
+              <section className="space-y-6 rounded-lg border border-border bg-surface p-5 sm:p-6">
                 <div>
                   <h2 className="text-lg font-semibold text-ink">Arcades</h2>
                   <p className="mt-0.5 text-xs text-muted">
@@ -565,14 +552,14 @@ function SuperAdminApp() {
                   </p>
                 </div>
 
-                {/* Create New Arcade */}
+                {/* Create an arcade */}
                 <div className="space-y-3 border-t border-border pt-5">
-                  <h3 className="text-sm font-semibold text-ink">Create New Arcade</h3>
+                  <h3 className="text-sm font-semibold text-ink">Create an arcade</h3>
                   <CreateArcadeForm
                     host={cfg.host}
                     requireInviteCode={false}
                     active
-                    submitLabel="Create Arcade"
+                    submitLabel="Create arcade"
                     onError={(msg) => {
                       setError(msg);
                       if (msg) setStatus("");
@@ -584,11 +571,11 @@ function SuperAdminApp() {
                   />
                 </div>
 
-                {/* Arcade Creation Invite Codes */}
+                {/* Arcade invite codes */}
                 <div className="space-y-3 border-t border-border pt-5">
                   <div className="flex items-baseline justify-between gap-2">
                     <h3 className="text-sm font-semibold text-ink">
-                      Arcade Creation Invite Codes
+                      Arcade invite codes
                     </h3>
                     <span className="font-mono text-[11px] text-subtle">AR-XXXX-XXXX</span>
                   </div>
@@ -610,29 +597,29 @@ function SuperAdminApp() {
                       value={arcadeInviteLabel}
                       onChange={(e) => setArcadeInviteLabel(e.target.value)}
                       placeholder="Optional label (e.g. Round1 Downtown)"
-                      className="min-w-0 flex-1 rounded-xl border border-border-strong bg-bg px-3.5 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                      className="min-w-0 flex-1 rounded-md border border-control bg-bg px-3.5 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
                     />
                     <button
                       type="submit"
                       disabled={generatingArcadeInvite}
-                      className="shrink-0 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+                      className="shrink-0 rounded-md bg-accent px-4 py-2 text-xs font-semibold text-on-accent transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-elevated disabled:text-subtle"
                     >
-                      {generatingArcadeInvite ? "Generating…" : "Generate Arcade Invite"}
+                      {generatingArcadeInvite ? "Generating…" : "Generate invite"}
                     </button>
                   </form>
 
                   {freshArcadeCode ? (
-                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-ok/35 bg-ok/10 px-3.5 py-2.5">
-                      <span className="text-xs text-emerald-200">New arcade code:</span>
-                      <code className="flex-1 font-mono text-sm font-semibold tracking-wider text-white">
+                    <div className="flex flex-wrap items-center gap-2 rounded-md border border-ok/35 bg-ok/10 px-3.5 py-2.5">
+                      <span className="text-xs text-ok-ink">New arcade code:</span>
+                      <code className="flex-1 font-mono text-sm font-semibold tracking-wider text-ink">
                         {freshArcadeCode}
                       </code>
                       <button
                         type="button"
                         onClick={() => void handleCopyCode(freshArcadeCode)}
-                        className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-ok/40 bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
+                        className="min-h-6 pointer-coarse:min-h-11 rounded-md border border-ok/40 bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
                       >
-                        {copiedCode === freshArcadeCode ? "Copied ✓" : "Copy Code"}
+                        {copiedCode === freshArcadeCode ? "Copied ✓" : "Copy code"}
                       </button>
                     </div>
                   ) : null}
@@ -647,10 +634,10 @@ function SuperAdminApp() {
                   />
                 </div>
 
-                {/* Manage Arcades */}
+                {/* All arcades */}
                 <div className="border-t border-border pt-5">
                   <div className="flex items-baseline justify-between gap-2">
-                    <h3 className="text-sm font-semibold text-ink">Manage Arcades</h3>
+                    <h3 className="text-sm font-semibold text-ink">All arcades</h3>
                     <span className="text-xs text-subtle">{allArcades.length} total</span>
                   </div>
                   {allArcades.length === 0 ? (
@@ -673,7 +660,7 @@ function SuperAdminApp() {
               </section>
 
               {/* Section 2: Super-Admins */}
-              <section className="space-y-6 rounded-2xl border border-indigo-400/30 bg-surface p-5 shadow-lg shadow-black/20 sm:p-6">
+              <section className="space-y-6 rounded-lg border border-border bg-surface p-5 sm:p-6">
                 <div>
                   <h2 className="text-lg font-semibold text-ink">Super-Admins</h2>
                   <p className="mt-0.5 text-xs text-muted">
@@ -683,10 +670,10 @@ function SuperAdminApp() {
                   </p>
                 </div>
 
-                {/* Super-Admin Invite Codes */}
+                {/* Super-Admin invite codes */}
                 <div className="space-y-3 border-t border-border pt-5">
                   <div className="flex items-baseline justify-between gap-2">
-                    <h3 className="text-sm font-semibold text-ink">Super-Admin Invite Codes</h3>
+                    <h3 className="text-sm font-semibold text-ink">Super-Admin invite codes</h3>
                     <span className="font-mono text-[11px] text-subtle">SA-XXXX-XXXX</span>
                   </div>
                   <p className="text-xs text-subtle">
@@ -704,29 +691,29 @@ function SuperAdminApp() {
                       value={superInviteLabel}
                       onChange={(e) => setSuperInviteLabel(e.target.value)}
                       placeholder="Optional label (e.g. Co-owner)"
-                      className="min-w-0 flex-1 rounded-xl border border-border-strong bg-bg px-3.5 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                      className="min-w-0 flex-1 rounded-md border border-control bg-bg px-3.5 py-2 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
                     />
                     <button
                       type="submit"
                       disabled={generatingSuperInvite}
-                      className="shrink-0 rounded-xl bg-accent px-4 py-2 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+                      className="shrink-0 rounded-md bg-accent px-4 py-2 text-xs font-semibold text-on-accent transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-elevated disabled:text-subtle"
                     >
-                      {generatingSuperInvite ? "Generating…" : "Generate Super-Admin Invite"}
+                      {generatingSuperInvite ? "Generating…" : "Generate invite"}
                     </button>
                   </form>
 
                   {freshSuperCode ? (
-                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-ok/35 bg-ok/10 px-3.5 py-2.5">
-                      <span className="text-xs text-emerald-200">New super-admin code:</span>
-                      <code className="flex-1 font-mono text-sm font-semibold tracking-wider text-white">
+                    <div className="flex flex-wrap items-center gap-2 rounded-md border border-ok/35 bg-ok/10 px-3.5 py-2.5">
+                      <span className="text-xs text-ok-ink">New super-admin code:</span>
+                      <code className="flex-1 font-mono text-sm font-semibold tracking-wider text-ink">
                         {freshSuperCode}
                       </code>
                       <button
                         type="button"
                         onClick={() => void handleCopyCode(freshSuperCode)}
-                        className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-ok/40 bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
+                        className="min-h-6 pointer-coarse:min-h-11 rounded-md border border-ok/40 bg-elevated px-3 py-1 text-xs font-medium text-ink transition hover:bg-border"
                       >
-                        {copiedCode === freshSuperCode ? "Copied ✓" : "Copy Code"}
+                        {copiedCode === freshSuperCode ? "Copied ✓" : "Copy code"}
                       </button>
                     </div>
                   ) : null}
@@ -748,13 +735,13 @@ function SuperAdminApp() {
                     <span className="text-xs text-subtle">{superAdminSubs.length} total</span>
                   </div>
                   <p className="mt-0.5 text-xs text-subtle">
-                    Identified strictly by opaque Google <code className="font-mono">sub</code> IDs.
-                    At least one super-admin must remain.
+                    Listed by Google account ID (<code className="font-mono">sub</code>). At least
+                    one must remain.
                   </p>
                   {superAdminSubs.length === 0 ? (
                     <p className="mt-3 text-xs text-subtle">No super-admins configured.</p>
                   ) : (
-                    <ul className="mt-3 divide-y divide-border rounded-xl border border-border bg-bg/50">
+                    <ul className="mt-3 divide-y divide-border rounded-md border border-border bg-bg/50">
                       {superAdminSubs.map((sub) => {
                         const isSelf = sub === user.sub;
                         const removing = Boolean(removingSubs[sub]);
@@ -767,9 +754,7 @@ function SuperAdminApp() {
                             <div className="flex min-w-0 items-center gap-2">
                               <code className="break-all font-mono text-xs text-ink">{sub}</code>
                               {isSelf ? (
-                                <span className="shrink-0 rounded-full border border-indigo-400/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
-                                  You
-                                </span>
+                                <span className="shrink-0 text-xs font-medium text-accent">You</span>
                               ) : null}
                             </div>
                             <button
@@ -781,7 +766,7 @@ function SuperAdminApp() {
                                   : "Cannot remove the last super-admin"
                               }
                               onClick={() => void handleRemoveSuperAdmin(sub)}
-                              className="min-h-6 pointer-coarse:min-h-11 shrink-0 rounded-lg border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-45"
+                              className="min-h-6 pointer-coarse:min-h-11 shrink-0 rounded-md border border-danger/40 bg-danger/15 px-2.5 py-1 text-[11px] font-semibold text-danger-ink transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-45"
                             >
                               {removing ? "Removing…" : "Remove"}
                             </button>

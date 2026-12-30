@@ -29,7 +29,7 @@ export function TimelineHoverCard({
     <div
       role="status"
       aria-live="polite"
-      className={`absolute bottom-full z-30 mb-1.5 max-w-[calc(100%-16px)] -translate-x-1/2 rounded-lg border border-border-strong bg-surface/95 px-2.5 py-1.5 text-xs text-ink shadow-xl shadow-black/60 backdrop-blur-xs ${
+      className={`absolute bottom-full z-30 mb-1.5 max-w-[calc(100%-16px)] -translate-x-1/2 rounded-md border border-border-strong bg-elevated px-2.5 py-1.5 text-xs text-ink shadow-float ${
         onDismiss ? "pointer-events-auto" : "pointer-events-none"
       }`}
       style={{ left: `${clampedLeft}px` }}
@@ -38,20 +38,20 @@ export function TimelineHoverCard({
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
             {dotClass ? (
-              <span className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} aria-hidden="true" />
+              <span className={`h-2 w-2 shrink-0 rounded-xs ${dotClass}`} aria-hidden="true" />
             ) : null}
             <span className="truncate font-semibold text-ink">{title}</span>
             {badge ? (
-              <span className="shrink-0 rounded border border-border-strong bg-elevated px-1 py-px text-[10px] font-medium leading-tight text-muted">
+              <span className="shrink-0 text-[11px] font-medium text-muted">
                 {badge}
               </span>
             ) : null}
           </div>
-          <div className="mt-0.5 whitespace-nowrap font-mono text-[10px] text-muted">
+          <div className="mt-0.5 whitespace-nowrap text-[11px] tabular-nums text-muted">
             {subtitle}
           </div>
           {detail ? (
-            <div className="mt-0.5 max-w-[260px] truncate text-[10px] text-subtle">{detail}</div>
+            <div className="mt-0.5 max-w-[260px] truncate text-[11px] text-muted">{detail}</div>
           ) : null}
         </div>
         {onDismiss ? (
@@ -59,7 +59,7 @@ export function TimelineHoverCard({
             type="button"
             aria-label="Close details"
             onClick={onDismiss}
-            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-xs text-subtle transition hover:bg-elevated hover:text-ink"
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm text-xs text-muted transition hover:bg-border hover:text-ink"
           >
             ×
           </button>

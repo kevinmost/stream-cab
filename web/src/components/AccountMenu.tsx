@@ -166,7 +166,7 @@ export function AccountMenu({
         aria-expanded={open}
         aria-controls={panelId}
         onClick={() => setOpen((prev) => !prev)}
-        className="flex h-11 w-11 items-center justify-center rounded-full border border-indigo-400/35 bg-indigo-500/15 text-sm font-bold text-indigo-100 transition hover:border-indigo-400/60 hover:bg-indigo-500/25 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        className="flex h-11 w-11 items-center justify-center rounded-md border border-border-strong bg-elevated text-sm font-semibold text-ink transition hover:bg-border focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
       >
         {avatarInitial ? (
           avatarInitial
@@ -191,7 +191,7 @@ export function AccountMenu({
           <div
             aria-hidden="true"
             onClick={closeMenu}
-            className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[1px] sm:hidden"
+            className="fixed inset-0 z-40 bg-black/60 sm:hidden"
           />
 
           <div
@@ -201,13 +201,13 @@ export function AccountMenu({
             aria-modal={isMobile ? true : undefined}
             aria-label="Account"
             tabIndex={-1}
-            className="fixed inset-x-0 bottom-0 z-50 max-h-[85vh] overflow-y-auto rounded-t-2xl border border-border-strong bg-surface p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl shadow-black/60 focus:outline-none sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:bottom-auto sm:mt-2 sm:w-96 sm:pb-4 sm:rounded-2xl"
+            className="fixed inset-x-0 bottom-0 z-50 max-h-[85vh] overflow-y-auto rounded-t-lg border border-border-strong bg-surface p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-float focus:outline-none sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:bottom-auto sm:mt-2 sm:w-96 sm:pb-4 sm:rounded-lg"
           >
             {/* Header + display name */}
             <div className="space-y-3 border-b border-border pb-3.5">
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
-                  <div className="text-[11px] font-medium uppercase tracking-wide text-subtle">
+                  <div className="text-xs font-medium text-subtle">
                     Display name
                   </div>
                   {editingName ? (
@@ -224,10 +224,10 @@ export function AccountMenu({
                         aria-label="Display name"
                         aria-invalid={Boolean(nameError)}
                         aria-describedby={nameError ? nameErrorId : undefined}
-                        className="min-h-11 w-full rounded-xl border border-border-strong bg-bg px-3 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+                        className="min-h-11 w-full rounded-md border border-control bg-bg px-3 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
                       />
                       {nameError ? (
-                        <p id={nameErrorId} role="alert" className="text-xs text-red-200">
+                        <p id={nameErrorId} role="alert" className="text-xs text-danger-ink">
                           {nameError}
                         </p>
                       ) : null}
@@ -235,7 +235,7 @@ export function AccountMenu({
                         <button
                           type="submit"
                           disabled={savingName}
-                          className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl bg-accent px-3 text-xs font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+                          className="inline-flex min-h-11 flex-1 items-center justify-center rounded-md bg-accent px-3 text-sm font-medium text-on-accent transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-elevated disabled:text-subtle"
                         >
                           {savingName ? "Saving…" : "Save"}
                         </button>
@@ -246,7 +246,7 @@ export function AccountMenu({
                             setEditingName(false);
                             setNameError("");
                           }}
-                          className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl border border-border bg-bg px-3 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                          className="inline-flex min-h-11 flex-1 items-center justify-center rounded-md border border-border bg-bg px-3 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
                         >
                           Cancel
                         </button>
@@ -264,7 +264,7 @@ export function AccountMenu({
                           setNameError("");
                           setEditingName(true);
                         }}
-                        className="inline-flex min-h-8 pointer-coarse:min-h-11 shrink-0 items-center rounded-lg border border-border bg-bg px-2.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
+                        className="inline-flex min-h-8 pointer-coarse:min-h-11 shrink-0 items-center rounded-md border border-border bg-bg px-2.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
                       >
                         {displayName ? "Edit" : "Set name"}
                       </button>
@@ -276,7 +276,7 @@ export function AccountMenu({
                   type="button"
                   aria-label="Close account menu"
                   onClick={closeMenu}
-                  className="-mr-1 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-muted transition hover:bg-elevated hover:text-ink"
+                  className="-mr-1 -mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-muted transition hover:bg-elevated hover:text-ink"
                 >
                   <svg
                     className="h-5 w-5"
@@ -296,7 +296,7 @@ export function AccountMenu({
               <>
                 {/* Linked game tags */}
                 <div className="space-y-1.5 border-b border-border py-3.5">
-                  <div className="text-[11px] font-medium uppercase tracking-wide text-subtle">
+                  <div className="text-xs font-medium text-subtle">
                     Game tags
                   </div>
                   {linkedTags.length > 0 ? (
@@ -304,7 +304,7 @@ export function AccountMenu({
                       {linkedTags.map(([gameID, tag]) => (
                         <span
                           key={gameID}
-                          className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-elevated px-2.5 py-1 text-xs text-ink"
+                          className="inline-flex items-center gap-1 rounded-sm bg-elevated px-2 py-1 text-xs text-ink"
                         >
                           <span className="text-muted">
                             {gameNameByID.get(gameID) || gameID}:
@@ -320,7 +320,7 @@ export function AccountMenu({
 
                 {/* YouTube connection */}
                 <div className="space-y-2 border-b border-border py-3.5">
-                  <div className="text-[11px] font-medium uppercase tracking-wide text-subtle">
+                  <div className="text-xs font-medium text-subtle">
                     YouTube
                   </div>
                   {youtubeDisabledHint ? (
@@ -346,7 +346,7 @@ export function AccountMenu({
                         {connectHref ? (
                           <a
                             href={connectHref}
-                            className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl border border-border-strong bg-elevated px-3 text-xs font-semibold text-ink transition hover:bg-border"
+                            className="inline-flex min-h-11 flex-1 items-center justify-center rounded-md border border-border-strong bg-elevated px-3 text-sm font-medium text-ink transition hover:bg-border"
                           >
                             Switch channel
                           </a>
@@ -356,7 +356,7 @@ export function AccountMenu({
                             type="button"
                             disabled={disconnectingYT}
                             onClick={onDisconnectYouTube}
-                            className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl border border-border bg-bg px-3 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-55"
+                            className="inline-flex min-h-11 flex-1 items-center justify-center rounded-md border border-border bg-bg px-3 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-55"
                           >
                             {disconnectingYT ? "Disconnecting…" : "Disconnect"}
                           </button>
@@ -366,7 +366,7 @@ export function AccountMenu({
                   ) : (
                     <div className="space-y-2">
                       {needsReconnect ? (
-                        <p className="text-xs text-amber-200">
+                        <p className="text-xs text-warn-ink">
                           Reconnect YouTube to keep uploading clips here.
                         </p>
                       ) : (
@@ -377,7 +377,7 @@ export function AccountMenu({
                       {connectHref ? (
                         <a
                           href={connectHref}
-                          className="inline-flex min-h-11 w-full items-center justify-center rounded-xl bg-accent px-3 text-xs font-semibold text-white transition hover:bg-accent-hover"
+                          className="inline-flex min-h-11 w-full items-center justify-center rounded-md bg-accent px-3 text-sm font-medium text-on-accent transition hover:bg-accent-hover"
                         >
                           Connect YouTube
                         </a>
@@ -395,7 +395,7 @@ export function AccountMenu({
                 type="button"
                 disabled={signingOut || deletingAccount}
                 onClick={onSignOut}
-                className="flex min-h-11 w-full items-center rounded-xl px-3 text-left text-sm font-medium text-muted transition hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex min-h-11 w-full items-center rounded-md px-3 text-left text-sm font-medium text-muted transition hover:bg-elevated hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {signingOut ? "Signing out…" : "Sign out"}
               </button>
@@ -404,7 +404,7 @@ export function AccountMenu({
                   type="button"
                   disabled={signingOut || deletingAccount}
                   onClick={onDeleteAccount}
-                  className="flex min-h-11 w-full items-center rounded-xl px-3 text-left text-sm font-medium text-red-300 transition hover:bg-danger/15 hover:text-red-200 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="flex min-h-11 w-full items-center rounded-md px-3 text-left text-sm font-medium text-danger-ink transition hover:bg-danger/15 hover:text-danger-ink disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {deletingAccount ? "Deleting account…" : "Delete account"}
                 </button>

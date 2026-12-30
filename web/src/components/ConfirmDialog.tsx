@@ -97,8 +97,8 @@ export function ConfirmDialog({ options, onResult }: ConfirmDialogProps) {
   const isWarn = options?.tone === "warn";
   const borderClass = isWarn ? "border-warn/45" : "border-danger/45";
   const confirmBtnClass = isWarn
-    ? "bg-amber-400 text-slate-950 hover:bg-amber-300"
-    : "bg-red-700 text-white hover:bg-red-600";
+    ? "bg-warn text-on-accent hover:bg-warn-ink"
+    : "bg-danger text-on-accent hover:bg-danger-ink";
 
   return (
     <dialog
@@ -106,12 +106,12 @@ export function ConfirmDialog({ options, onResult }: ConfirmDialogProps) {
       aria-labelledby={titleId}
       aria-describedby={descId}
       onClose={handleClose}
-      className={`confirm-dialog m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border ${borderClass} bg-surface p-0 text-ink shadow-2xl shadow-black/60`}
+      className={`confirm-dialog m-auto w-[calc(100%-2rem)] max-w-md rounded-lg border ${borderClass} bg-surface p-0 text-ink shadow-float`}
     >
       {options ? (
         <form method="dialog" onSubmit={handleSubmit} className="space-y-4 p-5 sm:p-6">
           <div className="space-y-2">
-            <h2 id={titleId} className="text-base font-semibold tracking-tight break-words text-ink">
+            <h2 id={titleId} className="text-base font-semibold break-words text-ink">
               {options.title}
             </h2>
             <p id={descId} className="text-sm leading-relaxed break-words whitespace-pre-line text-muted">
@@ -124,14 +124,14 @@ export function ConfirmDialog({ options, onResult }: ConfirmDialogProps) {
               ref={cancelBtnRef}
               type="submit"
               value="cancel"
-              className="inline-flex min-h-11 items-center justify-center rounded-xl border border-border-strong bg-elevated px-4 text-xs font-semibold text-ink transition hover:bg-border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-300"
+              className="inline-flex min-h-11 items-center justify-center rounded-md border border-border-strong bg-elevated px-4 text-sm font-medium text-ink transition hover:bg-border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             >
               {options.cancelLabel || "Cancel"}
             </button>
             <button
               type="submit"
               value="confirm"
-              className={`inline-flex min-h-11 items-center justify-center rounded-xl px-4 text-xs font-semibold shadow-sm transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-300 ${confirmBtnClass}`}
+              className={`inline-flex min-h-11 items-center justify-center rounded-md px-4 text-sm font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${confirmBtnClass}`}
             >
               {options.confirmLabel || "Confirm"}
             </button>

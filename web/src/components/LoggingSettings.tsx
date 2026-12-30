@@ -87,7 +87,7 @@ export function LoggingSettings() {
   return (
     <section
       aria-labelledby={headingId}
-      className="space-y-6 rounded-2xl border border-border bg-surface p-5 shadow-lg shadow-black/20 sm:p-6"
+      className="space-y-6 rounded-lg border border-border bg-surface p-5 sm:p-6"
     >
       <div>
         <h2 id={headingId} className="text-lg font-semibold text-ink">
@@ -146,7 +146,7 @@ export function LoggingSettings() {
               most loses its oldest day first.
             </p>
             {settings.usage.length > 0 ? (
-              <ul className="divide-y divide-border rounded-xl border border-border bg-bg/50">
+              <ul className="divide-y divide-border rounded-md border border-border bg-bg/50">
                 {settings.usage.map((u) => (
                   <li
                     key={`${u.arcade}/${u.cab}`}
@@ -159,7 +159,7 @@ export function LoggingSettings() {
                         {u.cab ? (u.upload ? " · cab sends logs" : " · server logs only") : ""}
                       </p>
                     </div>
-                    <span className="shrink-0 font-mono text-xs text-muted">
+                    <span className="shrink-0 text-xs tabular-nums text-muted">
                       {formatBytes(u.bytes)}
                     </span>
                   </li>
@@ -198,7 +198,7 @@ function LevelChoice({
         {LEVELS.map(([value, text]) => (
           <label
             key={value}
-            className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border border-border bg-bg px-3 text-xs font-medium text-muted transition has-checked:border-accent has-checked:bg-accent/15 has-checked:text-ink has-disabled:cursor-not-allowed has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-indigo-300"
+            className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-md border border-border bg-bg px-3 text-xs font-medium text-muted transition has-checked:border-accent has-checked:bg-accent/15 has-checked:text-ink has-disabled:cursor-not-allowed has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-accent"
           >
             <input
               type="radio"

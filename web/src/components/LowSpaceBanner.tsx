@@ -14,9 +14,9 @@ export function LowSpaceBanner({
   return (
     <div
       role="alert"
-      className="space-y-2 rounded-2xl border-2 border-danger/60 bg-danger/15 px-4 py-4 text-sm leading-relaxed text-red-100 sm:px-5"
+      className="space-y-2 rounded-lg border-2 border-danger/60 bg-danger/15 px-4 py-4 text-sm leading-relaxed text-danger-ink sm:px-5"
     >
-      <p className="text-base font-bold text-red-100">{cabName} is almost out of storage</p>
+      <p className="text-base font-semibold text-danger-ink">{cabName} is almost out of storage</p>
       <p>
         Older live view footage is being deleted early.
         {autoSavePaused ? " New songs are not being saved as clips." : ""}

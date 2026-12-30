@@ -23,14 +23,14 @@ export function useBusy(act: Act): [boolean, Act] {
 }
 
 const BUTTON =
-  "inline-flex min-h-11 items-center justify-center rounded-xl px-4 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50";
-export const primaryButton = `${BUTTON} bg-accent text-white hover:bg-accent-hover`;
-export const plainButton = `${BUTTON} border border-border-strong bg-elevated text-ink hover:bg-border`;
-export const warnButton = `${BUTTON} border border-warn/45 bg-warn/15 text-amber-200 hover:bg-warn/25`;
-export const dangerButton = `${BUTTON} border border-danger/40 bg-danger/15 text-red-200 hover:bg-danger/25`;
-export const cardClass = "rounded-2xl border border-border bg-surface shadow-xl shadow-black/25";
+  "inline-flex min-h-11 items-center justify-center rounded-md px-4 text-sm font-medium transition disabled:cursor-not-allowed";
+export const primaryButton = `${BUTTON} bg-accent text-on-accent hover:bg-accent-hover disabled:bg-elevated disabled:text-subtle`;
+export const plainButton = `${BUTTON} border border-border-strong bg-elevated text-ink hover:bg-border disabled:opacity-50`;
+export const warnButton = `${BUTTON} border border-warn/45 bg-warn/15 text-warn-ink hover:bg-warn/25 disabled:opacity-50`;
+export const dangerButton = `${BUTTON} border border-danger/40 bg-danger/15 text-danger-ink hover:bg-danger/25 disabled:opacity-50`;
+export const cardClass = "rounded-lg border border-border bg-surface";
 export const inputClass =
-  "min-h-11 w-full rounded-xl border border-border-strong bg-bg px-3 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30";
+  "min-h-11 w-full rounded-md border border-control bg-bg px-3 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30";
 
 export function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -68,17 +68,17 @@ export function SectionHeading({
 export type NoticeTone = "pending" | "ok" | "warn" | "err";
 
 const NOTICE: Record<NoticeTone, string> = {
-  pending: "border-accent/35 bg-accent/10 text-indigo-200",
-  ok: "border-ok/35 bg-ok/10 text-emerald-200",
-  warn: "border-warn/35 bg-warn/10 text-amber-200",
-  err: "border-danger/35 bg-danger/10 text-red-200",
+  pending: "border-border-strong bg-elevated text-ink",
+  ok: "border-ok/35 bg-ok/10 text-ok-ink",
+  warn: "border-warn/35 bg-warn/10 text-warn-ink",
+  err: "border-danger/35 bg-danger/10 text-danger-ink",
 };
 
 export function Notice({ tone, children }: { tone: NoticeTone; children: ReactNode }) {
   return (
     <div
       role="status"
-      className={`rounded-xl border px-3 py-2 text-xs leading-relaxed ${NOTICE[tone]}`}
+      className={`rounded-md border px-3 py-2 text-xs leading-relaxed ${NOTICE[tone]}`}
     >
       {children}
     </div>
@@ -109,7 +109,7 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
 export function CopyRow({ text }: { text: string }) {
   return (
     <div className="flex items-center gap-2">
-      <code className="min-w-0 flex-1 rounded-xl border border-border bg-bg px-3 py-2.5 font-mono text-xs break-all text-ink">
+      <code className="min-w-0 flex-1 rounded-md border border-border bg-bg px-3 py-2.5 font-mono text-xs break-all text-ink">
         {text}
       </code>
       <CopyButton text={text} />
@@ -150,12 +150,12 @@ export function Switch({
       <span
         aria-hidden="true"
         className={`relative h-6 w-10 shrink-0 rounded-full border transition-colors ${
-          on ? "border-accent bg-accent" : "border-border-strong bg-elevated"
+          on ? "border-accent bg-accent" : "border-control bg-elevated"
         }`}
       >
         <span
           className={`absolute top-0.5 left-0.5 h-4.5 w-4.5 rounded-full transition-transform ${
-            on ? "translate-x-4 bg-white" : "bg-muted"
+            on ? "translate-x-4 bg-on-accent" : "bg-muted"
           }`}
         />
       </span>
@@ -193,7 +193,7 @@ export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((prev) => !prev)}
-        className="inline-flex h-11 w-11 items-center justify-center rounded-xl text-muted transition hover:bg-elevated hover:text-ink"
+        className="inline-flex h-11 w-11 items-center justify-center rounded-md text-muted transition hover:bg-elevated hover:text-ink"
       >
         <svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true" className="h-5 w-5">
           <circle cx="4" cy="10" r="1.6" />
@@ -208,7 +208,7 @@ export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
             setOpen(false);
             if (returnFocus) buttonRef.current?.focus();
           }}
-          className="absolute top-full right-0 z-20 mt-1 w-48 rounded-xl border border-border-strong bg-elevated p-1 shadow-xl shadow-black/50"
+          className="absolute top-full right-0 z-20 mt-1 w-48 rounded-lg border border-border-strong bg-elevated p-1 shadow-float"
         >
           {items.map((item) => (
             <button
@@ -221,8 +221,8 @@ export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
                 buttonRef.current?.focus();
                 item.onSelect();
               }}
-              className={`flex min-h-11 w-full items-center rounded-lg px-3 text-left text-sm transition hover:bg-border ${
-                item.danger ? "text-red-200" : "text-ink"
+              className={`flex min-h-11 w-full items-center rounded-sm px-3 text-left text-sm transition hover:bg-border ${
+                item.danger ? "text-danger-ink" : "text-ink"
               }`}
             >
               {item.label}

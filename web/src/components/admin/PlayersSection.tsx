@@ -243,7 +243,7 @@ function PlayerRow({
           <div className="flex items-center gap-2">
             <span className="truncate text-sm font-semibold text-ink">{name}</span>
             {role !== "player" ? (
-              <span className="shrink-0 rounded-full border border-accent/40 bg-accent/15 px-2 py-0.5 text-[11px] font-medium text-indigo-200">
+              <span className="shrink-0 text-xs text-muted">
                 {ROLE_LABEL[role]}
               </span>
             ) : null}
@@ -277,11 +277,11 @@ function PlayerRow({
                     api.updatePlayer(sub, { live_view_level: e.target.value as LiveViewLevel }),
                   )
                 }
-                className="min-h-11 rounded-lg border border-border-strong bg-bg px-2.5 text-base font-medium text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:min-h-9 sm:text-xs"
+                className="min-h-11 rounded-md border border-control bg-bg px-2.5 text-base font-medium text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:min-h-9 sm:text-xs"
               >
                 <option value="none">None</option>
                 <option value="anonymized">Anonymized</option>
-                <option value="names">With Names</option>
+                <option value="names">With names</option>
                 <option value="full">Full</option>
               </select>
             </label>
@@ -327,7 +327,7 @@ function TagEditor({
         type="button"
         aria-label={`Edit game tag of ${name}`}
         onClick={() => setDraft(tag)}
-        className="-mx-1 inline-flex min-h-8 pointer-coarse:min-h-11 max-w-full items-center gap-1.5 rounded-md px-1 text-xs text-muted transition hover:text-ink"
+        className="-mx-1 inline-flex min-h-8 pointer-coarse:min-h-11 max-w-full items-center gap-1.5 rounded-sm px-1 text-xs text-muted transition hover:text-ink"
       >
         {game ? <span className="text-subtle">{game}</span> : null}
         {tag ? (
@@ -404,7 +404,7 @@ function UnlinkedTags({
         <button
           type="button"
           onClick={() => setShowAll(true)}
-          className="min-h-11 w-full border-t border-border/70 text-xs font-semibold text-muted transition hover:text-ink"
+          className="min-h-11 w-full border-t border-border/70 text-sm font-medium text-muted transition hover:text-ink"
         >
           Show {tags.length - shown.length} more
         </button>

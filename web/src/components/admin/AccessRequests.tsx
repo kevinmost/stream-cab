@@ -24,8 +24,8 @@ export function AccessRequests({
     (a.requested_at ?? "").localeCompare(b.requested_at ?? ""),
   );
   return (
-    <div className="rounded-2xl border border-warn/35 bg-warn/8 shadow-xl shadow-black/25">
-      <Heading className="px-4 pt-3 text-sm font-semibold text-amber-100 sm:px-5">
+    <div className="rounded-lg border border-warn/35 bg-warn/8">
+      <Heading className="px-4 pt-3 text-sm font-semibold text-warn-ink sm:px-5">
         {requestsLabel(players.length)}
       </Heading>
       <ul className="divide-y divide-warn/20">
@@ -45,7 +45,7 @@ function RequestRow({ api, player, act }: { api: ArcadeAPI; player: AdminPlayer;
       <div className="min-w-40 flex-1">
         <div className="truncate text-sm font-semibold text-ink">{player.display_name}</div>
         {player.requested_at ? (
-          <div className="text-xs text-amber-100/75">
+          <div className="text-xs text-warn-ink">
             Asked {formatRelativeTime(player.requested_at)}
           </div>
         ) : null}

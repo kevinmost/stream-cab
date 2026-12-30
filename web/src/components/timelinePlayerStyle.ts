@@ -29,7 +29,7 @@ const ANON_STYLE: PlayerColorStyle = {
 const BASIC_STYLE: PlayerColorStyle = {
   bar: "border-border-strong/75 bg-elevated/85 text-muted",
   barHover: "hover:bg-elevated hover:text-ink",
-  barPeek: "border-border-strong bg-[#1a2130] text-ink",
+  barPeek: "border-border-strong bg-elevated text-ink",
   spillText: "text-muted",
   dot: "bg-subtle",
   chipActive: "border-border-strong bg-elevated text-ink",
@@ -256,6 +256,9 @@ export interface LabelPlacementInput {
   widthPct: number;
   displayLabel: string;
 }
+
+/** Average letter width of the 11px lane labels. */
+export const LANE_LABEL_SIZE = { charPx: 6.8 };
 
 export function computeLaneLabelPlacements(
   items: ReadonlyArray<LabelPlacementInput>,

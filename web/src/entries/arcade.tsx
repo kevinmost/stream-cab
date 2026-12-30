@@ -28,11 +28,11 @@ const PENDING_POLL_INTERVAL_MS = 20_000;
 
 const AUTH_ERROR_MESSAGES: Record<string, string> = {
   access_denied: "Google sign-in was canceled.",
-  expired_state: "Login session expired — tap Sign in with Google again.",
-  invalid_state: "Login verification failed — try signing in again.",
+  expired_state: "Your sign-in took too long. Tap Sign in with Google again.",
+  invalid_state: "Could not verify that sign-in. Try again.",
   exchange_failed: "Could not complete Google sign-in. Check the server OAuth configuration.",
   signin_required: "Sign in with Google before connecting YouTube for this arcade.",
-  session_mismatch: "Your Stream Cab session changed while connecting YouTube — try again.",
+  session_mismatch: "Your sign-in changed while connecting YouTube. Try again.",
   invalid_arcade: "Could not determine which arcade to connect YouTube for.",
 };
 
@@ -170,7 +170,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
 
       if (slug) {
         document.title =
-          cfg.mode === "admin" ? `${nextName} Admin — Stream Cab` : `${nextName} — Stream Cab`;
+          cfg.mode === "admin" ? `${nextName} Admin · Stream Cab` : `${nextName} · Stream Cab`;
         rememberArcade(nextName);
       }
 
@@ -193,7 +193,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
     const initialName = cfg.name || cfg.slug || "Stream Cab";
     if (slug) {
       document.title =
-        cfg.mode === "admin" ? `${initialName} Admin — Stream Cab` : `${initialName} — Stream Cab`;
+        cfg.mode === "admin" ? `${initialName} Admin · Stream Cab` : `${initialName} · Stream Cab`;
       rememberArcade(initialName);
     }
 
@@ -491,7 +491,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
       setArcadeName(name);
       if (slug) {
         document.title =
-          cfg.mode === "admin" ? `${name} Admin — Stream Cab` : `${name} — Stream Cab`;
+          cfg.mode === "admin" ? `${name} Admin · Stream Cab` : `${name} · Stream Cab`;
         rememberArcade(name);
       }
     },
@@ -503,7 +503,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
   const isViewingAdmin = isAdminMode || (showingAdmin && canAccessAdmin);
 
   const navButtonClass =
-    "inline-flex min-h-11 items-center rounded-xl border border-border bg-surface px-3.5 text-sm font-medium text-ink transition hover:border-border-strong hover:bg-elevated";
+    "inline-flex min-h-11 items-center rounded-md border border-border bg-surface px-3.5 text-sm font-medium text-ink transition hover:border-border-strong hover:bg-elevated";
   const adminToggle = !canAccessAdmin ? null : isPlayerMode || isAdminMode ? (
     <a href={isAdminMode ? playerLink : adminLink} className={navButtonClass}>
       {isAdminMode ? "Player view" : "Admin"}
@@ -557,13 +557,13 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
       {alertMsg ? (
         <div
           role="alert"
-          className="mb-5 flex items-start justify-between gap-3 rounded-2xl border border-danger/35 bg-danger/10 px-4 py-3 text-sm text-red-200"
+          className="mb-5 flex items-start justify-between gap-3 rounded-lg border border-danger/35 bg-danger/10 px-4 py-3 text-sm text-danger-ink"
         >
           <span>{alertMsg}</span>
           <button
             type="button"
             onClick={() => setAlertMsg("")}
-            className="shrink-0 text-xs font-medium text-red-200/80 hover:text-white"
+            className="shrink-0 text-xs font-medium text-danger-ink hover:text-ink"
           >
             Dismiss
           </button>
@@ -585,13 +585,13 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
       {authenticated && pollFailures >= 2 ? (
         <div
           role="status"
-          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warn/40 bg-warn/12 px-4 py-3 text-sm text-amber-200"
+          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-warn/40 bg-warn/12 px-4 py-3 text-sm text-warn-ink"
         >
-          <span>Connection lost — status may be out of date.</span>
+          <span>Connection lost. Status may be out of date.</span>
           <button
             type="button"
             onClick={() => void handleRefreshMe()}
-            className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-xl border border-warn/45 bg-warn/15 px-3.5 text-xs font-semibold text-amber-100 transition hover:bg-warn/25"
+            className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-md border border-warn/45 bg-warn/15 px-3.5 text-sm font-medium text-warn-ink transition hover:bg-warn/25"
           >
             Retry now
           </button>
@@ -599,13 +599,13 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
       ) : null}
 
       {loading ? (
-        <div className="rounded-2xl border border-border bg-surface p-8 text-center text-sm text-muted">
+        <div className="rounded-lg border border-border bg-surface p-8 text-center text-sm text-muted">
           Loading…
         </div>
       ) : loadError && !authenticated ? (
         <section
           role="alert"
-          className="rounded-2xl border border-danger/35 bg-surface p-6 shadow-xl shadow-black/30 sm:p-8"
+          className="rounded-lg border border-danger/35 bg-surface p-6 sm:p-8"
         >
           <h2 className="text-lg font-semibold text-ink">Unable to connect</h2>
           <p className="mt-2 text-sm leading-relaxed text-muted">{loadError}</p>
@@ -613,14 +613,14 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
             type="button"
             disabled={retryingLoad}
             onClick={() => void handleRetryInitialLoad()}
-            className="mt-5 inline-flex min-h-11 items-center justify-center rounded-xl bg-accent px-5 text-sm font-semibold text-white transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+            className="mt-5 inline-flex min-h-11 items-center justify-center rounded-md bg-accent px-5 text-sm font-medium text-on-accent transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-elevated disabled:text-subtle"
           >
             {retryingLoad ? "Retrying…" : "Retry"}
           </button>
         </section>
       ) : !authenticated || !user ? (
-        <section className="rounded-2xl border border-border bg-surface p-6 shadow-xl shadow-black/30 sm:p-8">
-          <h2 className="text-xl font-bold tracking-tight text-ink">
+        <section className="rounded-lg border border-border bg-surface p-6 sm:p-8">
+          <h2 className="text-xl font-semibold text-ink">
             Your songs, clipped automatically
           </h2>
           <p className="mt-2.5 max-w-xl text-sm leading-relaxed text-muted">
@@ -632,19 +632,19 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
           {!oauthConfigured ? (
             <div
               role="status"
-              className="mt-4 rounded-xl border border-warn/35 bg-warn/10 px-4 py-3 text-xs leading-relaxed text-amber-200"
+              className="mt-4 rounded-md border border-warn/35 bg-warn/10 px-4 py-3 text-xs leading-relaxed text-warn-ink"
             >
               Google OAuth is not configured on this server yet. Set{" "}
-              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">GOOGLE_CLIENT_ID</code>{" "}
+              <code className="rounded bg-bg px-1 py-0.5 font-mono">GOOGLE_CLIENT_ID</code>{" "}
               and{" "}
-              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">GOOGLE_CLIENT_SECRET</code>{" "}
+              <code className="rounded bg-bg px-1 py-0.5 font-mono">GOOGLE_CLIENT_SECRET</code>{" "}
               and refresh this page.
             </div>
           ) : (
             <div className="mt-6">
               <a
                 href={authHref}
-                className="inline-flex min-h-11 w-full items-center justify-center gap-2.5 rounded-xl bg-white px-5 text-sm font-semibold text-slate-900 shadow-md transition hover:bg-slate-100 sm:w-auto"
+                className="inline-flex min-h-11 w-full items-center justify-center gap-2.5 rounded-md bg-white px-5 text-sm font-semibold text-[#1f1f1f] transition hover:bg-[#e8eaed] sm:w-auto"
               >
                 <GoogleIcon />
                 <span>Sign in with Google</span>
@@ -661,19 +661,19 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
             onChanged={handleRefreshMe}
           />
         ) : (
-          <section className="rounded-2xl border border-border bg-surface p-6 shadow-md shadow-black/20">
+          <section className="rounded-lg border border-border bg-surface p-6">
             <h2 className="text-base font-semibold text-ink">Admin access required</h2>
             <p className="mt-2 text-sm text-muted">
               This account isn&apos;t an admin for this arcade. Ask an arcade owner for a co-admin
               invite code (redeemable at{" "}
-              <a href="/admin" className="text-indigo-300 underline hover:text-indigo-200">
+              <a href="/admin" className="text-accent underline hover:text-accent-hover">
                 /admin
               </a>
               ), or open the player view.
             </p>
             <a
               href={playerLink}
-              className="mt-4 inline-flex min-h-11 items-center rounded-xl bg-accent px-4 text-xs font-semibold text-white transition hover:bg-accent-hover"
+              className="mt-4 inline-flex min-h-11 items-center rounded-md bg-accent px-4 text-sm font-medium text-on-accent transition hover:bg-accent-hover"
             >
               Open player view
             </a>
@@ -687,7 +687,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
           onChanged={handleRefreshMe}
         />
       ) : approved && cabs.length === 0 ? (
-        <section className="rounded-2xl border border-border bg-surface p-6 text-center shadow-md shadow-black/20">
+        <section className="rounded-lg border border-border bg-surface p-6 text-center">
           <h2 className="text-base font-semibold text-ink">No cabs yet</h2>
           <p className="mt-2 text-sm text-muted">
             No cabs have been added to {arcadeName} yet. Ask an arcade admin to add one.
@@ -744,7 +744,7 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
         {cfg.version ? (
           <>
             <span aria-hidden="true">·</span>
-            <span className="font-mono text-[11px]">{cfg.version}</span>
+            <span>{cfg.version}</span>
           </>
         ) : null}
       </footer>

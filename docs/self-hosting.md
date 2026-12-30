@@ -127,9 +127,9 @@ Super-admins are stored directly in the database (Firestore `platform_config/sin
    (When running locally, check stdout from `mise run dev`.)
 2. Copy the printed `SA-XXXX-XXXX` bootstrap invite code.
 3. Visit `https://example.com/super-admin` and sign in with Google (`openid` only).
-4. Enter the code under **Claim Super-Admin Access**.
+4. Enter the code under **Claim Super-Admin access**.
 
-Once redeemed, the bootstrap code (and any other unredeemed system bootstrap code) is immediately invalidated. On `/super-admin`, the **Super-Admins** section mints one-time `SA-` invite codes to add co-super-admins (redeemed under **Claim Super-Admin Access** on the same page) and removes super-admins (at least one must remain). The **Arcades** section issues one-time `AR-` arcade creation invite codes.
+Once redeemed, the bootstrap code (and any other unredeemed system bootstrap code) is immediately invalidated. On `/super-admin`, the **Super-Admins** section mints one-time `SA-` invite codes to add co-super-admins (redeemed under **Claim Super-Admin access** on the same page) and removes super-admins (at least one must remain). The **Arcades** section issues one-time `AR-` arcade creation invite codes.
 
 ---
 

@@ -88,7 +88,7 @@ export function DangerZone({ api, arcade, cabs, isOwner, act }: DangerZoneProps)
   return (
     <>
       <CollapsibleCard
-        title="DANGER ZONE"
+        title="Danger zone"
         danger
         open={open}
         onToggle={() => setOpen((prev) => !prev)}
@@ -192,7 +192,7 @@ function ConfirmDialog({
         // Only the backdrop: everything inside the dialog is a child of it.
         if (e.target === e.currentTarget && !busy) onClose();
       }}
-      className={`m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl border bg-surface text-ink shadow-xl shadow-black/60 backdrop:bg-black/70 ${
+      className={`m-auto w-[calc(100%-2rem)] max-w-md rounded-lg border bg-surface text-ink shadow-float backdrop:bg-black/70 ${
         tone === "warn" ? "border-warn/45" : "border-danger/45"
       }`}
     >

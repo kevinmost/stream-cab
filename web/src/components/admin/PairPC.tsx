@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { ArcadeAPI } from "../../lib/api";
 import { type Act, CopyRow, inputClass, Notice, primaryButton } from "./ui";
 
@@ -15,6 +15,7 @@ export interface PairPCProps {
 
 /** Gives a cab to the PC whose installer shows a code. */
 export function PairPC({ api, cabID, publicURL, act }: PairPCProps) {
+  const codeID = useId();
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [accepted, setAccepted] = useState(false);
@@ -47,9 +48,12 @@ export function PairPC({ api, cabID, publicURL, act }: PairPCProps) {
               void pair();
             }}
           >
-            <label className="block space-y-2">
-              <span className="block">Enter the code that the PC shows:</span>
+            <label htmlFor={codeID} className="block">
+              Enter the code that the PC shows:
+            </label>
+            <div className="flex gap-2 sm:max-w-sm">
               <input
+                id={codeID}
                 type="text"
                 required
                 autoComplete="off"
@@ -59,15 +63,15 @@ export function PairPC({ api, cabID, publicURL, act }: PairPCProps) {
                 value={code}
                 onChange={(e) => setCode(e.target.value)}
                 placeholder="ABCD-EFGH"
-                className={`${inputClass} font-mono uppercase`}
+                className={`${inputClass} min-w-0 font-mono tracking-wider uppercase`}
               />
-            </label>
-            <p className="text-xs text-amber-200">
+              <button type="submit" disabled={busy} className={`${primaryButton} shrink-0`}>
+                {busy ? "Pairing…" : "Pair PC"}
+              </button>
+            </div>
+            <p className="text-xs text-warn-ink">
               Only enter a code from your own PC&apos;s screen. Never one that somebody sends you.
             </p>
-            <button type="submit" disabled={busy} className={primaryButton}>
-              {busy ? "Pairing…" : "Pair PC"}
-            </button>
           </form>
         </li>
       </ol>

@@ -162,7 +162,7 @@ export function SettingsCard({ api, arcade, invites, isOwner, publicURL, act }: 
             </button>
           </form>
           {usable.length > 0 ? (
-            <ul className="divide-y divide-border/70 rounded-xl border border-border bg-bg/50">
+            <ul className="divide-y divide-border/70 rounded-md border border-border bg-bg/50">
               {usable.map((inv) => (
                 <li key={inv.code} className="flex flex-wrap items-center gap-2 px-3 py-2">
                   <div className="min-w-24 flex-1">

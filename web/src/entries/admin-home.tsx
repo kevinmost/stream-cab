@@ -107,13 +107,13 @@ function AdminHomeApp() {
       {error ? (
         <div
           role="alert"
-          className="mb-4 flex items-start justify-between gap-3 rounded-xl border border-danger/35 bg-danger/10 px-4 py-3 text-sm text-red-200"
+          className="mb-4 flex items-start justify-between gap-3 rounded-md border border-danger/35 bg-danger/10 px-4 py-3 text-sm text-danger-ink"
         >
           <span>{error}</span>
           <button
             type="button"
             onClick={() => setError("")}
-            className="shrink-0 text-xs font-medium text-red-200/80 hover:text-white"
+            className="shrink-0 text-xs font-medium text-danger-ink hover:text-ink"
           >
             Dismiss
           </button>
@@ -121,41 +121,41 @@ function AdminHomeApp() {
       ) : null}
 
       {loading ? (
-        <div className="rounded-2xl border border-border bg-surface p-8 text-center text-sm text-muted">
-          Loading Stream Cab Admin…
+        <div className="rounded-lg border border-border bg-surface p-8 text-center text-sm text-muted">
+          Loading…
         </div>
       ) : !me?.authenticated || !user ? (
-        <section className="rounded-2xl border border-border bg-surface p-6 shadow-xl shadow-black/25 sm:p-8">
-          <h2 className="text-xl font-bold tracking-tight text-ink">Sign in to manage arcades</h2>
+        <section className="rounded-lg border border-border bg-surface p-6 sm:p-8">
+          <h2 className="text-xl font-semibold text-ink">Sign in to manage arcades</h2>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-muted">
-            Sign in with Google to view arcades you manage, launch a new arcade (
-            <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">
+            Sign in with Google to view arcades you manage, create one (
+            <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap text-xs text-ink">
               AR-XXXX-XXXX
             </code>
             ), or join as a Co-Admin (
-            <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">
+            <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap text-xs text-ink">
               CO-XXXX-XXXX
             </code>
             ). Only{" "}
-            <code className="rounded bg-bg px-1 py-0.5 font-mono text-xs text-ink">openid</code> is
-            requested — Stream Cab never asks for your email, name, or profile photo.
+            <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap text-xs text-ink">openid</code> is
+            requested. Stream Cab never asks for your email, name, or profile photo.
           </p>
 
           {me?.needs_bootstrap ? (
             <div
               role="status"
-              className="mt-4 rounded-xl border border-indigo-400/40 bg-indigo-500/10 px-4 py-3 text-xs leading-relaxed text-indigo-100"
+              className="mt-4 rounded-md border border-border-strong bg-elevated px-4 py-3 text-xs leading-relaxed text-muted"
             >
-              <strong className="font-semibold text-white">First-time setup:</strong> No Hub
+              <strong className="font-semibold text-ink">First-time setup:</strong> No Hub
               Super-Admin is configured yet. Visit{" "}
               <a
                 href="/super-admin"
-                className="font-semibold text-white underline hover:text-indigo-200"
+                className="font-semibold text-ink underline hover:text-accent-hover"
               >
                 /super-admin
               </a>{" "}
               to redeem your one-time{" "}
-              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">SA-XXXX-XXXX</code>{" "}
+              <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap">SA-XXXX-XXXX</code>{" "}
               bootstrap code.
             </div>
           ) : null}
@@ -163,19 +163,19 @@ function AdminHomeApp() {
           {me && !me.oauth_configured ? (
             <div
               role="status"
-              className="mt-4 rounded-xl border border-warn/35 bg-warn/10 px-4 py-3 text-xs leading-relaxed text-amber-200"
+              className="mt-4 rounded-md border border-warn/35 bg-warn/10 px-4 py-3 text-xs leading-relaxed text-warn-ink"
             >
               Google OAuth is not configured on this server yet. Set{" "}
-              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">GOOGLE_CLIENT_ID</code>{" "}
+              <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap">GOOGLE_CLIENT_ID</code>{" "}
               and{" "}
-              <code className="rounded bg-black/30 px-1 py-0.5 font-mono">GOOGLE_CLIENT_SECRET</code>{" "}
+              <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap">GOOGLE_CLIENT_SECRET</code>{" "}
               to enable sign-in.
             </div>
           ) : (
             <div className="mt-6">
               <a
                 href={signInHref}
-                className="inline-flex items-center gap-2.5 rounded-xl bg-white px-5 py-2.5 text-sm font-semibold text-slate-900 shadow-md transition hover:bg-slate-100"
+                className="inline-flex items-center gap-2.5 rounded-md bg-white px-5 py-2.5 text-sm font-semibold text-[#1f1f1f] transition hover:bg-[#e8eaed]"
               >
                 <GoogleIcon />
                 <span>Sign in with Google</span>
@@ -186,27 +186,18 @@ function AdminHomeApp() {
       ) : (
         <div className="space-y-5">
           {/* Zero-PII signed-in session bar with copyable Account ID (sub) */}
-          <div className="space-y-3 rounded-2xl border border-border bg-surface px-4 py-3.5 shadow-md shadow-black/20">
+          <div className="space-y-3 rounded-lg border border-border bg-surface px-4 py-3.5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
-                <div
-                  aria-hidden="true"
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-indigo-400/35 bg-indigo-500/15 text-xs font-bold text-indigo-200"
-                >
-                  ID
-                </div>
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-ink">Signed in</span>
                     {me.is_super_admin ? (
-                      <span className="rounded-full border border-indigo-400/40 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold text-indigo-200">
-                        Super-Admin
-                      </span>
+                      <span className="text-xs text-muted">Super-Admin</span>
                     ) : null}
                   </div>
                   <div className="text-xs text-muted">
-                    Zero Google profile data stored (opaque{" "}
-                    <code className="font-mono text-ink">openid</code> session)
+                    We store your account ID, not your name, email, or photo.
                   </div>
                 </div>
               </div>
@@ -215,23 +206,23 @@ function AdminHomeApp() {
                 {me.is_super_admin ? (
                   <a
                     href="/super-admin"
-                    className="rounded-xl border border-indigo-400/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-semibold text-indigo-200 transition hover:bg-indigo-500/25"
+                    className="rounded-md border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-border"
                   >
-                    Super-Admin →
+                    Super-Admin page
                   </a>
                 ) : null}
                 <button
                   type="button"
                   disabled={signingOut}
                   onClick={() => void handleSignOut()}
-                  className="rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                  className="rounded-md border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {signingOut ? "Signing out…" : "Sign out"}
                 </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-bg px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-bg px-3 py-2">
               <span className="shrink-0 text-[11px] font-medium text-subtle">
                 Account ID (<code className="font-mono text-muted">sub</code>):
               </span>
@@ -241,7 +232,7 @@ function AdminHomeApp() {
               <button
                 type="button"
                 onClick={() => void handleCopySub()}
-                className="min-h-6 pointer-coarse:min-h-11 shrink-0 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
+                className="min-h-6 pointer-coarse:min-h-11 shrink-0 rounded-md border border-border-strong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink transition hover:bg-border"
               >
                 {subCopied ? "Copied ✓" : "Copy"}
               </button>
@@ -251,27 +242,27 @@ function AdminHomeApp() {
           {me.needs_bootstrap ? (
             <div
               role="status"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-400/45 bg-indigo-500/12 px-5 py-4 text-xs leading-relaxed text-indigo-100 shadow-md shadow-black/20"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border-strong bg-elevated px-4 py-3 text-xs leading-relaxed text-muted"
             >
               <span>
-                <strong className="font-semibold text-white">First-time setup:</strong> No Hub
+                <strong className="font-semibold text-ink">First-time setup:</strong> No Hub
                 Super-Admin is configured yet. Redeem your one-time{" "}
-                <code className="rounded bg-black/30 px-1 py-0.5 font-mono">SA-XXXX-XXXX</code>{" "}
+                <code className="rounded-xs bg-bg px-1 py-0.5 font-mono whitespace-nowrap">SA-XXXX-XXXX</code>{" "}
                 bootstrap code on the Super-Admin page.
               </span>
               <a
                 href="/super-admin"
-                className="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover"
+                className="shrink-0 rounded-md bg-accent px-3 py-1.5 text-xs font-semibold text-on-accent transition hover:bg-accent-hover"
               >
-                Go to /super-admin →
+                Go to /super-admin
               </a>
             </div>
           ) : null}
 
-          {/* Your Arcades */}
-          <section className="rounded-2xl border border-border bg-surface p-5 shadow-lg shadow-black/20 sm:p-6">
+          {/* Your arcades */}
+          <section className="rounded-lg border border-border bg-surface p-5 sm:p-6">
             <div className="flex items-baseline justify-between gap-2">
-              <h2 className="text-base font-semibold text-ink">Your Arcades</h2>
+              <h2 className="text-base font-semibold text-ink">Your arcades</h2>
               <span className="text-xs text-subtle">
                 {myArcades.length} {myArcades.length === 1 ? "arcade" : "arcades"}
               </span>
@@ -292,29 +283,29 @@ function AdminHomeApp() {
           </section>
 
           {/* Arcade Invite Code panel (AR- / CO- only) */}
-          <section className="rounded-2xl border border-indigo-400/30 bg-gradient-to-br from-indigo-500/10 via-surface to-surface p-5 shadow-lg shadow-black/20 sm:p-6">
+          <section className="rounded-lg border border-border bg-surface p-5 sm:p-6">
             <div>
-              <h2 className="text-base font-semibold text-ink">Launch or Join an Arcade</h2>
+              <h2 className="text-base font-semibold text-ink">Create or join an arcade</h2>
               <p className="mt-0.5 text-xs text-muted">
                 Use an <code className="font-mono text-ink">AR-</code> code to create a new arcade
                 or a <code className="font-mono text-ink">CO-</code> code to join as a Co-Admin.
               </p>
             </div>
 
-            <div className="mt-4 inline-flex rounded-xl border border-border bg-bg p-1">
+            <div className="mt-4 inline-flex rounded-md border border-border bg-bg p-0.5">
               <button
                 type="button"
                 onClick={() => {
                   setTab("create");
                   setError("");
                 }}
-                className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                className={`min-h-9 pointer-coarse:min-h-11 rounded-sm px-3.5 text-xs font-medium transition ${
                   tab === "create"
-                    ? "bg-accent text-white shadow-sm"
+                    ? "bg-elevated text-ink"
                     : "text-muted hover:text-ink"
                 }`}
               >
-                Create a New Arcade
+                Create an arcade
               </button>
               <button
                 type="button"
@@ -322,9 +313,9 @@ function AdminHomeApp() {
                   setTab("coadmin");
                   setError("");
                 }}
-                className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                className={`min-h-9 pointer-coarse:min-h-11 rounded-sm px-3.5 text-xs font-medium transition ${
                   tab === "coadmin"
-                    ? "bg-accent text-white shadow-sm"
+                    ? "bg-elevated text-ink"
                     : "text-muted hover:text-ink"
                 }`}
               >
@@ -338,7 +329,7 @@ function AdminHomeApp() {
                   host={cfg.host}
                   requireInviteCode={!me.is_super_admin}
                   active={tab === "create"}
-                  submitLabel="Create Arcade"
+                  submitLabel="Create arcade"
                   onError={setError}
                   onCreated={(arcade) => {
                     window.location.href = `/admin/${encodeURIComponent(arcade.slug)}`;
@@ -347,7 +338,7 @@ function AdminHomeApp() {
               ) : (
                 <form onSubmit={(e) => void handleRedeemCoAdmin(e)} className="space-y-4">
                   <label className="block max-w-md space-y-1.5">
-                    <span className="text-xs font-medium text-muted">Co-Admin Invite Code</span>
+                    <span className="text-xs font-medium text-muted">Co-Admin invite code</span>
                     <input
                       type="text"
                       required
@@ -357,7 +348,7 @@ function AdminHomeApp() {
                       autoComplete="off"
                       autoCapitalize="characters"
                       spellCheck={false}
-                      className="w-full rounded-xl border border-border-strong bg-elevated px-3.5 py-2.5 font-mono text-sm tracking-wider text-ink placeholder:tracking-normal placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                      className="w-full rounded-md border border-control bg-bg px-3.5 py-2.5 font-mono text-sm tracking-wider text-ink placeholder:tracking-normal placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
                     />
                     <span className="block text-[11px] text-subtle">
                       Arcade owners generate one-time{" "}
@@ -369,7 +360,7 @@ function AdminHomeApp() {
                   <button
                     type="submit"
                     disabled={redeemingCoAdmin}
-                    className="inline-flex items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+                    className="inline-flex items-center justify-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-on-accent transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-elevated disabled:text-subtle"
                   >
                     {redeemingCoAdmin ? "Joining…" : "Join as Co-Admin"}
                   </button>

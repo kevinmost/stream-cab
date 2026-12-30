@@ -11,7 +11,7 @@ function TermsPage() {
     <main className="mx-auto max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
       <BrandHeader title="Terms of Service" subtitle="Stream Cab" href="/" />
 
-      <article className="space-y-6 rounded-2xl border border-border bg-surface p-6 text-sm leading-relaxed text-muted shadow-xl shadow-black/25 sm:p-8">
+      <article className="space-y-6 rounded-lg border border-border bg-surface p-6 text-sm leading-relaxed text-muted sm:p-8">
         <p className="text-xs text-subtle">Last updated: December 28, 2026</p>
 
         <section className="space-y-2">
@@ -37,7 +37,7 @@ function TermsPage() {
               href="https://www.youtube.com/t/terms"
               target="_blank"
               rel="noopener noreferrer"
-              className="font-medium text-indigo-300 underline decoration-indigo-400/40 underline-offset-2 transition hover:text-indigo-200"
+              className="font-medium text-accent underline decoration-accent/40 underline-offset-2 transition-colors hover:text-accent-hover"
             >
               YouTube Terms of Service
             </a>{" "}
@@ -46,7 +46,7 @@ function TermsPage() {
               href="https://policies.google.com/privacy"
               target="_blank"
               rel="noopener noreferrer"
-              className="font-medium text-indigo-300 underline decoration-indigo-400/40 underline-offset-2 transition hover:text-indigo-200"
+              className="font-medium text-accent underline decoration-accent/40 underline-offset-2 transition-colors hover:text-accent-hover"
             >
               Google Privacy Policy
             </a>
@@ -110,7 +110,7 @@ function TermsPage() {
               href="https://myaccount.google.com/permissions"
               target="_blank"
               rel="noopener noreferrer"
-              className="font-medium text-indigo-300 underline decoration-indigo-400/40 underline-offset-2 transition hover:text-indigo-200"
+              className="font-medium text-accent underline decoration-accent/40 underline-offset-2 transition-colors hover:text-accent-hover"
             >
               Google Account Permissions
             </a>
@@ -135,7 +135,7 @@ function TermsPage() {
               For support or legal inquiries about this Stream Cab instance, email{" "}
               <a
                 href={`mailto:${contactEmail}`}
-                className="font-medium text-indigo-300 underline decoration-indigo-400/40 underline-offset-2 transition hover:text-indigo-200"
+                className="font-medium text-accent underline decoration-accent/40 underline-offset-2 transition-colors hover:text-accent-hover"
               >
                 {contactEmail}
               </a>
@@ -147,13 +147,13 @@ function TermsPage() {
         <div className="flex flex-wrap items-center gap-3 pt-2">
           <a
             href="/"
-            className="inline-flex items-center rounded-xl border border-border-strong bg-elevated px-4 py-2 text-xs font-semibold text-ink transition hover:bg-border"
+            className="inline-flex items-center rounded-md border border-border-strong bg-elevated px-4 py-2 text-xs font-semibold text-ink transition hover:bg-border"
           >
             Back to Stream Cab
           </a>
           <a
             href="/privacy"
-            className="inline-flex items-center rounded-xl border border-border bg-bg/60 px-4 py-2 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
+            className="inline-flex items-center rounded-md border border-border bg-bg/60 px-4 py-2 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
           >
             Privacy Policy
           </a>

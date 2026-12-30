@@ -2,6 +2,7 @@ import type Hls from "hls.js";
 import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
@@ -10,14 +11,8 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  DEFAULT_SONG_FILTER,
-  type SongFilterState,
-  type SongOutcome,
-  filterTimelineSongs,
-  hasActiveSongFilter,
-} from "../lib/filters";
-import { formatClockTime, formatDuration, formatScoreShort, formatSpanDuration, gradeForScore, scrollBehavior, songClipTitle } from "../lib/hub";
+import type { SongOutcome } from "../lib/filters";
+import { formatClockTime, formatResultShort, formatScoreShort, formatSpanDuration, gradeForScore, scrollBehavior, songClipTitle } from "../lib/hub";
 import type {
   CabView,
   DVRAnnotationItem,
@@ -45,8 +40,12 @@ import {
   videoTimeToWallClock,
   wallClockToVideoTime,
 } from "./dvrTimelineMath";
+import { DvrFineTune } from "./DvrFineTune";
+import { DvrPickList } from "./DvrPickList";
+import { DvrSaveBar } from "./DvrSaveBar";
 import { TimelineHoverCard } from "./TimelineHoverCard";
 import {
+  LANE_LABEL_SIZE,
   computeLaneLabelPlacements,
   formatShortPlayerLabel,
   getPlayerColor,
@@ -65,14 +64,16 @@ export interface DvrTimelineProps {
   timezone: string;
   loading: boolean;
   extracting: boolean;
-  onRefresh: () => void;
   onExtract: (payload: { startTime: string; endTime: string; title: string }) => Promise<boolean>;
 }
 
 const MIN_CLIP_MS = 5_000;
 const MAX_CLIP_MS = 4 * 60 * 60_000;
 const NUDGE_MS = 5_000;
-const DEFAULT_SELECTION_MS = 15 * 60_000;
+const DEFAULT_SELECTION_MS = 5 * 60_000;
+/** What the timeline shows at first. Narrow screens show less, so that songs are wide enough to tap. */
+const FIRST_VIEW_MS = 15 * 60_000;
+const FIRST_VIEW_NARROW_MS = 8 * 60_000;
 const YOUTUBE_UNVERIFIED_LIMIT_SEC = 895; // 14:55
 const FILMSTRIP_TILE_W = 78;
 const WAVEFORM_HEIGHT_PX = 48;
@@ -83,10 +84,10 @@ const HLS_HEALTHY_RESET_MS = 5_000;
 const HLS_LIVE_EDGE_THRESHOLD_MS = 12_000;
 
 const PRESETS: { label: string; ms: number }[] = [
-  { label: "Last 2m", ms: 2 * 60_000 },
-  { label: "Last 5m", ms: 5 * 60_000 },
-  { label: "Last 15m", ms: 15 * 60_000 },
-  { label: "Last 30m", ms: 30 * 60_000 },
+  { label: "2m", ms: 2 * 60_000 },
+  { label: "5m", ms: 5 * 60_000 },
+  { label: "15m", ms: 15 * 60_000 },
+  { label: "30m", ms: 30 * 60_000 },
 ];
 
 const ZOOM_WINDOWS: { label: string; ms: number }[] = [
@@ -107,7 +108,6 @@ export function DvrTimeline({
   timezone,
   loading,
   extracting,
-  onRefresh,
   onExtract,
 }: DvrTimelineProps) {
   const parsedChunks = useMemo(() => parseChunks(chunks), [chunks]);
@@ -133,7 +133,7 @@ export function DvrTimeline({
   const spanMs = Math.max(0, maxEndMs - minStartMs);
   const minSelectionMs = Math.min(MIN_CLIP_MS, Math.max(1000, spanMs));
 
-  const { sideLanes, mySets } = useMemo(() => {
+  const sideLanes = useMemo(() => {
     type SidePlayerPill = {
       key: string;
       startMs: number;
@@ -163,6 +163,8 @@ export function DvrTimeline({
       plate: string;
       songOutcome: SongOutcome;
       pillLabel: string;
+      /** Such as "946k AA+ RG", or "Failed". */
+      result: string;
       clipTitle: string;
       tooltip: string;
     };
@@ -178,7 +180,7 @@ export function DvrTimeline({
       { side: 2, label: "P2", players: [], songs: [] },
     ];
     if (spanMs <= 0) {
-      return { sideLanes: lanes, mySets: [] as SidePlayerPill[] };
+      return lanes;
     }
 
     const pushPlayer = (
@@ -211,14 +213,22 @@ export function DvrTimeline({
       });
     };
 
-    annotations.forEach((ann, idx) => {
+    // Without the position in the list, which changes as old footage goes away.
+    const seen = new Map<string, number>();
+    const uniqueKey = (base: string) => {
+      const n = (seen.get(base) ?? 0) + 1;
+      seen.set(base, n);
+      return n === 1 ? base : `${base}-${n}`;
+    };
+
+    annotations.forEach((ann) => {
       const rawStart = Date.parse(ann.start_time);
       const rawEnd = Date.parse(ann.end_time);
       if (ann.basic_mode) {
         // Basic Mode always turns on both sides of the cab.
         const p = { label: "Basic Mode", raw_tag: "", mapped: false, is_me: false };
-        pushPlayer(0, `basic-p1-${ann.start_time}-${idx}`, rawStart, rawEnd, p, true);
-        pushPlayer(1, `basic-p2-${ann.start_time}-${idx}`, rawStart, rawEnd, p, true);
+        pushPlayer(0, uniqueKey(`basic-p1-${ann.start_time}`), rawStart, rawEnd, p, true);
+        pushPlayer(1, uniqueKey(`basic-p2-${ann.start_time}`), rawStart, rawEnd, p, true);
         return;
       }
       if (ann.side === 1 || ann.side === 2) {
@@ -226,7 +236,7 @@ export function DvrTimeline({
         if (ann.players.length > 0) {
           const p = ann.players[0];
           const label = ann.players.map((x) => x.label).join(" · ");
-          pushPlayer(laneIdx, `p${ann.side}-${ann.start_time}-${idx}`, rawStart, rawEnd, {
+          pushPlayer(laneIdx, uniqueKey(`p${ann.side}-${ann.start_time}`), rawStart, rawEnd, {
             ...p,
             label,
             is_me: ann.players.some((x) => x.is_me),
@@ -237,14 +247,14 @@ export function DvrTimeline({
       }
       // Legacy annotations without explicit side: map players[0] -> P1, players[1] -> P2.
       if (ann.players[0]) {
-        pushPlayer(0, `legacy-p1-${ann.start_time}-${idx}`, rawStart, rawEnd, ann.players[0]);
+        pushPlayer(0, uniqueKey(`legacy-p1-${ann.start_time}`), rawStart, rawEnd, ann.players[0]);
       }
       if (ann.players[1]) {
-        pushPlayer(1, `legacy-p2-${ann.start_time}-${idx}`, rawStart, rawEnd, ann.players[1]);
+        pushPlayer(1, uniqueKey(`legacy-p2-${ann.start_time}`), rawStart, rawEnd, ann.players[1]);
       }
     });
 
-    songs.forEach((song, idx) => {
+    songs.forEach((song) => {
       const rawStart = Date.parse(song.start_time);
       const rawEnd = Date.parse(song.end_time);
       if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return;
@@ -278,7 +288,7 @@ export function DvrTimeline({
         const exactScore = p?.score && p.score > 0 ? p.score.toLocaleString() : "";
         const tipDetails = [p?.label, p?.chart, exactScore || scoreK, gradeForScore(p?.score)].filter(Boolean).join(" ");
         const plate = p?.plate ? `${p.plate} GAME` : "";
-        const tooltip = [baseTitle || "Song", tipDetails, plate, resultLabel].filter(Boolean).join(" — ");
+        const tooltip = [baseTitle || "Song", tipDetails, plate, resultLabel].filter(Boolean).join(" · ");
         const isFailed = song.outcome === "failed" || p?.result === "failed";
         const isEndedEarly = song.outcome === "ended_early";
         const songOutcome: SongOutcome = isFailed
@@ -291,7 +301,7 @@ export function DvrTimeline({
 
         const songPlayerLabel = p?.label?.trim() || "";
         lanes[laneIdx].songs.push({
-          key: `s${s}-song-${song.start_time}-${idx}`,
+          key: uniqueKey(`s${s}-song-${song.start_time}`),
           startMs: start,
           endMs: end,
           seekMs,
@@ -308,6 +318,7 @@ export function DvrTimeline({
           plate: p?.plate?.trim() || "",
           songOutcome,
           pillLabel,
+          result: formatResultShort(p?.score, p?.plate) || resultLabel,
           clipTitle,
           tooltip,
         });
@@ -319,15 +330,8 @@ export function DvrTimeline({
       lane.songs.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
     }
 
-    const visibleLanes = lanes.filter((l) => l.players.length > 0 || l.songs.length > 0);
-    const mine = [...lanes[0].players, ...lanes[1].players]
-      .filter((p) => p.isMe)
-      .sort((a, b) => b.startMs - a.startMs);
-
-    return { sideLanes: visibleLanes, mySets: mine };
+    return lanes.filter((l) => l.players.length > 0 || l.songs.length > 0);
   }, [annotations, maxEndMs, minStartMs, songs, spanMs]);
-  const [mySetCursor, setMySetCursor] = useState(0);
-  const [songFilter, setSongFilter] = useState<SongFilterState>(DEFAULT_SONG_FILTER);
   const [hoveredPill, setHoveredPill] = useState<{
     kind: "player" | "song";
     key: string;
@@ -336,15 +340,24 @@ export function DvrTimeline({
   const [hoveredPlayerKey, setHoveredPlayerKey] = useState<string | null>(null);
   const [selectedPlayerKey, setSelectedPlayerKey] = useState<string | null>(null);
   const [playerCursor, setPlayerCursor] = useState(0);
-  const [sessionsOnlyMine, setSessionsOnlyMine] = useState(false);
+  /** Whether there is anything to save yet: a song, a set, or times chosen by hand. */
+  const [picked, setPicked] = useState(false);
+  /** The song or set that was picked, until its times are changed. */
+  const [pickedKey, setPickedKey] = useState("");
+  const [fineTuneOpen, setFineTuneOpen] = useState(false);
+  const canPick = sideLanes.length > 0;
+  /** The controls for the exact start and end. Without songs or sets, they are the only way to pick. */
+  const fineTune = fineTuneOpen || !canPick;
+  const hasSelection = picked || fineTune;
 
   useEffect(() => {
-    setSongFilter(DEFAULT_SONG_FILTER);
     setHoveredPill(null);
     setHoveredPlayerKey(null);
     setSelectedPlayerKey(null);
     setPlayerCursor(0);
-    setSessionsOnlyMine(false);
+    setPicked(false);
+    setPickedKey("");
+    setFineTuneOpen(false);
     setVideoMuted(true);
   }, [cab.id]);
 
@@ -374,6 +387,8 @@ export function DvrTimeline({
     [spanMs],
   );
   const clampedZoom = clamp(zoom, 1, maxZoom);
+  /** Only the windows that show less than everything. */
+  const zoomWindows = ZOOM_WINDOWS.filter((w) => w.ms < spanMs * 0.95);
   const innerTrackWidthPx = Math.max(viewportWidth, Math.round(viewportWidth * clampedZoom));
   const maxScrollLeft = Math.max(0, innerTrackWidthPx - viewportWidth);
   const effectiveScrollLeft = clamp(scrollLeft, 0, maxScrollLeft);
@@ -384,6 +399,7 @@ export function DvrTimeline({
   const editorWrapRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const maybeTapRef = useRef(false);
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -697,7 +713,7 @@ export function DvrTimeline({
             if (attempt >= HLS_MAX_NETWORK_RETRIES) {
               setHlsError(
                 status === 503
-                  ? "Cab stream offline — tunnel did not reconnect."
+                  ? "Cab stream offline. It did not reconnect."
                   : "Live preview connection lost.",
               );
               return;
@@ -707,8 +723,8 @@ export function DvrTimeline({
             const delaySec = Math.round(delayMs / 1000);
             setHlsError(
               status === 503
-                ? `Cab stream offline — retrying in ${delaySec}s (${attempt + 1}/${HLS_MAX_NETWORK_RETRIES})…`
-                : `Live preview interrupted — retrying in ${delaySec}s (${attempt + 1}/${HLS_MAX_NETWORK_RETRIES})…`,
+                ? `Cab stream offline. Retrying in ${delaySec}s (${attempt + 1}/${HLS_MAX_NETWORK_RETRIES})…`
+                : `Live preview interrupted. Retrying in ${delaySec}s (${attempt + 1}/${HLS_MAX_NETWORK_RETRIES})…`,
             );
             retryTimerRef.current = window.setTimeout(() => {
               retryTimerRef.current = null;
@@ -876,9 +892,9 @@ export function DvrTimeline({
     zoomAndScroll(clamp(spanMs / durationMs, 1, maxZoom), maxEndMs, "end");
   };
 
-  // Initialize selection to the last 15 minutes (auto-zoomed so it fills ~50% of the viewport)
-  // when opening a cab or when first footage arrives, keep the end handle pinned to the live edge
-  // if already parked there, and clamp existing manual selection safely on other refreshes.
+  // Show the latest footage when opening a cab or when first footage arrives, keep the end handle
+  // pinned to the live edge if already parked there, and clamp existing manual selection safely on
+  // other refreshes.
   useEffect(() => {
     if (!hasTimelineData) {
       initializedCabRef.current = "";
@@ -900,8 +916,9 @@ export function DvrTimeline({
       setStartMs(nextStart);
       setEndMs(nextEnd);
       setPlayheadMs(nextEnd);
-      const initZoom = computeAutoZoom(spanMs, nextEnd - nextStart, maxZoom);
-      pendingScrollTargetRef.current = { midMs: (nextStart + nextEnd) / 2, align: "center" };
+      const narrow = (scrollRef.current?.clientWidth ?? viewportWidth) < 480;
+      const initZoom = clamp(spanMs / (narrow ? FIRST_VIEW_NARROW_MS : FIRST_VIEW_MS), 1, maxZoom);
+      pendingScrollTargetRef.current = { midMs: nextEnd, align: "end" };
       setZoom(initZoom);
       if (initZoom <= 1) {
         setScrollLeft(0);
@@ -932,6 +949,19 @@ export function DvrTimeline({
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cab.id, hasTimelineData, maxEndMs, minSelectionMs, minStartMs]);
+
+  // A picked song or set keeps its own times, also when it ends at the live edge or is still going on.
+  useEffect(() => {
+    if (!pickedKey) return;
+    for (const lane of sideLanes) {
+      const item =
+        lane.songs.find((s) => s.key === pickedKey) ?? lane.players.find((p) => p.key === pickedKey);
+      if (!item) continue;
+      setStartMs(item.startMs);
+      setEndMs(Math.min(maxEndMs, Math.max(item.endMs, item.startMs + minSelectionMs)));
+      return;
+    }
+  }, [maxEndMs, minSelectionMs, pickedKey, sideLanes]);
 
   const effectiveStartMs = hasTimelineData ? clamp(startMs, minStartMs, maxEndMs) : 0;
   const effectiveEndMs = hasTimelineData ? clamp(endMs, effectiveStartMs, maxEndMs) : 0;
@@ -998,7 +1028,7 @@ export function DvrTimeline({
     const maxAmp = midY - 3;
 
     // Subtle baseline across covered chunk segments intersecting the visible window.
-    ctx.fillStyle = "rgba(148, 163, 184, 0.22)";
+    ctx.fillStyle = "rgba(134, 143, 158, 0.22)";
     for (const item of parsedChunks) {
       if (item.endMs < visStartMs || item.startMs > visEndMs) continue;
       const x0 = ((item.startMs - visStartMs) / visSpanMs) * cssWidth;
@@ -1035,7 +1065,7 @@ export function DvrTimeline({
 
       const tMid = (t0 + t1) / 2;
       const inSelection = tMid >= effectiveStartMs && tMid <= effectiveEndMs;
-      ctx.fillStyle = inSelection ? "#a5b4fc" : "rgba(148, 163, 184, 0.42)";
+      ctx.fillStyle = inSelection ? "#edf0f5" : "rgba(134, 143, 158, 0.45)";
 
       const amp = Math.max(1, (peak / waveformData.normCeiling) * maxAmp);
       ctx.fillRect(x, midY - amp, barW, amp * 2);
@@ -1050,6 +1080,7 @@ export function DvrTimeline({
     spanMs,
     viewportWidth,
     waveformData,
+    fineTune,
   ]);
 
   // Virtualize fixed ~78px 16:9 filmstrip tiles across the visible viewport so zooming reveals
@@ -1171,9 +1202,17 @@ export function DvrTimeline({
     return Math.round(minStartMs + ratio * spanMs);
   };
 
+  /** Also keeps the fine controls open if songs show up while they are the only way to pick. */
+  const markTimesChosen = () => {
+    setPicked(true);
+    setPickedKey("");
+    setFineTuneOpen(true);
+  };
+
   const applyStart = (next: number, seekVideo = false) => {
     const clamped = clamp(next, minStartMs, Math.max(minStartMs, effectiveEndMs - minSelectionMs));
     setStartMs(clamped);
+    markTimesChosen();
     setPinnedPreview("start");
     setValidationError("");
     if (seekVideo) seekVideoToWallMs(clamped);
@@ -1182,6 +1221,7 @@ export function DvrTimeline({
   const applyEnd = (next: number, seekVideo = false) => {
     const clamped = clamp(next, Math.min(maxEndMs, effectiveStartMs + minSelectionMs), maxEndMs);
     setEndMs(clamped);
+    markTimesChosen();
     setPinnedPreview("end");
     setValidationError("");
     if (seekVideo) seekVideoToWallMs(clamped);
@@ -1193,10 +1233,10 @@ export function DvrTimeline({
     const target = e.target as HTMLElement | null;
     const handleAttr = target?.closest("[data-handle]")?.getAttribute("data-handle");
 
-    // When zoomed in on touch, allow single-finger horizontal pan unless grabbing a handle directly.
-    if (e.pointerType === "touch" && clampedZoom > 1 && handleAttr !== "start" && handleAttr !== "end") {
-      return;
-    }
+    // When zoomed in on touch, a finger can pan, so only a finished tap seeks (see handleTrackClick).
+    maybeTapRef.current =
+      e.pointerType === "touch" && clampedZoom > 1 && handleAttr !== "start" && handleAttr !== "end";
+    if (maybeTapRef.current) return;
 
     const ts = timeFromClientX(e.clientX);
     if (handleAttr === "start" || handleAttr === "end") {
@@ -1213,6 +1253,8 @@ export function DvrTimeline({
       return;
     }
 
+    if (!fineTune) return;
+
     const distStart = Math.abs(ts - effectiveStartMs);
     const distEnd = Math.abs(ts - effectiveEndMs);
     const chosen = distStart <= distEnd ? "start" : "end";
@@ -1221,6 +1263,12 @@ export function DvrTimeline({
     setActiveDrag(chosen);
     setHoverMs(null);
     e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleTrackClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!maybeTapRef.current || !hlsPlaylistUrl) return;
+    maybeTapRef.current = false;
+    seekVideoToWallMs(timeFromClientX(e.clientX));
   };
 
   const handleTrackPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -1292,16 +1340,66 @@ export function DvrTimeline({
     const nextStart = Math.max(minStartMs, nextEnd - durationMs);
     setStartMs(nextStart);
     setEndMs(nextEnd);
+    markTimesChosen();
     setPinnedPreview("start");
     setValidationError("");
     seekVideoToWallMs(nextStart);
     zoomToSelection(nextStart, nextEnd);
   };
 
+  const toggleFineTune = () => {
+    if (fineTuneOpen) {
+      setFineTuneOpen(false);
+    } else if (picked) {
+      setFineTuneOpen(true);
+      zoomToSelection(effectiveStartMs, effectiveEndMs);
+    } else {
+      applyPreset(DEFAULT_SELECTION_MS);
+    }
+  };
+
+  /** Where the video is right now, which can be ahead of the last time update. */
+  const videoNowMs = () => {
+    const video = videoRef.current;
+    const wall = video ? videoTimeToWallClock(video, hlsRef.current, hlsGensRef.current) : null;
+    return wall ?? effectivePlayheadMs;
+  };
+
+  /** Takes the time from the video. If that would turn the clip around, the whole clip moves there. */
+  const useVideoPosition = (which: "start" | "end") => {
+    const lengthMs = effectiveEndMs - effectiveStartMs;
+    const nowMs = videoNowMs();
+    if (which === "start") {
+      const nextStart = clamp(nowMs, minStartMs, maxEndMs - minSelectionMs);
+      if (nextStart > effectiveEndMs - minSelectionMs) {
+        setEndMs(Math.min(maxEndMs, nextStart + lengthMs));
+      }
+      setStartMs(nextStart);
+    } else {
+      const nextEnd = clamp(nowMs, minStartMs + minSelectionMs, maxEndMs);
+      if (nextEnd < effectiveStartMs + minSelectionMs) {
+        setStartMs(Math.max(minStartMs, nextEnd - lengthMs));
+      }
+      setEndMs(nextEnd);
+    }
+    markTimesChosen();
+    setPinnedPreview(which);
+    setValidationError("");
+  };
+
+  const clearPick = () => {
+    setPicked(false);
+    setPickedKey("");
+    setFineTuneOpen(false);
+    setCustomTitle("");
+    lastAutoTitleRef.current = "";
+    setValidationError("");
+  };
+
   const handleSubmitExtract = async () => {
     setValidationError("");
     if (!hasTimelineData || effectiveEndMs <= effectiveStartMs) {
-      setValidationError("Select a valid clip range before extracting.");
+      setValidationError("Select a valid clip range before you save.");
       return;
     }
     if (effectiveEndMs - effectiveStartMs > MAX_CLIP_MS) {
@@ -1322,10 +1420,7 @@ export function DvrTimeline({
       endTime: new Date(effectiveEndMs).toISOString(),
       title: trimmedTitle,
     });
-    if (ok) {
-      setCustomTitle("");
-      lastAutoTitleRef.current = "";
-    }
+    if (ok) clearPick();
   };
 
   const startPct = spanMs > 0 ? ((effectiveStartMs - minStartMs) / spanMs) * 100 : 0;
@@ -1333,8 +1428,26 @@ export function DvrTimeline({
   const playheadPct =
     spanMs > 0 ? clamp(((effectivePlayheadMs - minStartMs) / spanMs) * 100, 0, 100) : 0;
   const hoverPct = hoverMs !== null && spanMs > 0 ? ((hoverMs - minStartMs) / spanMs) * 100 : null;
-  const visibleViewSec = spanMs > 0 ? spanMs / clampedZoom / 1000 : 0;
+  /** With the fine controls closed, the view stays put unless the picked part is outside it. */
+  const showPicked = (rangeStartMs: number, rangeEndMs: number) => {
+    if (fineTune) {
+      zoomToSelection(rangeStartMs, rangeEndMs);
+      return;
+    }
+    const viewStartMs = minStartMs + (effectiveScrollLeft / innerTrackWidthPx) * spanMs;
+    const viewEndMs = viewStartMs + (viewportWidth / innerTrackWidthPx) * spanMs;
+    if (rangeStartMs < viewStartMs || rangeEndMs > viewEndMs) {
+      scrollToTimestamp((rangeStartMs + rangeEndMs) / 2);
+    }
+  };
+  /** Replaces a title that a song filled in, but not one that was typed. */
+  const fillTitle = (title: string) => {
+    if (customTitle.trim() !== "" && customTitle !== lastAutoTitleRef.current) return;
+    setCustomTitle(title);
+    lastAutoTitleRef.current = title;
+  };
   const selectSong = (song: {
+    key: string;
     startMs: number;
     endMs: number;
     seekMs: number;
@@ -1344,60 +1457,31 @@ export function DvrTimeline({
     const nextEnd = Math.min(maxEndMs, Math.max(song.endMs, nextStart + minSelectionMs));
     setStartMs(nextStart);
     setEndMs(nextEnd);
+    setPicked(true);
+    setPickedKey(song.key);
     setPinnedPreview("start");
     setValidationError("");
-    if (
-      song.clipTitle &&
-      (customTitle.trim() === "" || customTitle === lastAutoTitleRef.current)
-    ) {
-      setCustomTitle(song.clipTitle);
-      lastAutoTitleRef.current = song.clipTitle;
-    }
+    fillTitle(song.clipTitle);
     seekVideoToWallMs(song.seekMs);
-    zoomToSelection(nextStart, nextEnd);
+    showPicked(nextStart, nextEnd);
   };
   const songsInTimeline = useMemo(
     () =>
       sideLanes
         .flatMap((lane) =>
           lane.songs.map((song) => ({
+            ...song,
             laneLabel: lane.label,
-            song,
-            title: song.title,
-            chart: song.chart,
-            playerLabel: song.playerLabel,
-            plate: song.plate,
             outcome: song.songOutcome,
-            pillLabel: song.pillLabel,
-            isMe: song.isMe,
           })),
         )
-        .sort((a, b) => b.song.startMs - a.song.startMs),
+        .sort((a, b) => b.startMs - a.startMs),
     [sideLanes],
   );
-  const songFilterActive = hasActiveSongFilter(songFilter);
-  const filteredSongsInTimeline = useMemo(
-    () => filterTimelineSongs(songsInTimeline, songFilter),
-    [songsInTimeline, songFilter],
-  );
-  const hasMySongs = useMemo(() => songsInTimeline.some((s) => s.isMe), [songsInTimeline]);
-  const hasSDCharts = useMemo(
-    () => songsInTimeline.some((s) => /^[SD]\d/i.test(s.chart)),
-    [songsInTimeline],
-  );
-  const hasSongOutcomes = useMemo(
-    () => songsInTimeline.some((s) => s.outcome === "passed" || s.outcome === "failed"),
-    [songsInTimeline],
-  );
-  const showSongFilterHeader = songsInTimeline.length > 1 || songFilterActive;
 
   const activePlayerKey = hoveredPlayerKey ?? selectedPlayerKey;
   const dvrPlayers = useMemo(() => summarizeDvrPlayers(sideLanes), [sideLanes]);
   const sessionsInTimeline = useMemo(() => buildDvrSessionList(sideLanes), [sideLanes]);
-  const visibleSessions = useMemo(
-    () => (sessionsOnlyMine ? sessionsInTimeline.filter((s) => s.isMe) : sessionsInTimeline),
-    [sessionsInTimeline, sessionsOnlyMine],
-  );
   const lanePlacements = useMemo(() => {
     const out: Record<
       1 | 2,
@@ -1418,6 +1502,7 @@ export function DvrTimeline({
             displayLabel: p.shortLabel,
           })),
           innerTrackWidthPx,
+          LANE_LABEL_SIZE,
         ),
         songs: computeLaneLabelPlacements(
           lane.songs.map((s) => ({
@@ -1426,6 +1511,7 @@ export function DvrTimeline({
             displayLabel: s.pillLabel,
           })),
           innerTrackWidthPx,
+          LANE_LABEL_SIZE,
         ),
       };
     }
@@ -1468,7 +1554,7 @@ export function DvrTimeline({
           title: ann.label,
           badge: ann.isMe ? "You" : !ann.anyMapped && !ann.basicMode ? "Unlinked" : undefined,
           subtitle: `${lane.label} · ${startStr}–${endStr}${dur ? ` · ${dur}` : ""}`,
-          detail: "Click to select set",
+          detail: "Click to select this set",
           dotClass: color.dot,
           anchorX: hoveredPill.anchorX,
         };
@@ -1483,7 +1569,7 @@ export function DvrTimeline({
         badge: undefined as string | undefined,
         subtitle: `${lane.label} · ${startStr}–${endStr}${dur ? ` · ${dur}` : ""}`,
         detail: song.tooltip,
-        dotClass: song.isMe ? "bg-sky-400" : "bg-amber-400",
+        dotClass: song.isMe ? "bg-sky-400" : "bg-subtle",
         anchorX: hoveredPill.anchorX,
       };
     }
@@ -1510,15 +1596,18 @@ export function DvrTimeline({
     return parts.join(" · ");
   };
 
-  const selectRange = (rangeStartMs: number, rangeEndMs: number) => {
+  const selectRange = (key: string, rangeStartMs: number, rangeEndMs: number) => {
     const nextStart = rangeStartMs;
     const nextEnd = Math.min(maxEndMs, Math.max(rangeEndMs, nextStart + minSelectionMs));
     setStartMs(nextStart);
     setEndMs(nextEnd);
+    setPicked(true);
+    setPickedKey(key);
     setPinnedPreview("start");
     setValidationError("");
+    fillTitle("");
     seekVideoToWallMs(nextStart);
-    zoomToSelection(nextStart, nextEnd);
+    showPicked(nextStart, nextEnd);
   };
 
   return (
@@ -1530,59 +1619,47 @@ export function DvrTimeline({
           {cab.low_bitrate_preview ? " · 720p preview" : ""}
         </p>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {hlsPlaylistUrl ? (
-            <button
-              type="button"
-              onClick={() => {
-                const liveTarget = Math.max(minStartMs, maxEndMs - 4000);
-                seekVideoToWallMs(liveTarget, true);
-                if (clampedZoom > 1) {
-                  window.requestAnimationFrame(() => scrollToTimestamp(maxEndMs, "end"));
-                }
-              }}
-              className="pointer-coarse:min-h-11 rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-ink transition hover:border-border-strong hover:bg-elevated"
-            >
-              Jump to live
-            </button>
-          ) : null}
-
+        {hlsPlaylistUrl ? (
           <button
             type="button"
-            disabled={loading}
-            onClick={onRefresh}
-            className="pointer-coarse:min-h-11 rounded-xl border border-border bg-bg px-3 py-1.5 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+            onClick={() => {
+              seekVideoToWallMs(Math.max(minStartMs, maxEndMs - 4000), true);
+              if (clampedZoom > 1) {
+                window.requestAnimationFrame(() => scrollToTimestamp(maxEndMs, "end"));
+              }
+            }}
+            className="min-h-8 pointer-coarse:min-h-11 rounded-md border border-border-strong bg-elevated px-3 text-xs font-medium text-ink transition hover:bg-border"
           >
-            {loading ? "Refreshing…" : "Refresh"}
+            Jump to live
           </button>
-        </div>
+        ) : null}
       </div>
 
       {/* Live recording error banner */}
       {cab.recording_error ? (
         <div
           role="alert"
-          className="rounded-xl border border-warn/40 bg-warn/12 px-3.5 py-2.5 text-xs leading-relaxed text-amber-200"
+          className="rounded-md border border-warn/40 bg-warn/12 px-3.5 py-2.5 text-xs leading-relaxed text-warn-ink"
         >
-          <strong className="font-semibold">Cabinet recording warning:</strong> {cab.recording_error}
+          <strong className="font-semibold">Recording problem:</strong> {cab.recording_error}
         </div>
       ) : null}
 
       {!hasTimelineData ? (
-        <div className="rounded-2xl border border-dashed border-border-strong bg-bg/60 px-5 py-10 text-center">
+        <div className="rounded-lg border border-border bg-bg px-5 py-10 text-center">
           <div className="text-sm font-semibold text-ink">
-            {loading ? "Loading live DVR timeline…" : "Waiting for live DVR footage"}
+            {loading ? "Loading the timeline…" : "Waiting for footage"}
           </div>
           <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-muted">
             {loading
-              ? "Connecting to the cabinet timeline."
-              : "Live video preview segments appear automatically within seconds once OBS starts recording."}
+              ? "Connecting to the cab."
+              : "Video shows up here a few seconds after OBS starts recording."}
           </p>
         </div>
       ) : (
         <div className="space-y-4">
           {/* Playable 16:9 Live HLS video viewport with instant filmstrip drag-scrub overlay */}
-          <div className="overflow-hidden rounded-2xl border border-border-strong bg-black shadow-inner">
+          <div className="overflow-hidden rounded-lg border border-border-strong bg-black">
             <div className="relative aspect-video w-full overflow-hidden bg-black">
               {hlsPlaylistUrl ? (
                 <video
@@ -1649,7 +1726,7 @@ export function DvrTimeline({
                 />
               ) : (
                 <div className="flex h-full w-full items-center justify-center px-4 text-center text-xs text-muted">
-                  Live video preview warming up…
+                  Starting the preview…
                 </div>
               )}
 
@@ -1664,12 +1741,12 @@ export function DvrTimeline({
 
               {hlsError ? (
                 <div className="pointer-events-none absolute inset-x-3 top-11 flex justify-center">
-                  <div className="pointer-events-auto inline-flex items-center gap-2 rounded-lg border border-warn/45 bg-black/85 px-3 py-1 text-xs font-medium text-amber-200 backdrop-blur-xs">
+                  <div className="pointer-events-auto inline-flex items-center gap-2 rounded-md border border-warn/45 bg-black/85 px-3 py-1 text-xs font-medium text-warn-ink">
                     <span>{hlsError}</span>
                     <button
                       type="button"
                       onClick={handleRetryHls}
-                      className="min-h-6 pointer-coarse:min-h-11 rounded border border-amber-300/45 bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-100 transition hover:bg-amber-500/35"
+                      className="min-h-6 pointer-coarse:min-h-11 rounded-sm border border-warn/45 bg-warn/20 px-2 py-0.5 text-[11px] font-semibold text-warn-ink transition hover:bg-warn/30"
                     >
                       Retry
                     </button>
@@ -1679,34 +1756,26 @@ export function DvrTimeline({
 
               <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 flex flex-wrap items-center gap-1.5">
                 {showScrubOverlay ? (
-                  <span
-                    className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold backdrop-blur-xs ${
-                      previewMode === "start"
-                        ? "border-indigo-400/50 bg-indigo-950/80 text-indigo-100"
-                        : previewMode === "end"
-                          ? "border-emerald-400/50 bg-emerald-950/80 text-emerald-100"
-                          : "border-white/20 bg-black/75 text-ink"
-                    }`}
-                  >
+                  <span className="rounded-sm bg-black/75 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-ink">
                     {previewLabel} · {formatClockTime(previewTsMs, timezone, true)}
                   </span>
                 ) : (
-                  <span className="rounded-md border border-white/15 bg-black/70 px-2 py-0.5 font-mono text-[11px] font-semibold text-ink backdrop-blur-xs">
+                  <span className="rounded-sm bg-black/75 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-ink">
                     {formatClockTime(effectivePlayheadMs, timezone, true)}
                   </span>
                 )}
                 {hudContext.basicModeBoth || hudContext.p1 || hudContext.p2 ? (
-                  <span className="inline-flex max-w-full items-center gap-1.5 truncate rounded-md border border-white/15 bg-black/70 px-2 py-0.5 text-[11px] font-medium text-ink/95 backdrop-blur-xs">
+                  <span className="inline-flex max-w-full items-center gap-1.5 truncate rounded-sm bg-black/75 px-2 py-0.5 text-[11px] font-medium text-ink">
                     {hudContext.basicModeBoth ? (
                       <span className="truncate text-muted">Basic Mode</span>
                     ) : (
                       <>
                         {hudContext.p1 ? (
                           <span className="inline-flex min-w-0 items-center gap-1">
-                            <span className="font-mono text-[10px] text-subtle">P1</span>
+                            <span className="text-muted">P1</span>
                             {hudContext.p1.player ? (
                               <span
-                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                className={`h-2 w-2 shrink-0 rounded-xs ${
                                   getPlayerColor({
                                     label: hudContext.p1.player.label,
                                     mapped: hudContext.p1.player.anyMapped,
@@ -1732,10 +1801,10 @@ export function DvrTimeline({
                         ) : null}
                         {hudContext.p2 ? (
                           <span className="inline-flex min-w-0 items-center gap-1">
-                            <span className="font-mono text-[10px] text-subtle">P2</span>
+                            <span className="text-muted">P2</span>
                             {hudContext.p2.player ? (
                               <span
-                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                className={`h-2 w-2 shrink-0 rounded-xs ${
                                   getPlayerColor({
                                     label: hudContext.p2.player.label,
                                     mapped: hudContext.p2.player.anyMapped,
@@ -1759,174 +1828,112 @@ export function DvrTimeline({
                   </span>
                 ) : null}
                 {showScrubOverlay && previewMatch?.inGap ? (
-                  <span className="rounded-md border border-warn/45 bg-black/80 px-2 py-0.5 text-[11px] font-medium text-amber-200 backdrop-blur-xs">
+                  <span className="rounded-sm border border-warn/45 bg-black/80 px-2 py-0.5 text-[11px] font-medium text-warn-ink">
                     Nearest frame (gap)
                   </span>
                 ) : null}
               </div>
             </div>
-
-            {hlsPlaylistUrl ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/80 bg-surface/90 px-3 py-2 text-xs">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const video = videoRef.current;
-                      const wall = video
-                        ? videoTimeToWallClock(video, hlsRef.current, hlsGensRef.current)
-                        : null;
-                      applyStart(wall ?? effectivePlayheadMs);
-                    }}
-                    className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 font-semibold text-indigo-100 transition hover:bg-indigo-500/25"
-                  >
-                    Set Start Here
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const video = videoRef.current;
-                      const wall = video
-                        ? videoTimeToWallClock(video, hlsRef.current, hlsGensRef.current)
-                        : null;
-                      applyEnd(wall ?? effectivePlayheadMs);
-                    }}
-                    className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
-                  >
-                    Set End Here
-                  </button>
-                </div>
-                <span className="font-mono text-[11px] text-muted">
-                  Playhead: {formatClockTime(effectivePlayheadMs, timezone, true)}
-                </span>
-              </div>
-            ) : null}
           </div>
 
-          {/* Quick Start/End thumbnail focus toggle */}
-          <div className="grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => {
-                setHoverMs(null);
-                setPinnedPreview("start");
-                seekVideoToWallMs(effectiveStartMs);
-              }}
-              className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${
-                previewMode === "start"
-                  ? "border-indigo-400/70 bg-indigo-500/12"
-                  : "border-border bg-bg/60 hover:border-border-strong"
-              }`}
-            >
-              <div
-                className="aspect-video w-16 shrink-0 overflow-hidden rounded-md border border-white/10 bg-black sm:w-20"
-                style={startSprite || undefined}
-              />
-              <div className="min-w-0">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-indigo-300">
-                  Start
-                </div>
-                <div className="truncate font-mono text-xs font-medium text-ink">
-                  {formatClockTime(effectiveStartMs, timezone, true)}
-                </div>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setHoverMs(null);
-                setPinnedPreview("end");
-                seekVideoToWallMs(effectiveEndMs);
-              }}
-              className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition ${
-                previewMode === "end"
-                  ? "border-emerald-400/70 bg-emerald-500/12"
-                  : "border-border bg-bg/60 hover:border-border-strong"
-              }`}
-            >
-              <div
-                className="aspect-video w-16 shrink-0 overflow-hidden rounded-md border border-white/10 bg-black sm:w-20"
-                style={endSprite || undefined}
-              />
-              <div className="min-w-0">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-emerald-300">
-                  End
-                </div>
-                <div className="truncate font-mono text-xs font-medium text-ink">
-                  {formatClockTime(effectiveEndMs, timezone, true)}
-                </div>
-              </div>
-            </button>
-          </div>
-
-          {/* YouTube-Studio-style zoomable dual-lane scrubber (audio waveform + inline thumbnail filmstrip) */}
+          {/* Zoomable dual-lane scrubber (audio waveform + inline thumbnail filmstrip) */}
           <div className="space-y-2 pt-1">
-            {/* Compact zoom toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono text-ink/90">
-                  {clampedZoom <= 1
-                    ? `Full ${formatSpanDuration(spanMs / 1000)}`
-                    : `Zoom ${clampedZoom.toFixed(clampedZoom % 1 === 0 ? 0 : 1)}× · ~${formatSpanDuration(visibleViewSec)} view`}
-                </span>
-                {clampedZoom > 1 ? (
-                  <button
-                    type="button"
-                    onClick={() => setZoomAnchored(1)}
-                    className="min-h-6 pointer-coarse:min-h-11 rounded-md border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
-                  >
-                    Reset
-                  </button>
-                ) : null}
-                {maxZoom > 1 ? (
-                  <button
-                    type="button"
-                    onClick={() => zoomToSelection(effectiveStartMs, effectiveEndMs)}
-                    title="Zoom so selected range fills ~50% of the view"
-                    className="min-h-6 pointer-coarse:min-h-11 rounded-md border border-border bg-bg px-2 py-0.5 text-[11px] font-medium text-muted transition hover:border-border-strong hover:text-ink"
-                  >
-                    Auto
-                  </button>
-                ) : null}
-                {mySets.length > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const idx = mySetCursor % mySets.length;
-                      const target = mySets[idx];
-                      setMySetCursor((idx + 1) % mySets.length);
-                      const nextStart = target.startMs;
-                      const nextEnd = Math.min(maxEndMs, Math.max(target.endMs, nextStart + minSelectionMs));
-                      setStartMs(nextStart);
-                      setEndMs(nextEnd);
-                      setPinnedPreview("start");
-                      setValidationError("");
-                      seekVideoToWallMs(nextStart);
-                      zoomToSelection(nextStart, nextEnd);
-                    }}
-                    className="min-h-6 pointer-coarse:min-h-11 rounded-md border border-indigo-400/50 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25"
-                  >
-                    My Sets ({mySets.length})
-                  </button>
-                ) : null}
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+              {/* Player highlight & jump chips strip */}
+              {dvrPlayers.length > 0 ? (
+                <div
+                  role="group"
+                  aria-label="Jump to or highlight player sets"
+                  className="flex min-w-0 items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                >
+                  {dvrPlayers.map((player) => {
+                    const color = getPlayerColor({
+                      label: player.label,
+                      mapped: player.mapped,
+                      isMe: player.isMe,
+                      basicMode: player.basicMode,
+                    });
+                    const isActive = selectedPlayerKey === player.key;
+                    const countLabel = isActive
+                      ? `${(playerCursor % player.sets.length) + 1}/${player.sets.length}`
+                      : `${player.sets.length}`;
+                    return (
+                      <button
+                        key={player.key}
+                        type="button"
+                        aria-pressed={isActive}
+                        onPointerEnter={(e) => {
+                          if (e.pointerType === "touch") return;
+                          setHoveredPlayerKey(player.key);
+                        }}
+                        onPointerLeave={(e) => {
+                          if (e.pointerType === "touch") return;
+                          setHoveredPlayerKey((prev) => (prev === player.key ? null : prev));
+                        }}
+                        onFocus={() => setHoveredPlayerKey(player.key)}
+                        onBlur={() =>
+                          setHoveredPlayerKey((prev) => (prev === player.key ? null : prev))
+                        }
+                        onClick={() => {
+                          const nextIdx =
+                            selectedPlayerKey === player.key
+                              ? (playerCursor + 1) % player.sets.length
+                              : 0;
+                          const target = player.sets[nextIdx];
+                          setSelectedPlayerKey(player.key);
+                          setPlayerCursor(nextIdx);
+                          if (target) {
+                            selectRange(target.key, target.startMs, target.endMs);
+                          }
+                        }}
+                        className={`inline-flex min-h-6 pointer-coarse:min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-sm border px-2.5 py-0.5 text-[11px] font-medium transition ${
+                          isActive ? color.chipActive : color.chipIdle
+                        }`}
+                      >
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-xs ${color.dot}`}
+                          aria-hidden="true"
+                        />
+                        <span className="max-w-[140px] truncate">{player.shortLabel}</span>
+                        <span className="tabular-nums opacity-75">({countLabel})</span>
+                      </button>
+                    );
+                  })}
+                  {selectedPlayerKey ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedPlayerKey(null);
+                        setPlayerCursor(0);
+                      }}
+                      className="min-h-6 pointer-coarse:min-h-9 shrink-0 cursor-pointer rounded-sm border border-border-strong bg-elevated px-2.5 py-0.5 text-[11px] font-medium text-ink transition hover:bg-border"
+                    >
+                      All
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
 
-              {maxZoom > 1 ? (
-                <div role="group" aria-label="Show last" className="flex flex-wrap items-center gap-1.5">
-                  <span className="mr-0.5 font-medium">Show last:</span>
-                  {ZOOM_WINDOWS.map(({ label, ms }) => {
-                    const active = Math.abs(spanMs / clampedZoom - ms) < ms * 0.05 && maxScrollLeft - effectiveScrollLeft < 2;
+              {zoomWindows.length > 0 ? (
+                <div
+                  role="group"
+                  aria-label="How much of the timeline to show"
+                  className="ml-auto inline-flex rounded-md border border-border bg-bg p-0.5"
+                >
+                  {[...zoomWindows, { label: "All", ms: spanMs }].map(({ label, ms }) => {
+                    const active =
+                      ms === spanMs
+                        ? clampedZoom <= 1
+                        : Math.abs(spanMs / clampedZoom - ms) < ms * 0.05 &&
+                          maxScrollLeft - effectiveScrollLeft < 2;
                     return (
                       <button
                         key={label}
                         type="button"
                         aria-pressed={active}
-                        onClick={() => showLast(ms)}
-                        className={`h-6 pointer-coarse:h-11 pointer-coarse:min-w-11 rounded-md border px-2 text-[11px] font-medium transition ${
-                          active
-                            ? "border-indigo-400/60 bg-indigo-500/20 text-indigo-100"
-                            : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
+                        onClick={() => (ms === spanMs ? setZoomAnchored(1) : showLast(ms))}
+                        className={`h-6 pointer-coarse:h-10 pointer-coarse:min-w-11 rounded-sm px-2.5 text-[11px] font-medium transition ${
+                          active ? "bg-elevated text-ink" : "text-muted hover:text-ink"
                         }`}
                       >
                         {label}
@@ -1936,81 +1943,6 @@ export function DvrTimeline({
                 </div>
               ) : null}
             </div>
-
-            {/* Player highlight & jump chips strip */}
-            {dvrPlayers.length > 0 ? (
-              <div
-                role="group"
-                aria-label="Jump to or highlight player sets"
-                className="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-              >
-                {dvrPlayers.map((player) => {
-                  const color = getPlayerColor({
-                    label: player.label,
-                    mapped: player.mapped,
-                    isMe: player.isMe,
-                    basicMode: player.basicMode,
-                  });
-                  const isActive = selectedPlayerKey === player.key;
-                  const countLabel = isActive
-                    ? `${(playerCursor % player.sets.length) + 1}/${player.sets.length}`
-                    : `${player.sets.length}`;
-                  return (
-                    <button
-                      key={player.key}
-                      type="button"
-                      aria-pressed={isActive}
-                      onPointerEnter={(e) => {
-                        if (e.pointerType === "touch") return;
-                        setHoveredPlayerKey(player.key);
-                      }}
-                      onPointerLeave={(e) => {
-                        if (e.pointerType === "touch") return;
-                        setHoveredPlayerKey((prev) => (prev === player.key ? null : prev));
-                      }}
-                      onFocus={() => setHoveredPlayerKey(player.key)}
-                      onBlur={() =>
-                        setHoveredPlayerKey((prev) => (prev === player.key ? null : prev))
-                      }
-                      onClick={() => {
-                        const nextIdx =
-                          selectedPlayerKey === player.key
-                            ? (playerCursor + 1) % player.sets.length
-                            : 0;
-                        const target = player.sets[nextIdx];
-                        setSelectedPlayerKey(player.key);
-                        setPlayerCursor(nextIdx);
-                        if (target) {
-                          selectRange(target.startMs, target.endMs);
-                        }
-                      }}
-                      className={`inline-flex min-h-6 pointer-coarse:min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
-                        isActive ? color.chipActive : color.chipIdle
-                      }`}
-                    >
-                      <span
-                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`}
-                        aria-hidden="true"
-                      />
-                      <span className="max-w-[140px] truncate">{player.shortLabel}</span>
-                      <span className="font-mono text-[10px] opacity-75">({countLabel})</span>
-                    </button>
-                  );
-                })}
-                {selectedPlayerKey ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedPlayerKey(null);
-                      setPlayerCursor(0);
-                    }}
-                    className="min-h-6 pointer-coarse:min-h-9 shrink-0 cursor-pointer rounded-full border border-border-strong bg-elevated px-2.5 py-0.5 text-[11px] font-medium text-ink transition hover:bg-border"
-                  >
-                    All
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
 
             {/* Dual-lane editor container: fixed left icon rail + scrollable zoomed track */}
             <div ref={editorWrapRef} className="relative">
@@ -2033,7 +1965,7 @@ export function DvrTimeline({
                 />
               ) : null}
 
-            <div className="flex overflow-hidden rounded-xl border border-border-strong bg-bg shadow-inner">
+            <div className="flex overflow-hidden rounded-md border border-border-strong bg-bg">
               {/* Left fixed lane icon rail */}
               <div
                 aria-hidden="true"
@@ -2045,23 +1977,25 @@ export function DvrTimeline({
                   return (
                     <div
                       key={`rail-${lane.side}`}
-                      className={`flex ${hasSongs ? "h-12" : "h-7"} items-center justify-center border-b border-border/60 font-mono text-[10px] font-bold tracking-tight text-muted`}
+                      className={`flex ${hasSongs ? "h-12" : "h-7"} items-center justify-center border-b border-border/60 text-[11px] font-semibold text-muted`}
                       title={`${lane.label} player & song annotations`}
                     >
                       {lane.label}
                     </div>
                   );
                 })}
-                <div
-                  className="flex h-12 items-center justify-center border-b border-border/60 text-subtle"
-                  title="Audio waveform"
-                >
-                  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <path d="M9 18V5l12-2v13" strokeLinecap="round" strokeLinejoin="round" />
-                    <circle cx="6" cy="18" r="3" />
-                    <circle cx="18" cy="16" r="3" />
-                  </svg>
-                </div>
+                {fineTune ? (
+                  <div
+                    className="flex h-12 items-center justify-center border-b border-border/60 text-subtle"
+                    title="Sound"
+                  >
+                    <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <path d="M9 18V5l12-2v13" strokeLinecap="round" strokeLinejoin="round" />
+                      <circle cx="6" cy="18" r="3" />
+                      <circle cx="18" cy="16" r="3" />
+                    </svg>
+                  </div>
+                ) : null}
                 <div
                   className="flex h-11 items-center justify-center text-subtle"
                   title="Video thumbnails"
@@ -2084,7 +2018,7 @@ export function DvrTimeline({
                   className="min-w-full select-none"
                 >
                   {/* Adaptive time axis ruler */}
-                  <div className="relative h-5 border-b border-border/60 bg-bg/90 font-mono text-[10px] text-subtle">
+                  <div className="relative h-5 border-b border-border/60 bg-bg/90 text-[11px] tabular-nums text-subtle">
                     {rulerTicks.map((tick) => (
                       <div
                         key={tick.ts}
@@ -2125,6 +2059,7 @@ export function DvrTimeline({
                               isHovered && Boolean(placement) && placement.mode !== "inside";
                             const dimmed =
                               Boolean(activePlayerKey) && activePlayerKey !== ann.colorKey;
+                            const isPicked = picked && pickedKey === ann.key;
                             const emphasized =
                               Boolean(activePlayerKey) && activePlayerKey === ann.colorKey;
                             const padClass = isPeeked
@@ -2155,7 +2090,7 @@ export function DvrTimeline({
                                       maxWidth: "200px",
                                     }
                                 : { left: `${ann.leftPct}%`, width: `${ann.widthPct}%` };
-                            const ariaLabel = `${lane.label} · ${ann.label} (${formatClockTime(ann.startMs, timezone, false)}–${formatClockTime(ann.endMs, timezone, false)}) — click to select`;
+                            const ariaLabel = `${lane.label} · ${ann.label} (${formatClockTime(ann.startMs, timezone, false)}–${formatClockTime(ann.endMs, timezone, false)}). Select this set`;
                             return (
                               <div key={ann.key} className="contents">
                                 <button
@@ -2191,14 +2126,18 @@ export function DvrTimeline({
                                         : prev,
                                     );
                                   }}
-                                  onClick={() => selectRange(ann.startMs, ann.endMs)}
+                                  onClick={() => selectRange(ann.key, ann.startMs, ann.endMs)}
                                   style={pillStyle}
-                                  className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center rounded-md border text-[10px] font-semibold whitespace-nowrap transition-opacity ${padClass} ${
+                                  className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center rounded-sm border text-[11px] font-semibold whitespace-nowrap transition-opacity ${padClass} ${
                                     isPeeked
-                                      ? `z-20 overflow-hidden shadow-md shadow-black/60 ${color.barPeek}`
+                                      ? `z-20 overflow-hidden shadow-float ${color.barPeek}`
                                       : `overflow-clip ${color.bar} ${color.barHover}`
                                   } ${dimmed ? "opacity-25" : ""} ${
-                                    emphasized ? "brightness-115 ring-1 ring-white/80" : ""
+                                    isPicked
+                                      ? "ring-2 ring-ink"
+                                      : emphasized
+                                        ? "brightness-115 ring-1 ring-white/80"
+                                        : ""
                                   } focus:outline-none focus-visible:ring-1 focus-visible:ring-white`}
                                 >
                                   {showInside ? (
@@ -2219,7 +2158,7 @@ export function DvrTimeline({
                                   placement.mode === "outside-left") ? (
                                   <span
                                     aria-hidden="true"
-                                    className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[10px] font-semibold leading-none transition-opacity ${color.spillText} ${
+                                    className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-semibold leading-none transition-opacity ${color.spillText} ${
                                       dimmed ? "opacity-25" : ""
                                     }`}
                                     style={
@@ -2252,13 +2191,14 @@ export function DvrTimeline({
                               const dimmed =
                                 Boolean(activePlayerKey) &&
                                 activePlayerKey !== song.playerColorKey;
+                              const isPicked = picked && pickedKey === song.key;
                               const cls = isPeeked
                                 ? song.isMe
                                   ? "border-sky-400 bg-[#10263a] text-sky-50"
-                                  : "border-amber-400 bg-[#2a1f0e] text-amber-50"
+                                  : "border-control bg-elevated text-ink"
                                 : song.isMe
                                   ? "border-sky-400/65 bg-sky-500/25 text-sky-100 hover:bg-sky-500/35"
-                                  : "border-amber-400/45 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25";
+                                  : "border-border-strong bg-elevated text-ink hover:bg-border";
                               const padClass = isPeeked
                                 ? "px-1.5"
                                 : placement?.mode === "inside-tight"
@@ -2287,7 +2227,7 @@ export function DvrTimeline({
                                         maxWidth: "200px",
                                       }
                                   : { left: `${song.leftPct}%`, width: `${song.widthPct}%` };
-                              const ariaLabel = `${lane.label} · ${song.tooltip} (${formatClockTime(song.startMs, timezone, false)}–${formatClockTime(song.endMs, timezone, false)}) — click to select & fill title`;
+                              const ariaLabel = `${lane.label} · ${song.tooltip} (${formatClockTime(song.startMs, timezone, false)}–${formatClockTime(song.endMs, timezone, false)}). Select this song and fill in its title`;
                               return (
                                 <div key={song.key} className="contents">
                                   <button
@@ -2325,11 +2265,13 @@ export function DvrTimeline({
                                     }}
                                     onClick={() => selectSong(song)}
                                     style={pillStyle}
-                                    className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center rounded-md border text-[10px] font-medium whitespace-nowrap transition-opacity ${padClass} ${
+                                    className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center rounded-sm border text-[11px] font-medium whitespace-nowrap transition-opacity ${padClass} ${
                                       isPeeked
-                                        ? "z-20 overflow-hidden shadow-md shadow-black/60"
+                                        ? "z-20 overflow-hidden shadow-float"
                                         : "overflow-clip"
-                                    } ${cls} ${dimmed ? "opacity-25" : ""} focus:outline-none focus-visible:ring-1 focus-visible:ring-white`}
+                                    } ${cls} ${dimmed && !isPicked ? "opacity-25" : ""} ${
+                                      isPicked ? "ring-2 ring-ink" : ""
+                                    } focus:outline-none focus-visible:ring-1 focus-visible:ring-white`}
                                   >
                                     {showInside ? (
                                       <span
@@ -2349,8 +2291,8 @@ export function DvrTimeline({
                                     placement.mode === "outside-left") ? (
                                     <span
                                       aria-hidden="true"
-                                      className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[10px] font-medium leading-none transition-opacity ${
-                                        song.isMe ? "text-sky-200" : "text-amber-200"
+                                      className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-medium leading-none transition-opacity ${
+                                        song.isMe ? "text-sky-200" : "text-muted"
                                       } ${dimmed ? "opacity-25" : ""}`}
                                       style={
                                         placement.mode === "outside-right"
@@ -2382,6 +2324,7 @@ export function DvrTimeline({
                     role="group"
                     aria-label="DVR timeline range selector"
                     onPointerDown={handleTrackPointerDown}
+                    onClick={handleTrackClick}
                     onPointerMove={handleTrackPointerMove}
                     onPointerUp={handleTrackPointerUp}
                     onPointerCancel={handleTrackPointerUp}
@@ -2390,19 +2333,21 @@ export function DvrTimeline({
                     }}
                     className={`relative cursor-crosshair select-none ${clampedZoom > 1 ? "touch-pan-x" : "touch-none"}`}
                   >
-                    {/* Lane 1: Audio waveform (viewport-virtualized canvas) */}
-                    <div className="relative h-12 w-full overflow-hidden border-b border-border/60 bg-bg">
-                      <canvas
-                        ref={waveformCanvasRef}
-                        aria-hidden="true"
-                        className="pointer-events-none absolute top-0 block"
-                        style={{
-                          left: `${effectiveScrollLeft}px`,
-                          width: `${viewportWidth}px`,
-                          height: `${WAVEFORM_HEIGHT_PX}px`,
-                        }}
-                      />
-                    </div>
+                    {/* Lane 1: Audio waveform (viewport-virtualized canvas), only with the fine controls */}
+                    {fineTune ? (
+                      <div className="relative h-12 w-full overflow-hidden border-b border-border/60 bg-bg">
+                        <canvas
+                          ref={waveformCanvasRef}
+                          aria-hidden="true"
+                          className="pointer-events-none absolute top-0 block"
+                          style={{
+                            left: `${effectiveScrollLeft}px`,
+                            width: `${viewportWidth}px`,
+                            height: `${WAVEFORM_HEIGHT_PX}px`,
+                          }}
+                        />
+                      </div>
+                    ) : null}
 
                     {/* Lane 2: Inline thumbnail filmstrip (viewport-virtualized 16:9 tiles) */}
                     <div className="pointer-events-none relative h-11 w-full overflow-hidden bg-black">
@@ -2417,29 +2362,33 @@ export function DvrTimeline({
                       ))}
                     </div>
 
-                    {/* Dimmed scrims outside selected range */}
-                    <div
-                      className="pointer-events-none absolute inset-y-0 left-0 bg-black/55"
-                      style={{ width: `${startPct}%` }}
-                    />
-                    <div
-                      className="pointer-events-none absolute inset-y-0 right-0 bg-black/55"
-                      style={{ width: `${Math.max(0, 100 - endPct)}%` }}
-                    />
-
-                    {/* Selected range border frame spanning both lanes */}
-                    <div
-                      className="pointer-events-none absolute inset-y-0 border-y-2 border-indigo-400/90"
-                      style={{
-                        left: `${startPct}%`,
-                        width: `${Math.max(0, endPct - startPct)}%`,
-                      }}
-                    />
+                    {/* Everything outside the picked part is dimmed */}
+                    {hasSelection ? (
+                      <>
+                        <div
+                          className="pointer-events-none absolute inset-y-0 left-0 bg-black/60"
+                          style={{ width: `${startPct}%` }}
+                        />
+                        <div
+                          className="pointer-events-none absolute inset-y-0 right-0 bg-black/60"
+                          style={{ width: `${Math.max(0, 100 - endPct)}%` }}
+                        />
+                        <div
+                          className={`pointer-events-none absolute inset-y-0 border-ink ${
+                            fineTune ? "border-y-2" : "border-2"
+                          }`}
+                          style={{
+                            left: `${startPct}%`,
+                            width: `${Math.max(0, endPct - startPct)}%`,
+                          }}
+                        />
+                      </>
+                    ) : null}
 
                     {/* Video playhead cursor */}
                     {hlsPlaylistUrl ? (
                       <div
-                        className="pointer-events-none absolute inset-y-0 z-10 w-0.5 bg-sky-300 shadow-[0_0_6px_rgba(125,211,252,0.85)]"
+                        className="pointer-events-none absolute inset-y-0 z-10 w-0.5 bg-accent"
                         style={{ left: `${playheadPct}%` }}
                       />
                     ) : null}
@@ -2452,434 +2401,143 @@ export function DvrTimeline({
                       />
                     ) : null}
 
-                    {/* Start handle */}
-                    <div
-                      role="slider"
-                      tabIndex={0}
-                      data-handle="start"
-                      aria-label="Clip start time"
-                      aria-valuemin={minStartMs}
-                      aria-valuemax={Math.max(minStartMs, effectiveEndMs - minSelectionMs)}
-                      aria-valuenow={effectiveStartMs}
-                      aria-valuetext={formatClockTime(effectiveStartMs, timezone, true)}
-                      onKeyDown={(e) => handleHandleKeyDown("start", e)}
-                      style={{ left: `${startPct}%` }}
-                      className="group absolute inset-y-0 z-20 flex w-6 -translate-x-1/2 touch-none cursor-ew-resize items-center justify-center focus:outline-none"
-                    >
-                      <span className="flex h-full w-2.5 items-center justify-center rounded-sm border border-white/85 bg-indigo-500 shadow-md shadow-black/60 transition group-focus-visible:ring-2 group-focus-visible:ring-white">
-                        <span className="h-6 w-0.5 rounded-full bg-white/85" aria-hidden="true" />
-                      </span>
-                    </div>
-
-                    {/* End handle */}
-                    <div
-                      role="slider"
-                      tabIndex={0}
-                      data-handle="end"
-                      aria-label="Clip end time"
-                      aria-valuemin={Math.min(maxEndMs, effectiveStartMs + minSelectionMs)}
-                      aria-valuemax={maxEndMs}
-                      aria-valuenow={effectiveEndMs}
-                      aria-valuetext={formatClockTime(effectiveEndMs, timezone, true)}
-                      onKeyDown={(e) => handleHandleKeyDown("end", e)}
-                      style={{ left: `${endPct}%` }}
-                      className="group absolute inset-y-0 z-20 flex w-6 -translate-x-1/2 touch-none cursor-ew-resize items-center justify-center focus:outline-none"
-                    >
-                      <span className="flex h-full w-2.5 items-center justify-center rounded-sm border border-white/85 bg-emerald-500 shadow-md shadow-black/60 transition group-focus-visible:ring-2 group-focus-visible:ring-white">
-                        <span className="h-6 w-0.5 rounded-full bg-white/85" aria-hidden="true" />
-                      </span>
-                    </div>
+                    {fineTune ? (
+                      <>
+                        <div
+                          role="slider"
+                          tabIndex={0}
+                          data-handle="start"
+                          aria-label="Clip start time"
+                          aria-valuemin={minStartMs}
+                          aria-valuemax={Math.max(minStartMs, effectiveEndMs - minSelectionMs)}
+                          aria-valuenow={effectiveStartMs}
+                          aria-valuetext={formatClockTime(effectiveStartMs, timezone, true)}
+                          onKeyDown={(e) => handleHandleKeyDown("start", e)}
+                          style={{ left: `${startPct}%` }}
+                          className="group absolute inset-y-0 z-20 flex w-6 -translate-x-1/2 touch-none cursor-ew-resize items-center justify-center focus:outline-none"
+                        >
+                          <span className="flex h-full w-2.5 items-center justify-center rounded-xs bg-ink transition group-focus-visible:ring-2 group-focus-visible:ring-accent">
+                            <span className="h-6 w-0.5 rounded-full bg-bg" aria-hidden="true" />
+                          </span>
+                        </div>
+                        <div
+                          role="slider"
+                          tabIndex={0}
+                          data-handle="end"
+                          aria-label="Clip end time"
+                          aria-valuemin={Math.min(maxEndMs, effectiveStartMs + minSelectionMs)}
+                          aria-valuemax={maxEndMs}
+                          aria-valuenow={effectiveEndMs}
+                          aria-valuetext={formatClockTime(effectiveEndMs, timezone, true)}
+                          onKeyDown={(e) => handleHandleKeyDown("end", e)}
+                          style={{ left: `${endPct}%` }}
+                          className="group absolute inset-y-0 z-20 flex w-6 -translate-x-1/2 touch-none cursor-ew-resize items-center justify-center focus:outline-none"
+                        >
+                          <span className="flex h-full w-2.5 items-center justify-center rounded-xs bg-ink transition group-focus-visible:ring-2 group-focus-visible:ring-accent">
+                            <span className="h-6 w-0.5 rounded-full bg-bg" aria-hidden="true" />
+                          </span>
+                        </div>
+                      </>
+                    ) : null}
                   </div>
                 </div>
               </div>
             </div>
             </div>
 
-            {!waveformData.hasAny ? (
+            {fineTune && !waveformData.hasAny ? (
               <p className="text-[11px] text-subtle">
-                Audio waveform appears automatically as new chunks finish recording.
+                The sound wave fills in as footage finishes recording.
               </p>
             ) : null}
           </div>
 
-          {sessionsInTimeline.length > 0 ? (
-            <details className="rounded-xl border border-border bg-bg/50">
-              <summary className="flex min-h-11 cursor-pointer items-center justify-between px-3.5 text-xs font-semibold text-muted transition hover:text-ink">
-                <span>
-                  {sessionsOnlyMine
-                    ? `Sessions in timeline (${visibleSessions.length} of ${sessionsInTimeline.length})`
-                    : `Sessions in timeline (${sessionsInTimeline.length})`}
-                </span>
-              </summary>
-              {(mySets.length > 0 || sessionsOnlyMine) && sessionsInTimeline.length > 1 ? (
-                <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-surface/60 p-2.5">
-                  <button
-                    type="button"
-                    aria-pressed={sessionsOnlyMine}
-                    onClick={() => setSessionsOnlyMine((prev) => !prev)}
-                    className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition sm:min-h-8 ${
-                      sessionsOnlyMine
-                        ? "border-sky-400/65 bg-sky-500/20 text-sky-100"
-                        : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
-                    }`}
-                  >
-                    Mine
-                  </button>
-                </div>
-              ) : null}
-              <div className="max-h-64 divide-y divide-border/60 overflow-y-auto border-t border-border/60">
-                {visibleSessions.length === 0 ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3 text-xs text-muted">
-                    <span>No sessions match your filter.</span>
-                    <button
-                      type="button"
-                      onClick={() => setSessionsOnlyMine(false)}
-                      className="min-h-11 rounded-lg border border-border-strong bg-elevated px-3 text-xs font-semibold text-ink transition hover:bg-border sm:min-h-8"
-                    >
-                      Show all
-                    </button>
-                  </div>
-                ) : (
-                  visibleSessions.map((session) => {
-                    const color = getPlayerColor({
-                      label: session.label,
-                      mapped: session.mapped,
-                      isMe: session.isMe,
-                      basicMode: session.basicMode,
-                    });
-                    const dur = formatSpanDuration((session.endMs - session.startMs) / 1000);
-                    return (
-                      <button
-                        key={`sess-${session.key}`}
-                        type="button"
-                        onClick={() => selectRange(session.startMs, session.endMs)}
-                        className="flex min-h-11 w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition hover:bg-elevated/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
-                      >
-                        <span className="flex min-w-0 flex-1 items-center gap-2">
-                          <span
-                            className={`h-2 w-2 shrink-0 rounded-full ${color.dot}`}
-                            aria-hidden="true"
-                          />
-                          <span className="shrink-0 font-mono text-[10px] font-semibold text-subtle">
-                            {session.laneLabel}
-                          </span>
-                          <span
-                            className={`truncate ${session.isMe ? "font-semibold text-sky-200" : "font-medium text-ink"}`}
-                          >
-                            {session.label}
-                          </span>
-                          {session.songCount > 0 ? (
-                            <span className="shrink-0 text-[11px] text-subtle">
-                              {session.songCount === 1 ? "1 song" : `${session.songCount} songs`}
-                            </span>
-                          ) : null}
-                        </span>
-                        <span className="shrink-0 font-mono text-[11px] text-subtle">
-                          {formatClockTime(session.startMs, timezone, false)}–
-                          {formatClockTime(session.endMs, timezone, false)}
-                          {dur ? ` · ${dur}` : ""}
-                        </span>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </details>
-          ) : null}
-
-          {songsInTimeline.length > 0 ? (
-            <details className="rounded-xl border border-border bg-bg/50">
-              <summary className="flex min-h-11 cursor-pointer items-center justify-between px-3.5 text-xs font-semibold text-muted transition hover:text-ink">
-                <span>
-                  {songFilterActive
-                    ? `Songs in timeline (${filteredSongsInTimeline.length} of ${songsInTimeline.length})`
-                    : `Songs in timeline (${songsInTimeline.length})`}
-                </span>
-              </summary>
-              {showSongFilterHeader ? (
-                <div className="space-y-2 border-t border-border/60 bg-surface/60 p-2.5">
-                  <div className="relative">
-                    <input
-                      type="search"
-                      aria-label="Filter timeline songs"
-                      placeholder="Search song, chart, or player…"
-                      value={songFilter.query}
-                      onChange={(e) =>
-                        setSongFilter((prev) => ({ ...prev, query: e.target.value }))
-                      }
-                      className="min-h-11 w-full rounded-lg border border-border-strong bg-bg px-3 pr-11 text-base text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:min-h-9 sm:pr-9 sm:text-sm"
-                    />
-                    {songFilter.query ? (
-                      <button
-                        type="button"
-                        aria-label="Clear song search"
-                        onClick={() => setSongFilter((prev) => ({ ...prev, query: "" }))}
-                        className="absolute inset-y-0 right-0 inline-flex min-w-11 items-center justify-center rounded-r-lg text-sm font-semibold text-subtle transition hover:text-ink sm:min-w-9"
-                      >
-                        ×
-                      </button>
-                    ) : null}
-                  </div>
-                  {hasMySongs ||
-                  songFilter.onlyMine ||
-                  hasSDCharts ||
-                  songFilter.chartMode !== "all" ||
-                  hasSongOutcomes ||
-                  songFilter.outcome !== "all" ||
-                  songFilterActive ? (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {hasMySongs || songFilter.onlyMine ? (
-                        <button
-                          type="button"
-                          aria-pressed={songFilter.onlyMine}
-                          onClick={() =>
-                            setSongFilter((prev) => ({ ...prev, onlyMine: !prev.onlyMine }))
-                          }
-                          className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition sm:min-h-8 ${
-                            songFilter.onlyMine
-                              ? "border-sky-400/65 bg-sky-500/20 text-sky-100"
-                              : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
-                          }`}
-                        >
-                          Mine
-                        </button>
-                      ) : null}
-                      {hasSDCharts || songFilter.chartMode !== "all" ? (
-                        <div
-                          role="group"
-                          aria-label="Filter songs by chart mode"
-                          className="inline-flex items-center gap-1"
-                        >
-                          {(
-                            [
-                              ["singles", "S", "Singles"],
-                              ["doubles", "D", "Doubles"],
-                            ] as const
-                          ).map(([mode, shortLabel, label]) => {
-                            const active = songFilter.chartMode === mode;
-                            return (
-                              <button
-                                key={mode}
-                                type="button"
-                                aria-pressed={active}
-                                aria-label={label}
-                                title={label}
-                                onClick={() =>
-                                  setSongFilter((prev) => ({
-                                    ...prev,
-                                    chartMode: prev.chartMode === mode ? "all" : mode,
-                                  }))
-                                }
-                                className={`min-h-11 min-w-11 rounded-lg border px-2.5 text-xs font-semibold transition sm:min-h-8 sm:min-w-8 ${
-                                  active
-                                    ? "border-accent/65 bg-accent/20 text-ink"
-                                    : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
-                                }`}
-                              >
-                                {shortLabel}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ) : null}
-                      {hasSongOutcomes || songFilter.outcome !== "all" ? (
-                        <div
-                          role="group"
-                          aria-label="Filter songs by outcome"
-                          className="inline-flex items-center gap-1"
-                        >
-                          {(
-                            [
-                              ["passed", "Passed"],
-                              ["failed", "Failed"],
-                            ] as const
-                          ).map(([value, label]) => {
-                            const active = songFilter.outcome === value;
-                            return (
-                              <button
-                                key={value}
-                                type="button"
-                                aria-pressed={active}
-                                onClick={() =>
-                                  setSongFilter((prev) => ({
-                                    ...prev,
-                                    outcome: prev.outcome === value ? "all" : value,
-                                  }))
-                                }
-                                className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition sm:min-h-8 ${
-                                  active
-                                    ? "border-accent/65 bg-accent/20 text-ink"
-                                    : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
-                                }`}
-                              >
-                                {label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ) : null}
-                      {songFilterActive ? (
-                        <button
-                          type="button"
-                          onClick={() => setSongFilter(DEFAULT_SONG_FILTER)}
-                          className="ml-auto min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 text-xs font-semibold text-ink transition hover:bg-border sm:min-h-8"
-                        >
-                          Clear
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-              <div className="max-h-64 divide-y divide-border/60 overflow-y-auto border-t border-border/60">
-                {filteredSongsInTimeline.length === 0 ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3 text-xs text-muted">
-                    <span>No songs match your filters.</span>
-                    <button
-                      type="button"
-                      onClick={() => setSongFilter(DEFAULT_SONG_FILTER)}
-                      className="min-h-11 rounded-lg border border-border-strong bg-elevated px-3 text-xs font-semibold text-ink transition hover:bg-border sm:min-h-8"
-                    >
-                      Clear filters
-                    </button>
-                  </div>
-                ) : (
-                  filteredSongsInTimeline.map(({ laneLabel, song }) => (
-                    <button
-                      key={`list-${song.key}`}
-                      type="button"
-                      onClick={() => selectSong(song)}
-                      className="flex min-h-11 w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition hover:bg-elevated/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
-                    >
-                      <span className="min-w-0 flex-1">
-                        <span className="mr-1.5 font-mono text-[10px] font-semibold text-subtle">
-                          {laneLabel}
-                        </span>
-                        <span className={song.isMe ? "font-semibold text-sky-200" : "font-medium text-ink"}>
-                          {song.pillLabel}
-                        </span>
-                      </span>
-                      <span className="shrink-0 font-mono text-[11px] text-subtle">
-                        {formatClockTime(song.startMs, timezone, false)}
-                      </span>
-                    </button>
-                  ))
-                )}
-              </div>
-            </details>
-          ) : null}
-
-          {/* Fine -5s / +5s nudge controls & selected duration badge */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-bg/60 p-3">
-            <div className="flex items-center gap-1.5">
-              <span className="mr-1 text-[11px] font-semibold uppercase tracking-wide text-indigo-300">
-                Start
-              </span>
-              <button
-                type="button"
-                disabled={effectiveStartMs <= minStartMs}
-                onClick={() => applyStart(effectiveStartMs - NUDGE_MS, true)}
-                className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                -5s
-              </button>
-              <button
-                type="button"
-                disabled={effectiveStartMs >= effectiveEndMs - minSelectionMs}
-                onClick={() => applyStart(effectiveStartMs + NUDGE_MS, true)}
-                className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                +5s
-              </button>
-            </div>
-
-            <span className="rounded-full border border-indigo-400/35 bg-indigo-500/15 px-3 py-1 font-mono text-xs font-semibold text-indigo-100">
-              Selected: {formatDuration(selectedSec) || "0:00"}
-            </span>
-
-            <div className="flex items-center gap-1.5">
-              <span className="mr-1 text-[11px] font-semibold uppercase tracking-wide text-emerald-300">
-                End
-              </span>
-              <button
-                type="button"
-                disabled={effectiveEndMs <= effectiveStartMs + minSelectionMs}
-                onClick={() => applyEnd(effectiveEndMs - NUDGE_MS, true)}
-                className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                -5s
-              </button>
-              <button
-                type="button"
-                disabled={effectiveEndMs >= maxEndMs}
-                onClick={() => applyEnd(effectiveEndMs + NUDGE_MS, true)}
-                className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border-strong bg-elevated px-2.5 py-1 font-mono text-xs font-medium text-ink transition hover:bg-border disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                +5s
-              </button>
-            </div>
-          </div>
-
-          {/* Quick presets */}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-medium uppercase tracking-wide text-subtle">
-              Quick select
-            </span>
-            {PRESETS.map((preset) => (
-              <button
-                key={preset.label}
-                type="button"
-                onClick={() => applyPreset(preset.ms)}
-                className="min-h-6 pointer-coarse:min-h-11 rounded-lg border border-border bg-elevated px-2.5 py-1 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
-
-          {/* Amber warning over 14:55 */}
-          {exceedsUnverifiedLimit ? (
-            <div
-              role="status"
-              className="rounded-xl border border-warn/40 bg-warn/12 px-3.5 py-2.5 text-xs leading-relaxed text-amber-200"
-            >
-              Clips over 15:00 require a verified YouTube account to upload to YouTube (preview
-              &amp; MP4 download have no length limit).
-            </div>
-          ) : null}
-
-          {validationError ? (
-            <div
-              role="alert"
-              className="rounded-xl border border-danger/35 bg-danger/10 px-3.5 py-2 text-xs text-red-200"
-            >
-              {validationError}
-            </div>
-          ) : null}
-
-          {/* Optional title + Extract Clip CTA */}
-          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-            <input
-              type="text"
-              maxLength={100}
-              value={customTitle}
-              onChange={(e) => {
-                setCustomTitle(e.target.value);
-                if (validationError) setValidationError("");
+          {fineTune ? (
+            <DvrFineTune
+              timezone={timezone}
+              nudgeMs={NUDGE_MS}
+              start={{
+                timeMs: effectiveStartMs,
+                frame: startSprite,
+                canGoBack: effectiveStartMs > minStartMs,
+                canGoForward: effectiveStartMs < effectiveEndMs - minSelectionMs,
+                onNudge: (deltaMs) => applyStart(effectiveStartMs + deltaMs, true),
+                onUseVideo: hlsPlaylistUrl ? () => useVideoPosition("start") : undefined,
+                onShow: () => {
+                  setPinnedPreview("start");
+                  seekVideoToWallMs(effectiveStartMs);
+                },
               }}
-              placeholder="Optional clip title (e.g. Tournament Finals Set)"
-              aria-label="Clip title"
-              className="min-w-0 flex-1 rounded-xl border border-border-strong bg-bg px-3.5 py-2.5 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+              end={{
+                timeMs: effectiveEndMs,
+                frame: endSprite,
+                canGoBack: effectiveEndMs > effectiveStartMs + minSelectionMs,
+                canGoForward: effectiveEndMs < maxEndMs,
+                onNudge: (deltaMs) => applyEnd(effectiveEndMs + deltaMs, true),
+                onUseVideo: hlsPlaylistUrl ? () => useVideoPosition("end") : undefined,
+                onShow: () => {
+                  setPinnedPreview("end");
+                  seekVideoToWallMs(effectiveEndMs);
+                },
+              }}
+              presets={PRESETS}
+              onPreset={applyPreset}
+              onZoomToClip={() => zoomToSelection(effectiveStartMs, effectiveEndMs)}
             />
-            <button
-              type="button"
-              disabled={extracting || selectedSec <= 0}
-              onClick={() => void handleSubmitExtract()}
-              className="inline-flex pointer-coarse:min-h-11 shrink-0 items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
-            >
-              {extracting ? "Queueing Extract…" : "Extract Clip"}
-            </button>
-          </div>
+          ) : null}
+
+          {canPick ? (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-4">
+                <p className="text-sm text-ink">
+                  Tap a {songsInTimeline.length > 0 ? "song" : "set"} to save it as a clip.
+                </p>
+                {/* Only hidden from view, so that the list does not jump when something is picked. */}
+                <button
+                  type="button"
+                  onClick={toggleFineTune}
+                  className={`min-h-8 shrink-0 text-xs font-medium text-muted underline decoration-border-strong underline-offset-4 transition hover:text-ink pointer-coarse:min-h-11 ${
+                    hasSelection ? "invisible" : ""
+                  }`}
+                >
+                  Choose times
+                </button>
+              </div>
+              <DvrPickList
+                key={cab.id}
+                songs={songsInTimeline}
+                sets={sessionsInTimeline}
+                timezone={timezone}
+                pickedKey={picked ? pickedKey : ""}
+                onPickSong={selectSong}
+                onPickSet={(set) => selectRange(set.key, set.startMs, set.endMs)}
+              />
+            </div>
+          ) : (
+            <p className="text-xs text-muted">
+              Songs show up here once someone plays. Until then, choose the times yourself.
+            </p>
+          )}
+
+          {hasSelection ? (
+            <DvrSaveBar
+              timezone={timezone}
+              startMs={effectiveStartMs}
+              endMs={effectiveEndMs}
+              title={customTitle}
+              onTitleChange={(title) => {
+                setCustomTitle(title);
+                setValidationError("");
+              }}
+              fineTune={fineTune}
+              onToggleFineTune={canPick ? toggleFineTune : undefined}
+              onCancel={canPick ? clearPick : undefined}
+              tooLongForYouTube={exceedsUnverifiedLimit}
+              error={validationError}
+              saving={extracting}
+              onSave={() => void handleSubmitExtract()}
+            />
+          ) : null}
         </div>
       )}
     </div>

@@ -7,8 +7,8 @@ import type { InviteCodeItem, PlatformArcadeSummary } from "../types";
 
 export const AUTH_ERROR_MESSAGES: Record<string, string> = {
   access_denied: "Google sign-in was canceled.",
-  expired_state: "Login session expired — please tap Sign in with Google again.",
-  invalid_state: "Login verification failed — please try signing in again.",
+  expired_state: "Your sign-in took too long. Tap Sign in with Google again.",
+  invalid_state: "Could not verify that sign-in. Please try again.",
   exchange_failed: "Could not complete Google sign-in. Please check server OAuth configuration.",
 };
 
@@ -43,7 +43,7 @@ export function inviteStatus(inv: InviteCodeItem): {
   if (inv.redeemed_at && !inv.redeemed_at.startsWith("0001-")) {
     return {
       label: `Redeemed ${formatRelativeTime(inv.redeemed_at)}`,
-      className: "border-border-strong bg-elevated text-muted",
+      className: "text-subtle",
       active: false,
     };
   }
@@ -51,14 +51,14 @@ export function inviteStatus(inv: InviteCodeItem): {
   if (!Number.isNaN(exp) && exp < Date.now()) {
     return {
       label: "Expired",
-      className: "border-danger/30 bg-danger/10 text-red-200",
+      className: "text-subtle",
       active: false,
     };
   }
   const inLabel = formatExpiresIn(inv.expires_at);
   return {
     label: inLabel ? `Active · expires ${inLabel}` : "Active",
-    className: "border-ok/35 bg-ok/12 text-emerald-200",
+    className: "text-ok-ink",
     active: true,
   };
 }
@@ -80,8 +80,10 @@ export function ArcadeCard({
     <li className="flex flex-col gap-3 py-3.5 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0">
         <div className="truncate text-sm font-semibold text-ink">{arcade.name || arcade.slug}</div>
-        <div className="mt-0.5 truncate font-mono text-xs text-subtle">
-          {host}/a/{arcade.slug}
+        <div className="mt-0.5 truncate text-xs text-subtle">
+          <span className="font-mono">
+            {host}/a/{arcade.slug}
+          </span>
           {arcade.timezone ? ` · ${arcade.timezone}` : ""}
         </div>
       </div>
@@ -89,22 +91,22 @@ export function ArcadeCard({
       <div className="flex shrink-0 flex-wrap items-center gap-2">
         <a
           href={`/admin/${encodeURIComponent(arcade.slug)}`}
-          className="inline-flex items-center justify-center rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-accent-hover"
+          className="inline-flex items-center justify-center rounded-md border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-border"
         >
-          Open Admin
+          Open admin
         </a>
         <a
           href={`/a/${encodeURIComponent(arcade.slug)}`}
-          className="inline-flex items-center justify-center rounded-lg border border-border-strong bg-elevated px-3 py-1.5 text-xs font-medium text-ink transition hover:border-accent/60 hover:bg-border"
+          className="inline-flex items-center justify-center rounded-md px-3 py-1.5 text-xs font-medium text-muted transition hover:bg-elevated hover:text-ink"
         >
-          Open Player
+          Player page
         </a>
         {showDelete && onDelete ? (
           <button
             type="button"
             disabled={deleting}
             onClick={() => onDelete(arcade)}
-            className="inline-flex items-center justify-center rounded-lg border border-danger/40 bg-danger/15 px-3 py-1.5 text-xs font-semibold text-red-200 transition hover:bg-danger/25 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex items-center justify-center rounded-md px-3 py-1.5 text-xs font-medium text-danger-ink transition hover:bg-danger/15 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {deleting ? "Deleting…" : "Delete"}
           </button>
@@ -124,7 +126,7 @@ export function CreateArcadeForm({
   host,
   requireInviteCode,
   active,
-  submitLabel = "Create Arcade",
+  submitLabel = "Create arcade",
   onError,
   onCreated,
 }: {
@@ -177,7 +179,7 @@ export function CreateArcadeForm({
             setSlugStatus({
               state: "unavailable",
               slug: candidate,
-              message: res.error || "That slug is already taken or reserved.",
+              message: res.error || "That link code is already taken or reserved.",
             });
           }
         })
@@ -186,7 +188,7 @@ export function CreateArcadeForm({
           setSlugStatus({
             state: "unavailable",
             slug: candidate,
-            message: err instanceof Error ? err.message : "Could not check slug availability.",
+            message: err instanceof Error ? err.message : "Could not check that link code.",
           });
         });
     }, 280);
@@ -224,7 +226,7 @@ export function CreateArcadeForm({
       return;
     }
     if (!cleanSlug) {
-      onError("Enter a URL slug.");
+      onError("Enter a link code.");
       return;
     }
     if (slugStatus.state === "unavailable" && slugStatus.slug === cleanSlug) {
@@ -262,7 +264,7 @@ export function CreateArcadeForm({
     <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
       {requireInviteCode ? (
         <label className="block space-y-1.5">
-          <span className="text-xs font-medium text-muted">Arcade Creation Invite Code</span>
+          <span className="text-xs font-medium text-muted">Arcade invite code</span>
           <input
             type="text"
             required
@@ -272,7 +274,7 @@ export function CreateArcadeForm({
             autoComplete="off"
             autoCapitalize="characters"
             spellCheck={false}
-            className="w-full rounded-xl border border-border-strong bg-elevated px-3.5 py-2.5 font-mono text-sm tracking-wider text-ink placeholder:tracking-normal placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+            className="w-full rounded-md border border-control bg-bg px-3.5 py-2.5 font-mono text-sm tracking-wider text-ink placeholder:tracking-normal placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
           />
           <span className="block text-[11px] text-subtle">
             Arcade creation codes start with <code className="font-mono text-muted">AR-</code>.
@@ -282,7 +284,7 @@ export function CreateArcadeForm({
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <label className="block space-y-1.5">
-          <span className="text-xs font-medium text-muted">Arcade Name</span>
+          <span className="text-xs font-medium text-muted">Arcade name</span>
           <input
             type="text"
             required
@@ -290,15 +292,15 @@ export function CreateArcadeForm({
             value={name}
             onChange={(e) => handleNameChange(e.target.value)}
             placeholder="Main Street Arcade"
-            className="w-full rounded-xl border border-border-strong bg-elevated px-3.5 py-2.5 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+            className="w-full rounded-md border border-control bg-bg px-3.5 py-2.5 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
           />
         </label>
 
         <div className="space-y-1.5">
           <label htmlFor={slugId} className="block text-xs font-medium text-muted">
-            URL Slug
+            Link code
           </label>
-          <div className="flex items-center overflow-hidden rounded-xl border border-border-strong bg-elevated focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/25">
+          <div className="flex items-center overflow-hidden rounded-md border border-control bg-bg focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/25">
             <span className="shrink-0 border-r border-border bg-bg/50 px-2.5 py-2.5 font-mono text-xs text-subtle">
               /a/
             </span>
@@ -323,11 +325,11 @@ export function CreateArcadeForm({
           ) : null}
           <span id={slugStatusId} role="status" className="block text-[11px]">
             {slugStatus.state === "available" ? (
-              <span className="text-emerald-300">
+              <span className="text-ok-ink">
                 Available: {host}/a/{slugStatus.slug}
               </span>
             ) : slugStatus.state === "unavailable" ? (
-              <span className="text-red-300">{slugStatus.message}</span>
+              <span className="text-danger-ink">{slugStatus.message}</span>
             ) : null}
           </span>
         </div>
@@ -335,11 +337,11 @@ export function CreateArcadeForm({
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <label className="block space-y-1.5">
-          <span className="text-xs font-medium text-muted">IANA Timezone</span>
+          <span className="text-xs font-medium text-muted">Time zone</span>
           <select
             value={timezone}
             onChange={(e) => setTimezone(e.target.value)}
-            className="w-full rounded-xl border border-border-strong bg-elevated px-3 py-2.5 text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+            className="w-full rounded-md border border-control bg-bg px-3 py-2.5 text-sm text-ink focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
           >
             {timezoneOptions.map((tz) => (
               <option key={tz.value} value={tz.value}>
@@ -350,14 +352,14 @@ export function CreateArcadeForm({
         </label>
 
         <label className="block space-y-1.5">
-          <span className="text-xs font-medium text-muted">Default Title Prefix</span>
+          <span className="text-xs font-medium text-muted">Clip title prefix</span>
           <input
             type="text"
             maxLength={60}
             value={titlePrefix}
             onChange={(e) => setTitlePrefix(e.target.value)}
             placeholder="Cab Replay"
-            className="w-full rounded-xl border border-border-strong bg-elevated px-3.5 py-2.5 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+            className="w-full rounded-md border border-control bg-bg px-3.5 py-2.5 text-sm text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
           />
         </label>
       </div>
@@ -367,9 +369,9 @@ export function CreateArcadeForm({
         disabled={
           creating || slugStatus.state === "checking" || slugStatus.state === "unavailable"
         }
-        className="inline-flex items-center justify-center rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-accent/25 transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-55"
+        className="inline-flex items-center justify-center rounded-md bg-accent px-5 py-2.5 text-sm font-medium text-on-accent transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-elevated disabled:text-subtle"
       >
-        {creating ? "Creating Arcade…" : submitLabel}
+        {creating ? "Creating…" : submitLabel}
       </button>
     </form>
   );

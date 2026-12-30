@@ -5,7 +5,16 @@ import { plainButton } from "./ui";
 
 const LOG_POLL_MS = 5_000;
 
-export function CabLogViewer({ api, cab }: { api: ArcadeAPI; cab: AdminCabSummary }) {
+export function CabLogViewer({
+  api,
+  cab,
+  visible,
+}: {
+  api: ArcadeAPI;
+  cab: AdminCabSummary;
+  /** Whether its tab is showing. The log only follows along while it is. */
+  visible: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [level, setLevel] = useState<"all" | "warn">("all");
   const [autoTail, setAutoTail] = useState(false);
@@ -39,12 +48,12 @@ export function CabLogViewer({ api, cab }: { api: ArcadeAPI; cab: AdminCabSummar
   }, [open, load]);
 
   useEffect(() => {
-    if (!open || !autoTail || !cab.online) return;
+    if (!open || !visible || !autoTail || !cab.online) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void load(true);
     }, LOG_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [open, autoTail, cab.online, load]);
+  }, [open, visible, autoTail, cab.online, load]);
 
   const downloadURL = api.cabLogsDownloadURL(cab.id);
 
@@ -68,7 +77,7 @@ export function CabLogViewer({ api, cab }: { api: ArcadeAPI; cab: AdminCabSummar
             >
               {loading ? "Loading…" : "Refresh"}
             </button>
-            <label className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border border-border bg-bg px-3 text-xs font-medium text-ink">
+            <label className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-md border border-border bg-bg px-3 text-xs font-medium text-ink">
               <input
                 type="checkbox"
                 checked={autoTail}
@@ -78,7 +87,7 @@ export function CabLogViewer({ api, cab }: { api: ArcadeAPI; cab: AdminCabSummar
               />
               Auto-tail (5s)
             </label>
-            <div className="inline-flex overflow-hidden rounded-xl border border-border bg-bg text-xs">
+            <div className="inline-flex overflow-hidden rounded-md border border-border bg-bg text-xs">
               <button
                 type="button"
                 aria-pressed={level === "all"}
@@ -94,7 +103,7 @@ export function CabLogViewer({ api, cab }: { api: ArcadeAPI; cab: AdminCabSummar
                 aria-pressed={level === "warn"}
                 onClick={() => setLevel("warn")}
                 className={`min-h-11 border-l border-border px-3 font-medium transition ${
-                  level === "warn" ? "bg-elevated text-amber-200" : "text-muted hover:text-ink"
+                  level === "warn" ? "bg-elevated text-warn-ink" : "text-muted hover:text-ink"
                 }`}
               >
                 Warn+Error
@@ -111,11 +120,11 @@ export function CabLogViewer({ api, cab }: { api: ArcadeAPI; cab: AdminCabSummar
             ) : null}
           </div>
 
-          {error ? <p className="text-xs text-red-200">{error}</p> : null}
+          {error ? <p className="text-xs text-danger-ink">{error}</p> : null}
 
           {data ? (
             <div className="space-y-1.5">
-              <pre className="max-h-72 overflow-auto rounded-xl border border-border bg-bg p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-muted">
+              <pre className="max-h-72 overflow-auto rounded-md border border-border bg-bg p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-muted">
                 {data.lines.length > 0 ? data.lines.join("\n") : "No matching log lines."}
               </pre>
               <p className="text-xs text-subtle">

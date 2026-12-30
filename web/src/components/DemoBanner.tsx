@@ -5,14 +5,14 @@ export interface DemoBannerProps {
 
 export function DemoBanner({ isAdmin, onReset }: DemoBannerProps) {
   const linkClass =
-    "inline-flex min-h-11 items-center justify-center rounded-xl border border-accent/45 bg-bg/50 px-3.5 text-xs font-semibold text-indigo-100 transition hover:bg-bg/80";
+    "inline-flex min-h-11 items-center justify-center rounded-md border border-border-strong bg-elevated px-3.5 text-sm font-medium text-ink transition hover:bg-border";
   return (
     <aside
       aria-label="Demo"
-      className="mb-5 flex flex-col gap-3 rounded-2xl border border-accent/40 bg-accent/10 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+      className="mb-5 flex flex-col gap-3 rounded-lg border border-border bg-surface px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
     >
-      <p className="text-sm leading-relaxed text-indigo-100">
-        <strong className="font-semibold text-white">Demo.</strong> This is sample footage on a loop,
+      <p className="text-sm leading-relaxed text-muted">
+        <strong className="font-semibold text-ink">Demo.</strong> This is sample footage on a loop,
         not a live cab. Try anything: only you see your changes, and they go away when you close this
         tab.
       </p>

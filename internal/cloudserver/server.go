@@ -660,15 +660,15 @@ func (s *Server) serveNotFound(w http.ResponseWriter, slug string) {
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#0b0e14" />
+    <meta name="theme-color" content="#0c0d10" />
     <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
     <link rel="stylesheet" href="/static/notfound.css" />
-    <title>Arcade Not Found — Stream Cab</title>
+    <title>Arcade not found · Stream Cab</title>
   </head>
   <body>
     <main class="card">
       <h1>Arcade not found</h1>
-      <p>No arcade is registered at <code>/a/%s</code>. Double-check the link with your arcade organizer.</p>
+      <p>No arcade is registered at <code>/a/%s</code>. Check the link with your arcade's organizer.</p>
       <a class="btn" href="/">Find your arcade</a>
     </main>
   </body>

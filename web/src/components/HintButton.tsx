@@ -38,14 +38,14 @@ export function HintButton({ label, hint, className = "" }: HintButtonProps) {
         onClick={showBriefly}
         onFocus={() => setOpen(true)}
         onBlur={() => setOpen(false)}
-        className="inline-flex min-h-11 w-full cursor-not-allowed items-center justify-center rounded-xl border border-border bg-elevated px-3 text-xs font-semibold text-subtle"
+        className="inline-flex min-h-11 w-full cursor-not-allowed items-center justify-center rounded-md border border-border bg-elevated px-3 text-sm font-medium text-subtle"
       >
         {label}
       </button>
       <span
         id={hintID}
         role="tooltip"
-        className={`pointer-events-none absolute bottom-full left-1/2 z-30 mb-1.5 -translate-x-1/2 rounded-lg border border-border-strong bg-bg px-2.5 py-1.5 text-center text-xs font-medium whitespace-nowrap text-ink shadow-lg shadow-black/50 transition-opacity ${
+        className={`pointer-events-none absolute bottom-full left-1/2 z-30 mb-1.5 -translate-x-1/2 rounded-md border border-border-strong bg-bg px-2.5 py-1.5 text-center text-xs font-medium whitespace-nowrap text-ink shadow-float transition-opacity ${
           open ? "opacity-100" : "opacity-0"
         }`}
       >

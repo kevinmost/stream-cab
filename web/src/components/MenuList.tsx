@@ -6,7 +6,7 @@ export interface MenuListProps {
   style?: CSSProperties;
   /** returnFocus is set when focus should go back to the button that opened the menu. */
   onClose: (returnFocus: boolean) => void;
-  /** Buttons with the role "menuitem" or "menuitemradio" and tabIndex -1. */
+  /** Buttons or links with the role "menuitem" or "menuitemradio" and tabIndex -1. */
   children: ReactNode;
 }
 
@@ -15,8 +15,9 @@ export function MenuList({ label, className, style, onClose, children }: MenuLis
   const ref = useRef<HTMLDivElement | null>(null);
 
   const items = () => [
-    ...(ref.current?.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]:not(:disabled)') ?? []),
-  ];
+    ...(ref.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)') ?? []),
+    // Some items are hidden on wide or narrow screens.
+  ].filter((item) => item.getClientRects().length > 0);
 
   useEffect(() => {
     const all = items();
@@ -31,7 +32,7 @@ export function MenuList({ label, className, style, onClose, children }: MenuLis
       return;
     }
     const all = items();
-    const at = all.indexOf(document.activeElement as HTMLButtonElement);
+    const at = all.indexOf(document.activeElement as HTMLElement);
     let next: number;
     if (e.key === "ArrowDown") next = at + 1;
     else if (e.key === "ArrowUp") next = at < 0 ? -1 : at - 1;

@@ -11,7 +11,7 @@ function PrivacyPage() {
     <main className="mx-auto max-w-3xl px-4 py-6 sm:px-6 sm:py-8">
       <BrandHeader title="Privacy Policy" subtitle="Stream Cab" href="/" />
 
-      <article className="space-y-6 rounded-2xl border border-border bg-surface p-6 text-sm leading-relaxed text-muted shadow-xl shadow-black/25 sm:p-8">
+      <article className="space-y-6 rounded-lg border border-border bg-surface p-6 text-sm leading-relaxed text-muted sm:p-8">
         <p className="text-xs text-subtle">Last updated: December 29, 2026</p>
 
         <section className="space-y-2">
@@ -72,7 +72,7 @@ function PrivacyPage() {
               When requesting access to an arcade, you choose any display name once per arcade
               (1–40 characters). It is stored per arcade and shown to that arcade&apos;s
               administrators (so they can approve and manage your access) and to players granted{" "}
-              <strong className="font-semibold text-ink">With Names</strong> or{" "}
+              <strong className="font-semibold text-ink">With names</strong> or{" "}
               <strong className="font-semibold text-ink">Full</strong> live view at that arcade on
               the play timeline and DVR timeline, without revealing your Google identity. Players on{" "}
               <strong className="font-semibold text-ink">Anonymized</strong> (the default for newly
@@ -108,12 +108,12 @@ function PrivacyPage() {
           </h2>
           <p>
             While a cabinet is recording, its capture PC reads on-screen game tags, song titles,
-            charts, and scores — including for players who have not signed up for Stream Cab — to
+            charts, and scores (including for players who have not signed up for Stream Cab) to
             annotate the rolling DVR timeline. Arcade admins control what each approved player sees
             using a 4-tier Live View permission: <strong className="font-semibold text-ink">None</strong>{" "}
-            (hidden), <strong className="font-semibold text-ink">Anonymized</strong> (default — P1/P2
+            (hidden), <strong className="font-semibold text-ink">Anonymized</strong> (default: P1/P2
             occupancy blocks over the last 2 hours with no names, tags, or video),{" "}
-            <strong className="font-semibold text-ink">With Names</strong> (player display names,
+            <strong className="font-semibold text-ink">With names</strong> (player display names,
             unlinked game tags, and Basic Mode over the last 2 hours, no song details or video), and{" "}
             <strong className="font-semibold text-ink">Full</strong> (play timeline plus full live
             DVR video, song annotations, and clip extraction). Data is kept only for the
@@ -132,7 +132,7 @@ function PrivacyPage() {
               href="https://developers.google.com/terms/api-services-user-data-policy"
               target="_blank"
               rel="noopener noreferrer"
-              className="font-medium text-indigo-300 underline decoration-indigo-400/40 underline-offset-2 transition hover:text-indigo-200"
+              className="font-medium text-accent underline decoration-accent/40 underline-offset-2 transition-colors hover:text-accent-hover"
             >
               Google API Services User Data Policy
             </a>
@@ -183,7 +183,7 @@ function PrivacyPage() {
               href="https://policies.google.com/privacy"
               target="_blank"
               rel="noopener noreferrer"
-              className="font-medium text-indigo-300 underline decoration-indigo-400/40 underline-offset-2 transition hover:text-indigo-200"
+              className="font-medium text-accent underline decoration-accent/40 underline-offset-2 transition-colors hover:text-accent-hover"
             >
               Google Privacy Policy
             </a>{" "}
@@ -192,7 +192,7 @@ function PrivacyPage() {
               href="https://www.youtube.com/t/terms"
               target="_blank"
               rel="noopener noreferrer"
-              className="font-medium text-indigo-300 underline decoration-indigo-400/40 underline-offset-2 transition hover:text-indigo-200"
+              className="font-medium text-accent underline decoration-accent/40 underline-offset-2 transition-colors hover:text-accent-hover"
             >
               YouTube Terms of Service
             </a>
@@ -208,7 +208,7 @@ function PrivacyPage() {
             Data sent between your browser, the Stream Cab server, arcade capture PCs, and Google is
             encrypted in transit (HTTPS/TLS). If you connect YouTube, your OAuth access and refresh
             tokens are also encrypted at rest (AES-256-GCM) in Google Cloud Firestore. No OAuth
-            client secrets or long-lived refresh tokens are ever stored on arcade capture PCs — when
+            client secrets or long-lived refresh tokens are ever stored on arcade capture PCs. When
             you start an upload, only a short-lived access token is sent to the capture PC so it can stream your extracted MP4 directly to YouTube.
           </p>
           <p>
@@ -292,7 +292,7 @@ function PrivacyPage() {
               href="https://myaccount.google.com/permissions"
               target="_blank"
               rel="noopener noreferrer"
-              className="font-medium text-indigo-300 underline decoration-indigo-400/40 underline-offset-2 transition hover:text-indigo-200"
+              className="font-medium text-accent underline decoration-accent/40 underline-offset-2 transition-colors hover:text-accent-hover"
             >
               Google Account Permissions
             </a>{" "}
@@ -304,7 +304,7 @@ function PrivacyPage() {
                 email{" "}
                 <a
                   href={`mailto:${contactEmail}`}
-                  className="font-medium text-indigo-300 underline decoration-indigo-400/40 underline-offset-2 transition hover:text-indigo-200"
+                  className="font-medium text-accent underline decoration-accent/40 underline-offset-2 transition-colors hover:text-accent-hover"
                 >
                   {contactEmail}
                 </a>
@@ -319,13 +319,13 @@ function PrivacyPage() {
         <div className="flex flex-wrap items-center gap-3 pt-2">
           <a
             href="/"
-            className="inline-flex items-center rounded-xl border border-border-strong bg-elevated px-4 py-2 text-xs font-semibold text-ink transition hover:bg-border"
+            className="inline-flex items-center rounded-md border border-border-strong bg-elevated px-4 py-2 text-xs font-semibold text-ink transition hover:bg-border"
           >
             Back to Stream Cab
           </a>
           <a
             href="/terms"
-            className="inline-flex items-center rounded-xl border border-border bg-bg/60 px-4 py-2 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
+            className="inline-flex items-center rounded-md border border-border bg-bg/60 px-4 py-2 text-xs font-medium text-muted transition hover:border-border-strong hover:text-ink"
           >
             Terms of Service
           </a>

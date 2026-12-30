@@ -3,8 +3,8 @@ import type { ArcadeAPI } from "../lib/api";
 import { scrollBehavior, trimTrailingSlash } from "../lib/hub";
 import { drives, formatGB, formatHours } from "../lib/storage";
 import type { AdminOverviewResponse } from "../types";
-import { storageSectionID } from "./admin/CabStorageSettings";
 import { CabsSection } from "./admin/CabsSection";
+import { cabPanelID, type CabTab } from "./admin/CabTabs";
 import { DangerZone } from "./admin/DangerZone";
 import { PlayersSection } from "./admin/PlayersSection";
 import { SettingsCard } from "./admin/SettingsCard";
@@ -27,6 +27,7 @@ export function AdminView({ api, baseUrl, onArcadeUpdated, onChanged }: AdminVie
   const [loadError, setLoadError] = useState("");
   const [actionError, setActionError] = useState("");
   const [openCabID, setOpenCabID] = useState("");
+  const [cabTab, setCabTab] = useState<CabTab>("setup");
   const isGone = useIsGone();
   // Goes up with every load and change, so that an older reply never replaces newer data.
   const seqRef = useRef(0);
@@ -73,7 +74,7 @@ export function AdminView({ api, baseUrl, onArcadeUpdated, onChanged }: AdminVie
 
   if (!data) {
     return (
-      <div className="space-y-4 rounded-2xl border border-border bg-surface p-8 text-center text-sm text-muted">
+      <div className="space-y-4 rounded-lg border border-border bg-surface p-8 text-center text-sm text-muted">
         <p>{loadError || "Loading…"}</p>
         {loadError ? (
           <button type="button" onClick={() => void load()} className={plainButton}>
@@ -86,9 +87,10 @@ export function AdminView({ api, baseUrl, onArcadeUpdated, onChanged }: AdminVie
 
   const showStorage = (cabID: string) => {
     setOpenCabID(cabID);
+    setCabTab("storage");
     // The section only exists once its card has opened.
     window.setTimeout(() => {
-      document.getElementById(storageSectionID(cabID))?.scrollIntoView({ behavior: scrollBehavior() });
+      document.getElementById(cabPanelID(cabID, "storage"))?.scrollIntoView({ behavior: scrollBehavior() });
     });
   };
 
@@ -98,7 +100,7 @@ export function AdminView({ api, baseUrl, onArcadeUpdated, onChanged }: AdminVie
       {loadError ? (
         <p
           role="status"
-          className="rounded-xl border border-warn/35 bg-warn/10 px-3.5 py-2.5 text-xs text-amber-200"
+          className="rounded-md border border-warn/35 bg-warn/10 px-3.5 py-2.5 text-xs text-warn-ink"
         >
           This page may be out of date: {loadError}
         </p>
@@ -139,6 +141,8 @@ export function AdminView({ api, baseUrl, onArcadeUpdated, onChanged }: AdminVie
         onRefresh={load}
         openCabID={openCabID}
         onOpenCab={setOpenCabID}
+        tab={cabTab}
+        onTab={setCabTab}
       />
       <SettingsCard
         api={api}
@@ -161,13 +165,13 @@ export function AdminView({ api, baseUrl, onArcadeUpdated, onChanged }: AdminVie
       {actionError ? (
         <div
           role="alert"
-          className="fixed inset-x-4 bottom-[max(1rem,env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-lg items-center justify-between gap-3 rounded-2xl border border-danger/45 bg-surface px-4 py-2 text-sm text-red-200 shadow-xl shadow-black/60"
+          className="fixed inset-x-4 bottom-[max(1rem,env(safe-area-inset-bottom))] z-40 mx-auto flex max-w-lg items-center justify-between gap-3 rounded-lg border border-danger/45 bg-surface px-4 py-2 text-sm text-danger-ink shadow-float"
         >
           <span>{actionError}</span>
           <button
             type="button"
             onClick={() => setActionError("")}
-            className="min-h-11 shrink-0 text-xs font-semibold text-muted hover:text-ink"
+            className="min-h-11 shrink-0 text-sm font-medium text-muted hover:text-ink"
           >
             Dismiss
           </button>

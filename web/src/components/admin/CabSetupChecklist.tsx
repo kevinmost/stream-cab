@@ -88,9 +88,9 @@ export function CabSetupChecklist({
   };
 
   return (
-    <div className="space-y-3 rounded-xl border border-warn/35 bg-warn/5 p-3.5 sm:p-4">
+    <div className="space-y-3 rounded-md border border-warn/35 bg-warn/5 p-3.5 sm:p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="text-sm font-semibold text-amber-200">
+        <h4 className="text-sm font-semibold text-warn-ink">
           Setup checklist ({doneCount}/{steps.length})
         </h4>
       </div>
@@ -99,7 +99,7 @@ export function CabSetupChecklist({
         {steps.map((step) => (
           <li key={step.id} className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className={step.done ? "text-emerald-200" : "font-medium text-ink"}>
+              <span className={step.done ? "text-ok-ink" : "font-medium text-ink"}>
                 <span aria-hidden="true" className="mr-2 inline-block w-4 text-center">
                   {step.done ? "✓" : "○"}
                 </span>
@@ -197,7 +197,7 @@ export function CabSetupChecklist({
                   }
                   className={plainButton}
                 >
-                  Skip — DVR only
+                  Skip, DVR only
                 </button>
               ) : null}
             </div>
@@ -229,7 +229,7 @@ export function CabSetupChecklist({
             ) : null}
             {!step.done && step.id === "game" ? (
               <p className="pl-6 text-xs text-muted">
-                Pick a game and OBS capture source below, or skip if this cab only needs DVR.
+                Pick a game and OBS source on the Setup tab, or skip if this cab only needs DVR.
               </p>
             ) : null}
           </li>

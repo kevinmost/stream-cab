@@ -25,7 +25,7 @@ export function DetectionResult({ result }: { result: TestDetectionResult }) {
 
       {safeFrameURL ? (
         <div className="space-y-1.5">
-          <div className="relative overflow-hidden rounded-lg border border-border bg-black">
+          <div className="relative overflow-hidden rounded-md border border-border bg-black">
             <img
               src={safeFrameURL}
               alt="The frame that this test read"
@@ -43,7 +43,7 @@ export function DetectionResult({ result }: { result: TestDetectionResult }) {
                   height: `${(reg.h ?? 0) * 100}%`,
                 }}
               >
-                <span className="absolute top-0 left-0 bg-fuchsia-600 px-1 text-[9px] leading-3 text-white">
+                <span className="absolute top-0 left-0 bg-fuchsia-600 px-1 text-[11px] leading-3.5 text-ink">
                   {i + 1}
                 </span>
               </div>
@@ -62,7 +62,7 @@ export function DetectionResult({ result }: { result: TestDetectionResult }) {
       {regions.length > 0 ? (
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           {regions.map((reg, i) => (
-            <div key={reg.key} className="space-y-1 rounded-lg border border-border bg-bg/50 p-2">
+            <div key={reg.key} className="space-y-1 rounded-md border border-border bg-bg/50 p-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-medium">
                   {i + 1}. {reg.label}
