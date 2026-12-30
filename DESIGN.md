@@ -81,6 +81,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - Pending `clips`, `jobs`, and `commands` use a single indexed `cab_status_key` field (`"<cabId>:<status>"`) so queries work out of the box on a fresh Firestore database.
    - Player access is a field on the arcade profile, so listing an arcade's players is a single collection read with no extra index.
    - Adaptive daemon polling (`15s` idle / `2s` active) minimizes server and Firestore usage.
+   - `CachedStore` answers reads from memory and saves each cab's routine updates (heartbeat, viewer activity, timeline) at most every 5 minutes. Changes in a cab's state, such as OBS disconnecting, are saved at once. Firestore's free plan allows 20,000 writes a day.
 
 8. **Security Boundaries & Key Management:**
    - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `ENCRYPTION_KEY_HEX` (AES-256-GCM) live exclusively in Secret Manager / server environment.
