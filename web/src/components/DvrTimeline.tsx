@@ -28,9 +28,11 @@ import type {
 import {
   type ParsedHLSGen,
   type WaveformChunk,
+  buildDvrSessionList,
   clamp,
   computeAutoZoom,
   decodeWaveformBase64,
+  findActiveTimelineContext,
   findChunkMatch,
   getHlsFragments,
   getHlsLiveEdgeWallMs,
@@ -39,9 +41,17 @@ import {
   pickTickIntervalMs,
   spriteStyle,
   spriteStyleFromParsed,
+  summarizeDvrPlayers,
   videoTimeToWallClock,
   wallClockToVideoTime,
 } from "./dvrTimelineMath";
+import { TimelineHoverCard } from "./TimelineHoverCard";
+import {
+  computeLaneLabelPlacements,
+  formatShortPlayerLabel,
+  getPlayerColor,
+  playerColorKey,
+} from "./timelinePlayerStyle";
 
 export { spriteStyle };
 
@@ -132,7 +142,10 @@ export function DvrTimeline({
       widthPct: number;
       isMe: boolean;
       anyMapped: boolean;
+      basicMode: boolean;
       label: string;
+      shortLabel: string;
+      colorKey: string;
     };
     type SideSongPill = {
       key: string;
@@ -146,6 +159,7 @@ export function DvrTimeline({
       title: string;
       chart: string;
       playerLabel: string;
+      playerColorKey: string;
       plate: string;
       songOutcome: SongOutcome;
       pillLabel: string;
@@ -173,6 +187,7 @@ export function DvrTimeline({
       rawStart: number,
       rawEnd: number,
       p: DVRAnnotationItem["players"][number],
+      basicMode = false,
     ) => {
       if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return;
       if (rawEnd < minStartMs || rawStart > maxEndMs) return;
@@ -180,6 +195,7 @@ export function DvrTimeline({
       const end = clamp(Math.max(rawStart, rawEnd), minStartMs, maxEndMs);
       const leftPct = ((start - minStartMs) / spanMs) * 100;
       const widthPct = ((end - start) / spanMs) * 100;
+      const isBasic = basicMode || p.label.trim().toLowerCase() === "basic mode";
       lanes[laneIdx].players.push({
         key,
         startMs: start,
@@ -188,7 +204,10 @@ export function DvrTimeline({
         widthPct,
         isMe: p.is_me,
         anyMapped: p.mapped,
+        basicMode: isBasic,
         label: p.label,
+        shortLabel: formatShortPlayerLabel(p.label) || p.label,
+        colorKey: playerColorKey({ label: p.label, isMe: p.is_me, basicMode: isBasic }),
       });
     };
 
@@ -198,8 +217,8 @@ export function DvrTimeline({
       if (ann.basic_mode) {
         // Basic Mode always turns on both sides of the cab.
         const p = { label: "Basic Mode", raw_tag: "", mapped: false, is_me: false };
-        pushPlayer(0, `basic-p1-${ann.start_time}-${idx}`, rawStart, rawEnd, p);
-        pushPlayer(1, `basic-p2-${ann.start_time}-${idx}`, rawStart, rawEnd, p);
+        pushPlayer(0, `basic-p1-${ann.start_time}-${idx}`, rawStart, rawEnd, p, true);
+        pushPlayer(1, `basic-p2-${ann.start_time}-${idx}`, rawStart, rawEnd, p, true);
         return;
       }
       if (ann.side === 1 || ann.side === 2) {
@@ -270,6 +289,7 @@ export function DvrTimeline({
               ? "passed"
               : "";
 
+        const songPlayerLabel = p?.label?.trim() || "";
         lanes[laneIdx].songs.push({
           key: `s${s}-song-${song.start_time}-${idx}`,
           startMs: start,
@@ -280,7 +300,11 @@ export function DvrTimeline({
           isMe: Boolean(p?.is_me),
           title: baseTitle,
           chart: p?.chart?.trim() || "",
-          playerLabel: p?.label?.trim() || "",
+          playerLabel: songPlayerLabel,
+          playerColorKey:
+            songPlayerLabel || p?.is_me
+              ? playerColorKey({ label: songPlayerLabel, isMe: Boolean(p?.is_me) })
+              : "",
           plate: p?.plate?.trim() || "",
           songOutcome,
           pillLabel,
@@ -289,6 +313,11 @@ export function DvrTimeline({
         });
       });
     });
+
+    for (const lane of lanes) {
+      lane.players.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+      lane.songs.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    }
 
     const visibleLanes = lanes.filter((l) => l.players.length > 0 || l.songs.length > 0);
     const mine = [...lanes[0].players, ...lanes[1].players]
@@ -299,9 +328,23 @@ export function DvrTimeline({
   }, [annotations, maxEndMs, minStartMs, songs, spanMs]);
   const [mySetCursor, setMySetCursor] = useState(0);
   const [songFilter, setSongFilter] = useState<SongFilterState>(DEFAULT_SONG_FILTER);
+  const [hoveredPill, setHoveredPill] = useState<{
+    kind: "player" | "song";
+    key: string;
+    anchorX: number;
+  } | null>(null);
+  const [hoveredPlayerKey, setHoveredPlayerKey] = useState<string | null>(null);
+  const [selectedPlayerKey, setSelectedPlayerKey] = useState<string | null>(null);
+  const [playerCursor, setPlayerCursor] = useState(0);
+  const [sessionsOnlyMine, setSessionsOnlyMine] = useState(false);
 
   useEffect(() => {
     setSongFilter(DEFAULT_SONG_FILTER);
+    setHoveredPill(null);
+    setHoveredPlayerKey(null);
+    setSelectedPlayerKey(null);
+    setPlayerCursor(0);
+    setSessionsOnlyMine(false);
   }, [cab.id]);
 
   const [startMs, setStartMs] = useState(0);
@@ -314,6 +357,7 @@ export function DvrTimeline({
   const [validationError, setValidationError] = useState("");
   const [zoom, setZoom] = useState(1);
   const [viewportWidth, setViewportWidth] = useState(720);
+  const [editorWidthPx, setEditorWidthPx] = useState(752);
   const [scrollLeft, setScrollLeft] = useState(0);
   const [playheadMs, setPlayheadMs] = useState(0);
   const [videoPlaying, setVideoPlaying] = useState(false);
@@ -335,6 +379,7 @@ export function DvrTimeline({
   const initializedCabRef = useRef<string>("");
   const prevMaxEndMsRef = useRef<number>(0);
   const pendingScrollTargetRef = useRef<{ midMs: number; align: "center" | "end" } | null>(null);
+  const editorWrapRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -735,17 +780,28 @@ export function DvrTimeline({
   // Observe scroll viewport width for crisp waveform canvas sizing, ruler ticks, and filmstrip tile density.
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el) return;
+    const wrapEl = editorWrapRef.current;
+    if (!el && !wrapEl) return;
     const measure = () => {
-      const w = el.clientWidth;
-      if (w > 0) setViewportWidth(w);
+      if (el && el.clientWidth > 0) setViewportWidth(el.clientWidth);
+      if (wrapEl && wrapEl.clientWidth > 0) setEditorWidthPx(wrapEl.clientWidth);
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
-    ro.observe(el);
+    if (el) ro.observe(el);
+    if (wrapEl) ro.observe(wrapEl);
     return () => ro.disconnect();
   }, [hasTimelineData]);
+
+  useEffect(() => {
+    if (!hoveredPill) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHoveredPill(null);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [hoveredPill]);
 
   const applyPendingScroll = (behavior: ScrollBehavior) => {
     const target = pendingScrollTargetRef.current;
@@ -1333,6 +1389,136 @@ export function DvrTimeline({
   );
   const showSongFilterHeader = songsInTimeline.length > 1 || songFilterActive;
 
+  const activePlayerKey = hoveredPlayerKey ?? selectedPlayerKey;
+  const dvrPlayers = useMemo(() => summarizeDvrPlayers(sideLanes), [sideLanes]);
+  const sessionsInTimeline = useMemo(() => buildDvrSessionList(sideLanes), [sideLanes]);
+  const visibleSessions = useMemo(
+    () => (sessionsOnlyMine ? sessionsInTimeline.filter((s) => s.isMe) : sessionsInTimeline),
+    [sessionsInTimeline, sessionsOnlyMine],
+  );
+  const lanePlacements = useMemo(() => {
+    const out: Record<
+      1 | 2,
+      {
+        players: ReturnType<typeof computeLaneLabelPlacements>;
+        songs: ReturnType<typeof computeLaneLabelPlacements>;
+      }
+    > = {
+      1: { players: [], songs: [] },
+      2: { players: [], songs: [] },
+    };
+    for (const lane of sideLanes) {
+      out[lane.side] = {
+        players: computeLaneLabelPlacements(
+          lane.players.map((p) => ({
+            leftPct: p.leftPct,
+            widthPct: p.widthPct,
+            displayLabel: p.shortLabel,
+          })),
+          innerTrackWidthPx,
+        ),
+        songs: computeLaneLabelPlacements(
+          lane.songs.map((s) => ({
+            leftPct: s.leftPct,
+            widthPct: s.widthPct,
+            displayLabel: s.pillLabel,
+          })),
+          innerTrackWidthPx,
+        ),
+      };
+    }
+    return out;
+  }, [innerTrackWidthPx, sideLanes]);
+
+  const hudTsMs = showScrubOverlay ? previewTsMs : effectivePlayheadMs;
+  const hudContext = useMemo(
+    () => findActiveTimelineContext(hudTsMs, sideLanes),
+    [hudTsMs, sideLanes],
+  );
+  const hoverTrackContext = useMemo(
+    () => (hoverMs !== null && videoPlaying ? findActiveTimelineContext(hoverMs, sideLanes) : null),
+    [hoverMs, sideLanes, videoPlaying],
+  );
+
+  const computePillAnchorX = (el: HTMLElement): number => {
+    const wrapRect = editorWrapRef.current?.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
+    if (!wrapRect) return 0;
+    return rect.left + rect.width / 2 - wrapRect.left;
+  };
+
+  const hoveredCardDetails = useMemo(() => {
+    if (!hoveredPill) return null;
+    for (const lane of sideLanes) {
+      if (hoveredPill.kind === "player") {
+        const ann = lane.players.find((p) => p.key === hoveredPill.key);
+        if (!ann) continue;
+        const color = getPlayerColor({
+          label: ann.label,
+          mapped: ann.anyMapped,
+          isMe: ann.isMe,
+          basicMode: ann.basicMode,
+        });
+        const dur = formatSpanDuration((ann.endMs - ann.startMs) / 1000);
+        const startStr = formatClockTime(ann.startMs, timezone, false);
+        const endStr = formatClockTime(ann.endMs, timezone, false);
+        return {
+          title: ann.label,
+          badge: ann.isMe ? "You" : !ann.anyMapped && !ann.basicMode ? "Unlinked" : undefined,
+          subtitle: `${lane.label} · ${startStr}–${endStr}${dur ? ` · ${dur}` : ""}`,
+          detail: "Click to select set",
+          dotClass: color.dot,
+          anchorX: hoveredPill.anchorX,
+        };
+      }
+      const song = lane.songs.find((s) => s.key === hoveredPill.key);
+      if (!song) continue;
+      const dur = formatSpanDuration((song.endMs - song.startMs) / 1000);
+      const startStr = formatClockTime(song.startMs, timezone, false);
+      const endStr = formatClockTime(song.endMs, timezone, false);
+      return {
+        title: song.title || song.pillLabel,
+        badge: undefined as string | undefined,
+        subtitle: `${lane.label} · ${startStr}–${endStr}${dur ? ` · ${dur}` : ""}`,
+        detail: song.tooltip,
+        dotClass: song.isMe ? "bg-sky-400" : "bg-amber-400",
+        anchorX: hoveredPill.anchorX,
+      };
+    }
+    return null;
+  }, [hoveredPill, sideLanes, timezone]);
+
+  const formatHudContextLabel = (ctx: ReturnType<typeof findActiveTimelineContext>) => {
+    if (ctx.basicModeBoth) return "Basic Mode";
+    const parts: string[] = [];
+    if (ctx.p1) {
+      const pName = ctx.p1.player?.shortLabel;
+      const sName = ctx.p1.song?.title || ctx.p1.song?.pillLabel;
+      if (pName && sName && !ctx.p2) parts.push(`P1 ${pName} · ${sName}`);
+      else if (pName) parts.push(`P1 ${pName}`);
+      else if (sName) parts.push(`P1 ${sName}`);
+    }
+    if (ctx.p2) {
+      const pName = ctx.p2.player?.shortLabel;
+      const sName = ctx.p2.song?.title || ctx.p2.song?.pillLabel;
+      if (pName && sName && !ctx.p1) parts.push(`P2 ${pName} · ${sName}`);
+      else if (pName) parts.push(`P2 ${pName}`);
+      else if (sName) parts.push(`P2 ${sName}`);
+    }
+    return parts.join(" · ");
+  };
+
+  const selectRange = (rangeStartMs: number, rangeEndMs: number) => {
+    const nextStart = rangeStartMs;
+    const nextEnd = Math.min(maxEndMs, Math.max(rangeEndMs, nextStart + minSelectionMs));
+    setStartMs(nextStart);
+    setEndMs(nextEnd);
+    setPinnedPreview("start");
+    setValidationError("");
+    seekVideoToWallMs(nextStart);
+    zoomToSelection(nextStart, nextEnd);
+  };
+
   return (
     <div className="space-y-4">
       {/* Header row */}
@@ -1485,7 +1671,7 @@ export function DvrTimeline({
                 </div>
               ) : null}
 
-              <div className="pointer-events-none absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
+              <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 flex flex-wrap items-center gap-1.5">
                 {showScrubOverlay ? (
                   <span
                     className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold backdrop-blur-xs ${
@@ -1503,6 +1689,69 @@ export function DvrTimeline({
                     {formatClockTime(effectivePlayheadMs, timezone, true)}
                   </span>
                 )}
+                {hudContext.basicModeBoth || hudContext.p1 || hudContext.p2 ? (
+                  <span className="inline-flex max-w-full items-center gap-1.5 truncate rounded-md border border-white/15 bg-black/70 px-2 py-0.5 text-[11px] font-medium text-ink/95 backdrop-blur-xs">
+                    {hudContext.basicModeBoth ? (
+                      <span className="truncate text-muted">Basic Mode</span>
+                    ) : (
+                      <>
+                        {hudContext.p1 ? (
+                          <span className="inline-flex min-w-0 items-center gap-1">
+                            <span className="font-mono text-[10px] text-subtle">P1</span>
+                            {hudContext.p1.player ? (
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  getPlayerColor({
+                                    label: hudContext.p1.player.label,
+                                    mapped: hudContext.p1.player.anyMapped,
+                                    isMe: hudContext.p1.player.isMe,
+                                    basicMode: hudContext.p1.player.basicMode,
+                                  }).dot
+                                }`}
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                            <span className="truncate">
+                              {hudContext.p1.player?.shortLabel ?? ""}
+                              {!hudContext.p2 && hudContext.p1.song
+                                ? `${hudContext.p1.player ? " · " : ""}${hudContext.p1.song.title || hudContext.p1.song.pillLabel}`
+                                : ""}
+                            </span>
+                          </span>
+                        ) : null}
+                        {hudContext.p1 && hudContext.p2 ? (
+                          <span className="text-subtle" aria-hidden="true">
+                            ·
+                          </span>
+                        ) : null}
+                        {hudContext.p2 ? (
+                          <span className="inline-flex min-w-0 items-center gap-1">
+                            <span className="font-mono text-[10px] text-subtle">P2</span>
+                            {hudContext.p2.player ? (
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                  getPlayerColor({
+                                    label: hudContext.p2.player.label,
+                                    mapped: hudContext.p2.player.anyMapped,
+                                    isMe: hudContext.p2.player.isMe,
+                                    basicMode: hudContext.p2.player.basicMode,
+                                  }).dot
+                                }`}
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                            <span className="truncate">
+                              {hudContext.p2.player?.shortLabel ?? ""}
+                              {!hudContext.p1 && hudContext.p2.song
+                                ? `${hudContext.p2.player ? " · " : ""}${hudContext.p2.song.title || hudContext.p2.song.pillLabel}`
+                                : ""}
+                            </span>
+                          </span>
+                        ) : null}
+                      </>
+                    )}
+                  </span>
+                ) : null}
                 {showScrubOverlay && previewMatch?.inGap ? (
                   <span className="rounded-md border border-warn/45 bg-black/80 px-2 py-0.5 text-[11px] font-medium text-amber-200 backdrop-blur-xs">
                     Nearest frame (gap)
@@ -1682,7 +1931,102 @@ export function DvrTimeline({
               ) : null}
             </div>
 
+            {/* Player highlight & jump chips strip */}
+            {dvrPlayers.length > 0 ? (
+              <div
+                role="group"
+                aria-label="Jump to or highlight player sets"
+                className="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              >
+                {dvrPlayers.map((player) => {
+                  const color = getPlayerColor({
+                    label: player.label,
+                    mapped: player.mapped,
+                    isMe: player.isMe,
+                    basicMode: player.basicMode,
+                  });
+                  const isActive = selectedPlayerKey === player.key;
+                  const countLabel = isActive
+                    ? `${(playerCursor % player.sets.length) + 1}/${player.sets.length}`
+                    : `${player.sets.length}`;
+                  return (
+                    <button
+                      key={player.key}
+                      type="button"
+                      aria-pressed={isActive}
+                      onPointerEnter={(e) => {
+                        if (e.pointerType === "touch") return;
+                        setHoveredPlayerKey(player.key);
+                      }}
+                      onPointerLeave={(e) => {
+                        if (e.pointerType === "touch") return;
+                        setHoveredPlayerKey((prev) => (prev === player.key ? null : prev));
+                      }}
+                      onFocus={() => setHoveredPlayerKey(player.key)}
+                      onBlur={() =>
+                        setHoveredPlayerKey((prev) => (prev === player.key ? null : prev))
+                      }
+                      onClick={() => {
+                        const nextIdx =
+                          selectedPlayerKey === player.key
+                            ? (playerCursor + 1) % player.sets.length
+                            : 0;
+                        const target = player.sets[nextIdx];
+                        setSelectedPlayerKey(player.key);
+                        setPlayerCursor(nextIdx);
+                        if (target) {
+                          selectRange(target.startMs, target.endMs);
+                        }
+                      }}
+                      className={`inline-flex min-h-6 pointer-coarse:min-h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+                        isActive ? color.chipActive : color.chipIdle
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`}
+                        aria-hidden="true"
+                      />
+                      <span className="max-w-[140px] truncate">{player.shortLabel}</span>
+                      <span className="font-mono text-[10px] opacity-75">({countLabel})</span>
+                    </button>
+                  );
+                })}
+                {selectedPlayerKey ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedPlayerKey(null);
+                      setPlayerCursor(0);
+                    }}
+                    className="min-h-6 pointer-coarse:min-h-9 shrink-0 cursor-pointer rounded-full border border-border-strong bg-elevated px-2.5 py-0.5 text-[11px] font-medium text-ink transition hover:bg-border"
+                  >
+                    All
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
             {/* Dual-lane editor container: fixed left icon rail + scrollable zoomed track */}
+            <div ref={editorWrapRef} className="relative">
+              {hoveredCardDetails ? (
+                <TimelineHoverCard
+                  anchorX={hoveredCardDetails.anchorX}
+                  containerWidth={editorWidthPx}
+                  title={hoveredCardDetails.title}
+                  badge={hoveredCardDetails.badge}
+                  subtitle={hoveredCardDetails.subtitle}
+                  detail={hoveredCardDetails.detail}
+                  dotClass={hoveredCardDetails.dotClass}
+                />
+              ) : hoverMs !== null && videoPlaying && hoverPct !== null && hoverTrackContext ? (
+                <TimelineHoverCard
+                  anchorX={(hoverPct / 100) * innerTrackWidthPx - effectiveScrollLeft + 32}
+                  containerWidth={editorWidthPx}
+                  title={formatClockTime(hoverMs, timezone, true)}
+                  subtitle={formatHudContextLabel(hoverTrackContext) || "Timeline preview"}
+                />
+              ) : null}
+
             <div className="flex overflow-hidden rounded-xl border border-border-strong bg-bg shadow-inner">
               {/* Left fixed lane icon rail */}
               <div
@@ -1753,59 +2097,271 @@ export function DvrTimeline({
                   {sideLanes.map((lane) => {
                     const hasSongs = lane.songs.length > 0;
                     const playerRowH = hasSongs ? "h-6" : "h-7";
+                    const pPlacements = lanePlacements[lane.side].players;
+                    const sPlacements = lanePlacements[lane.side].songs;
                     return (
                       <div
                         key={`lane-${lane.side}`}
                         className={`${hasSongs ? "h-12" : "h-7"} flex flex-col border-b border-border/60 bg-surface/40`}
                       >
                         <div className={`relative ${playerRowH}`}>
-                          {lane.players.map((ann) => {
-                            const cls = ann.isMe
-                              ? "border-indigo-400/65 bg-indigo-500/25 text-indigo-100 hover:bg-indigo-500/35"
-                              : ann.anyMapped
-                                ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
-                                : "border-border-strong bg-elevated text-muted hover:text-ink";
+                          {lane.players.map((ann, idx) => {
+                            const color = getPlayerColor({
+                              label: ann.label,
+                              mapped: ann.anyMapped,
+                              isMe: ann.isMe,
+                              basicMode: ann.basicMode,
+                            });
+                            const placement = pPlacements[idx];
+                            const isHovered =
+                              hoveredPill?.kind === "player" && hoveredPill.key === ann.key;
+                            const isPeeked =
+                              isHovered && Boolean(placement) && placement.mode !== "inside";
+                            const dimmed =
+                              Boolean(activePlayerKey) && activePlayerKey !== ann.colorKey;
+                            const emphasized =
+                              Boolean(activePlayerKey) && activePlayerKey === ann.colorKey;
+                            const padClass = isPeeked
+                              ? "px-1.5"
+                              : placement?.mode === "inside-tight"
+                                ? "px-0.5"
+                                : placement?.mode === "inside"
+                                  ? "px-1.5"
+                                  : "px-0";
+                            const showInside =
+                              isPeeked ||
+                              placement?.mode === "inside" ||
+                              placement?.mode === "inside-tight";
+                            const pillStyle =
+                              isPeeked && placement
+                                ? placement.peekAnchor === "right"
+                                  ? {
+                                      right: `${Math.max(0, 100 - (ann.leftPct + ann.widthPct))}%`,
+                                      left: "auto",
+                                      width: "auto",
+                                      minWidth: `${ann.widthPct}%`,
+                                      maxWidth: "200px",
+                                    }
+                                  : {
+                                      left: `${ann.leftPct}%`,
+                                      width: "auto",
+                                      minWidth: `${ann.widthPct}%`,
+                                      maxWidth: "200px",
+                                    }
+                                : { left: `${ann.leftPct}%`, width: `${ann.widthPct}%` };
+                            const ariaLabel = `${lane.label} · ${ann.label} (${formatClockTime(ann.startMs, timezone, false)}–${formatClockTime(ann.endMs, timezone, false)}) — click to select`;
                             return (
-                              <button
-                                key={ann.key}
-                                type="button"
-                                title={`${lane.label} · ${ann.label} (${formatClockTime(ann.startMs, timezone, false)}–${formatClockTime(ann.endMs, timezone, false)}) — click to select`}
-                                onClick={() => {
-                                  const nextStart = ann.startMs;
-                                  const nextEnd = Math.min(maxEndMs, Math.max(ann.endMs, nextStart + minSelectionMs));
-                                  setStartMs(nextStart);
-                                  setEndMs(nextEnd);
-                                  setPinnedPreview("start");
-                                  setValidationError("");
-                                  seekVideoToWallMs(nextStart);
-                                  zoomToSelection(nextStart, nextEnd);
-                                }}
-                                style={{ left: `${ann.leftPct}%`, width: `${ann.widthPct}%` }}
-                                className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center overflow-clip rounded-md border text-[10px] font-semibold whitespace-nowrap transition ${cls}`}
-                              >
-                                <span className="sticky left-0 max-w-full truncate px-1.5">{ann.label}</span>
-                              </button>
+                              <div key={ann.key} className="contents">
+                                <button
+                                  type="button"
+                                  aria-label={ariaLabel}
+                                  onPointerEnter={(e) => {
+                                    if (e.pointerType === "touch") return;
+                                    setHoveredPill({
+                                      kind: "player",
+                                      key: ann.key,
+                                      anchorX: computePillAnchorX(e.currentTarget),
+                                    });
+                                  }}
+                                  onPointerLeave={(e) => {
+                                    if (e.pointerType === "touch") return;
+                                    setHoveredPill((prev) =>
+                                      prev?.kind === "player" && prev.key === ann.key
+                                        ? null
+                                        : prev,
+                                    );
+                                  }}
+                                  onFocus={(e) => {
+                                    setHoveredPill({
+                                      kind: "player",
+                                      key: ann.key,
+                                      anchorX: computePillAnchorX(e.currentTarget),
+                                    });
+                                  }}
+                                  onBlur={() => {
+                                    setHoveredPill((prev) =>
+                                      prev?.kind === "player" && prev.key === ann.key
+                                        ? null
+                                        : prev,
+                                    );
+                                  }}
+                                  onClick={() => selectRange(ann.startMs, ann.endMs)}
+                                  style={pillStyle}
+                                  className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center rounded-md border text-[10px] font-semibold whitespace-nowrap transition-opacity ${padClass} ${
+                                    isPeeked
+                                      ? `z-20 overflow-hidden shadow-md shadow-black/60 ${color.barPeek}`
+                                      : `overflow-clip ${color.bar} ${color.barHover}`
+                                  } ${dimmed ? "opacity-25" : ""} ${
+                                    emphasized ? "brightness-115 ring-1 ring-white/80" : ""
+                                  } focus:outline-none focus-visible:ring-1 focus-visible:ring-white`}
+                                >
+                                  {showInside ? (
+                                    <span
+                                      className={
+                                        isPeeked
+                                          ? "whitespace-nowrap"
+                                          : "sticky left-0 max-w-full truncate"
+                                      }
+                                    >
+                                      {ann.shortLabel}
+                                    </span>
+                                  ) : null}
+                                </button>
+                                {!isPeeked &&
+                                placement &&
+                                (placement.mode === "outside-right" ||
+                                  placement.mode === "outside-left") ? (
+                                  <span
+                                    aria-hidden="true"
+                                    className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[10px] font-semibold leading-none transition-opacity ${color.spillText} ${
+                                      dimmed ? "opacity-25" : ""
+                                    }`}
+                                    style={
+                                      placement.mode === "outside-right"
+                                        ? {
+                                            left: `calc(${ann.leftPct + ann.widthPct}% + 4px)`,
+                                            maxWidth: `${placement.maxWidthPx}px`,
+                                          }
+                                        : {
+                                            right: `calc(${Math.max(0, 100 - ann.leftPct)}% + 4px)`,
+                                            maxWidth: `${placement.maxWidthPx}px`,
+                                          }
+                                    }
+                                  >
+                                    {ann.shortLabel}
+                                  </span>
+                                ) : null}
+                              </div>
                             );
                           })}
                         </div>
                         {hasSongs ? (
                           <div className="relative h-6 bg-bg/45">
-                            {lane.songs.map((song) => {
-                              const cls = song.isMe
-                                ? "border-sky-400/65 bg-sky-500/25 text-sky-100 hover:bg-sky-500/35"
-                                : "border-amber-400/45 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25";
-                              const tip = `${lane.label} · ${song.tooltip} (${formatClockTime(song.startMs, timezone, false)}–${formatClockTime(song.endMs, timezone, false)}) — click to select & fill title`;
+                            {lane.songs.map((song, idx) => {
+                              const placement = sPlacements[idx];
+                              const isHovered =
+                                hoveredPill?.kind === "song" && hoveredPill.key === song.key;
+                              const isPeeked =
+                                isHovered && Boolean(placement) && placement.mode !== "inside";
+                              const dimmed =
+                                Boolean(activePlayerKey) &&
+                                activePlayerKey !== song.playerColorKey;
+                              const cls = isPeeked
+                                ? song.isMe
+                                  ? "border-sky-400 bg-[#10263a] text-sky-50"
+                                  : "border-amber-400 bg-[#2a1f0e] text-amber-50"
+                                : song.isMe
+                                  ? "border-sky-400/65 bg-sky-500/25 text-sky-100 hover:bg-sky-500/35"
+                                  : "border-amber-400/45 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25";
+                              const padClass = isPeeked
+                                ? "px-1.5"
+                                : placement?.mode === "inside-tight"
+                                  ? "px-0.5"
+                                  : placement?.mode === "inside"
+                                    ? "px-1.5"
+                                    : "px-0";
+                              const showInside =
+                                isPeeked ||
+                                placement?.mode === "inside" ||
+                                placement?.mode === "inside-tight";
+                              const pillStyle =
+                                isPeeked && placement
+                                  ? placement.peekAnchor === "right"
+                                    ? {
+                                        right: `${Math.max(0, 100 - (song.leftPct + song.widthPct))}%`,
+                                        left: "auto",
+                                        width: "auto",
+                                        minWidth: `${song.widthPct}%`,
+                                        maxWidth: "200px",
+                                      }
+                                    : {
+                                        left: `${song.leftPct}%`,
+                                        width: "auto",
+                                        minWidth: `${song.widthPct}%`,
+                                        maxWidth: "200px",
+                                      }
+                                  : { left: `${song.leftPct}%`, width: `${song.widthPct}%` };
+                              const ariaLabel = `${lane.label} · ${song.tooltip} (${formatClockTime(song.startMs, timezone, false)}–${formatClockTime(song.endMs, timezone, false)}) — click to select & fill title`;
                               return (
-                                <button
-                                  key={song.key}
-                                  type="button"
-                                  title={tip}
-                                  onClick={() => selectSong(song)}
-                                  style={{ left: `${song.leftPct}%`, width: `${song.widthPct}%` }}
-                                  className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center overflow-clip rounded-md border text-[10px] font-medium whitespace-nowrap transition ${cls}`}
-                                >
-                                  <span className="sticky left-0 max-w-full truncate px-1.5">{song.pillLabel}</span>
-                                </button>
+                                <div key={song.key} className="contents">
+                                  <button
+                                    type="button"
+                                    aria-label={ariaLabel}
+                                    onPointerEnter={(e) => {
+                                      if (e.pointerType === "touch") return;
+                                      setHoveredPill({
+                                        kind: "song",
+                                        key: song.key,
+                                        anchorX: computePillAnchorX(e.currentTarget),
+                                      });
+                                    }}
+                                    onPointerLeave={(e) => {
+                                      if (e.pointerType === "touch") return;
+                                      setHoveredPill((prev) =>
+                                        prev?.kind === "song" && prev.key === song.key
+                                          ? null
+                                          : prev,
+                                      );
+                                    }}
+                                    onFocus={(e) => {
+                                      setHoveredPill({
+                                        kind: "song",
+                                        key: song.key,
+                                        anchorX: computePillAnchorX(e.currentTarget),
+                                      });
+                                    }}
+                                    onBlur={() => {
+                                      setHoveredPill((prev) =>
+                                        prev?.kind === "song" && prev.key === song.key
+                                          ? null
+                                          : prev,
+                                      );
+                                    }}
+                                    onClick={() => selectSong(song)}
+                                    style={pillStyle}
+                                    className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center rounded-md border text-[10px] font-medium whitespace-nowrap transition-opacity ${padClass} ${
+                                      isPeeked
+                                        ? "z-20 overflow-hidden shadow-md shadow-black/60"
+                                        : "overflow-clip"
+                                    } ${cls} ${dimmed ? "opacity-25" : ""} focus:outline-none focus-visible:ring-1 focus-visible:ring-white`}
+                                  >
+                                    {showInside ? (
+                                      <span
+                                        className={
+                                          isPeeked
+                                            ? "whitespace-nowrap"
+                                            : "sticky left-0 max-w-full truncate"
+                                        }
+                                      >
+                                        {song.pillLabel}
+                                      </span>
+                                    ) : null}
+                                  </button>
+                                  {!isPeeked &&
+                                  placement &&
+                                  (placement.mode === "outside-right" ||
+                                    placement.mode === "outside-left") ? (
+                                    <span
+                                      aria-hidden="true"
+                                      className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[10px] font-medium leading-none transition-opacity ${
+                                        song.isMe ? "text-sky-200" : "text-amber-200"
+                                      } ${dimmed ? "opacity-25" : ""}`}
+                                      style={
+                                        placement.mode === "outside-right"
+                                          ? {
+                                              left: `calc(${song.leftPct + song.widthPct}% + 4px)`,
+                                              maxWidth: `${placement.maxWidthPx}px`,
+                                            }
+                                          : {
+                                              right: `calc(${Math.max(0, 100 - song.leftPct)}% + 4px)`,
+                                              maxWidth: `${placement.maxWidthPx}px`,
+                                            }
+                                      }
+                                    >
+                                      {song.pillLabel}
+                                    </span>
+                                  ) : null}
+                                </div>
                               );
                             })}
                           </div>
@@ -1931,6 +2487,7 @@ export function DvrTimeline({
                 </div>
               </div>
             </div>
+            </div>
 
             {!waveformData.hasAny ? (
               <p className="text-[11px] text-subtle">
@@ -1938,6 +2495,91 @@ export function DvrTimeline({
               </p>
             ) : null}
           </div>
+
+          {sessionsInTimeline.length > 0 ? (
+            <details className="rounded-xl border border-border bg-bg/50">
+              <summary className="flex min-h-11 cursor-pointer items-center justify-between px-3.5 text-xs font-semibold text-muted transition hover:text-ink">
+                <span>
+                  {sessionsOnlyMine
+                    ? `Sessions in timeline (${visibleSessions.length} of ${sessionsInTimeline.length})`
+                    : `Sessions in timeline (${sessionsInTimeline.length})`}
+                </span>
+              </summary>
+              {(mySets.length > 0 || sessionsOnlyMine) && sessionsInTimeline.length > 1 ? (
+                <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 bg-surface/60 p-2.5">
+                  <button
+                    type="button"
+                    aria-pressed={sessionsOnlyMine}
+                    onClick={() => setSessionsOnlyMine((prev) => !prev)}
+                    className={`min-h-11 rounded-lg border px-2.5 text-xs font-medium transition sm:min-h-8 ${
+                      sessionsOnlyMine
+                        ? "border-sky-400/65 bg-sky-500/20 text-sky-100"
+                        : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
+                    }`}
+                  >
+                    Mine
+                  </button>
+                </div>
+              ) : null}
+              <div className="max-h-64 divide-y divide-border/60 overflow-y-auto border-t border-border/60">
+                {visibleSessions.length === 0 ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3 text-xs text-muted">
+                    <span>No sessions match your filter.</span>
+                    <button
+                      type="button"
+                      onClick={() => setSessionsOnlyMine(false)}
+                      className="min-h-11 rounded-lg border border-border-strong bg-elevated px-3 text-xs font-semibold text-ink transition hover:bg-border sm:min-h-8"
+                    >
+                      Show all
+                    </button>
+                  </div>
+                ) : (
+                  visibleSessions.map((session) => {
+                    const color = getPlayerColor({
+                      label: session.label,
+                      mapped: session.mapped,
+                      isMe: session.isMe,
+                      basicMode: session.basicMode,
+                    });
+                    const dur = formatSpanDuration((session.endMs - session.startMs) / 1000);
+                    return (
+                      <button
+                        key={`sess-${session.key}`}
+                        type="button"
+                        onClick={() => selectRange(session.startMs, session.endMs)}
+                        className="flex min-h-11 w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition hover:bg-elevated/80 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+                      >
+                        <span className="flex min-w-0 flex-1 items-center gap-2">
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${color.dot}`}
+                            aria-hidden="true"
+                          />
+                          <span className="shrink-0 font-mono text-[10px] font-semibold text-subtle">
+                            {session.laneLabel}
+                          </span>
+                          <span
+                            className={`truncate ${session.isMe ? "font-semibold text-sky-200" : "font-medium text-ink"}`}
+                          >
+                            {session.label}
+                          </span>
+                          {session.songCount > 0 ? (
+                            <span className="shrink-0 text-[11px] text-subtle">
+                              {session.songCount === 1 ? "1 song" : `${session.songCount} songs`}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="shrink-0 font-mono text-[11px] text-subtle">
+                          {formatClockTime(session.startMs, timezone, false)}–
+                          {formatClockTime(session.endMs, timezone, false)}
+                          {dur ? ` · ${dur}` : ""}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </details>
+          ) : null}
 
           {songsInTimeline.length > 0 ? (
             <details className="rounded-xl border border-border bg-bg/50">

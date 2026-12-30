@@ -60,6 +60,7 @@ export function cabActivityStatus(cab: CabView): Chip {
 
 export interface CollapsibleCardProps {
   title: string;
+  headerMeta?: ReactNode;
   headerBottom?: ReactNode;
   chips?: Chip[];
   /** Red, for things that are hard to undo. */
@@ -72,6 +73,7 @@ export interface CollapsibleCardProps {
 
 export function CollapsibleCard({
   title,
+  headerMeta,
   headerBottom,
   chips = [],
   danger = false,
@@ -117,8 +119,9 @@ export function CollapsibleCard({
             >
               {title}
             </span>
-            {chips.length > 0 ? (
-              <span className="flex flex-wrap gap-1.5 sm:justify-end">
+            {headerMeta || chips.length > 0 ? (
+              <span className="flex flex-wrap items-center gap-1.5 sm:justify-end">
+                {headerMeta}
                 {chips.map((chip) => (
                   <StatusChip key={chip.label} {...chip} />
                 ))}

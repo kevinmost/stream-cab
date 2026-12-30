@@ -2,9 +2,12 @@ import { describe, expect, it } from "vitest";
 import type { PlayTimeline } from "../types";
 import {
   buildPlayTimelineTicks,
+  formatPlaySpanDuration,
   formatPlaySpanTooltip,
+  getActiveOnPadPlayers,
   isCabRecentlyActive,
   layoutPlayTimelineSpans,
+  summarizePlayTimelinePlayers,
 } from "./playTimelineMath";
 
 const BASE = Date.parse("2026-12-29T12:00:00Z");
@@ -104,5 +107,106 @@ describe("playTimelineMath", () => {
         "UTC",
       ),
     ).toMatch(/^Basic Mode · 11:30/);
+    expect(formatPlaySpanDuration(isoAt(-30), isoAt(-10))).toBe("20m");
+  });
+
+  it("sorts unsorted spans ascending per lane", () => {
+    const layout = layoutPlayTimelineSpans({
+      window_start: isoAt(-60),
+      window_end: isoAt(0),
+      anonymized: false,
+      spans: [
+        { side: 1, start_time: isoAt(-15), end_time: isoAt(-5), label: "Late" },
+        { side: 1, start_time: isoAt(-50), end_time: isoAt(-30), label: "Early" },
+        { side: 2, start_time: isoAt(-10), end_time: isoAt(-2), label: "P2Late" },
+        { side: 2, start_time: isoAt(-40), end_time: isoAt(-25), label: "P2Early" },
+      ],
+    });
+    expect(layout.lanes[1].map((s) => s.span.label)).toEqual(["Early", "Late"]);
+    expect(layout.lanes[2].map((s) => s.span.label)).toEqual(["P2Early", "P2Late"]);
+  });
+
+  it("detects active on-pad players, hides when anonymized, and collapses dual Basic Mode", () => {
+    expect(getActiveOnPadPlayers(undefined)).toEqual([]);
+    expect(
+      getActiveOnPadPlayers({
+        window_start: isoAt(-60),
+        window_end: isoAt(0),
+        anonymized: true,
+        spans: [{ side: 1, start_time: isoAt(-5), end_time: isoAt(-0.5), label: "sasha" }],
+      }),
+    ).toEqual([]);
+    expect(
+      getActiveOnPadPlayers({
+        window_start: isoAt(-60),
+        window_end: isoAt(0),
+        anonymized: false,
+        spans: [{ side: 1, start_time: isoAt(-30), end_time: isoAt(-10), label: "sasha" }],
+      }),
+    ).toEqual([]);
+    expect(
+      getActiveOnPadPlayers({
+        window_start: isoAt(-60),
+        window_end: isoAt(0),
+        anonymized: false,
+        spans: [
+          { side: 1, start_time: isoAt(-5), end_time: isoAt(-0.5), basic_mode: true },
+          { side: 2, start_time: isoAt(-5), end_time: isoAt(-0.5), basic_mode: true },
+        ],
+      }),
+    ).toEqual([
+      {
+        side: 1,
+        label: "Basic Mode",
+        shortLabel: "Basic Mode",
+        basicMode: true,
+        isMe: false,
+        mapped: false,
+      },
+    ]);
+    expect(
+      getActiveOnPadPlayers({
+        window_start: isoAt(-60),
+        window_end: isoAt(0),
+        anonymized: false,
+        spans: [
+          { side: 1, start_time: isoAt(-10), end_time: isoAt(-0.5), label: "HUANTIAN#3578" },
+          { side: 2, start_time: isoAt(-10), end_time: isoAt(-0.5), label: "sasha", mapped: true },
+        ],
+      }).map((p) => p.shortLabel),
+    ).toEqual(["HUANTIAN", "sasha"]);
+    // Same player on both sides dedupes cleanly.
+    expect(
+      getActiveOnPadPlayers({
+        window_start: isoAt(-60),
+        window_end: isoAt(0),
+        anonymized: false,
+        spans: [
+          { side: 1, start_time: isoAt(-5), end_time: isoAt(-0.5), label: "sasha", mapped: true },
+          { side: 2, start_time: isoAt(-5), end_time: isoAt(-0.5), label: "SASHA", mapped: true },
+        ],
+      }),
+    ).toHaveLength(1);
+  });
+
+  it("summarizes players with isMe first, Basic Mode last, and empty when anonymized", () => {
+    const tl: PlayTimeline = {
+      window_start: isoAt(-60),
+      window_end: isoAt(0),
+      anonymized: false,
+      spans: [
+        { side: 1, start_time: isoAt(-50), end_time: isoAt(-40), label: "Basic Mode", basic_mode: true },
+        { side: 1, start_time: isoAt(-35), end_time: isoAt(-20), label: "kmost", is_me: true, mapped: true },
+        { side: 2, start_time: isoAt(-15), end_time: isoAt(-5), label: "sasha", mapped: true },
+        { side: 1, start_time: isoAt(-25), end_time: isoAt(-18), label: "sasha", mapped: true },
+        { side: 2, start_time: isoAt(-30), end_time: isoAt(-10), label: "DRAGON#6075" },
+      ],
+    };
+    const layout = layoutPlayTimelineSpans(tl);
+    expect(summarizePlayTimelinePlayers(layout, true)).toEqual([]);
+    const summary = summarizePlayTimelinePlayers(layout, false);
+    expect(summary.map((p) => p.shortLabel)).toEqual(["kmost", "sasha", "DRAGON", "Basic Mode"]);
+    expect(summary[1].count).toBe(2);
+    expect(summary[1].latestEndMs).toBe(BASE - 5 * 60_000);
   });
 });

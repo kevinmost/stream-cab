@@ -2,6 +2,7 @@ import type Hls from "hls.js";
 import type { MediaFragment } from "hls.js";
 import type { CSSProperties } from "react";
 import type { DVRChunkItem, HLSGenerationItem } from "../types";
+import { formatShortPlayerLabel, playerColorKey } from "./timelinePlayerStyle";
 
 export interface ParsedChunk {
   chunk: DVRChunkItem;
@@ -384,4 +385,167 @@ export function wallClockToVideoTime(
   }
 
   return wallClockToMediaSec(wallMs, gens);
+}
+
+export interface DvrLanePlayerLike {
+  key: string;
+  startMs: number;
+  endMs: number;
+  label: string;
+  shortLabel: string;
+  isMe: boolean;
+  anyMapped: boolean;
+  basicMode: boolean;
+  colorKey: string;
+}
+
+export interface DvrLaneSongLike {
+  startMs: number;
+  endMs: number;
+  title: string;
+  pillLabel: string;
+  playerLabel: string;
+  chart: string;
+}
+
+export interface DvrLaneLike {
+  side: 1 | 2;
+  label: "P1" | "P2";
+  players: DvrLanePlayerLike[];
+  songs: DvrLaneSongLike[];
+}
+
+export interface ActiveSideContext {
+  player?: DvrLanePlayerLike;
+  song?: DvrLaneSongLike;
+}
+
+export interface ActiveTimelineContext {
+  p1?: ActiveSideContext;
+  p2?: ActiveSideContext;
+  basicModeBoth: boolean;
+}
+
+export function findActiveTimelineContext(
+  tsMs: number,
+  lanes: ReadonlyArray<DvrLaneLike>,
+): ActiveTimelineContext {
+  if (!Number.isFinite(tsMs)) return { basicModeBoth: false };
+  const findForSide = (side: 1 | 2): ActiveSideContext | undefined => {
+    const lane = lanes.find((l) => l.side === side);
+    if (!lane) return undefined;
+    const player = lane.players.find((p) => tsMs >= p.startMs && tsMs <= p.endMs);
+    const song = lane.songs.find((s) => tsMs >= s.startMs && tsMs <= s.endMs);
+    if (!player && !song) return undefined;
+    return { player, song };
+  };
+  const p1 = findForSide(1);
+  const p2 = findForSide(2);
+  const basicModeBoth = Boolean(
+    p1?.player?.basicMode && p2?.player?.basicMode && !p1.song && !p2.song,
+  );
+  return { p1, p2, basicModeBoth };
+}
+
+export interface DvrSessionEntry {
+  key: string;
+  side: 1 | 2;
+  laneLabel: "P1" | "P2";
+  startMs: number;
+  endMs: number;
+  label: string;
+  shortLabel: string;
+  isMe: boolean;
+  mapped: boolean;
+  basicMode: boolean;
+  colorKey: string;
+  songCount: number;
+}
+
+export function buildDvrSessionList(lanes: ReadonlyArray<DvrLaneLike>): DvrSessionEntry[] {
+  const out: DvrSessionEntry[] = [];
+  for (const lane of lanes) {
+    for (const p of lane.players) {
+      let songCount = 0;
+      for (const s of lane.songs) {
+        const mid = (s.startMs + s.endMs) / 2;
+        if (mid >= p.startMs - 5_000 && mid <= p.endMs + 5_000) {
+          songCount += 1;
+        }
+      }
+      out.push({
+        key: p.key,
+        side: lane.side,
+        laneLabel: lane.label,
+        startMs: p.startMs,
+        endMs: p.endMs,
+        label: p.label,
+        shortLabel: p.shortLabel,
+        isMe: p.isMe,
+        mapped: p.anyMapped,
+        basicMode: p.basicMode,
+        colorKey: p.colorKey,
+        songCount,
+      });
+    }
+  }
+  out.sort((a, b) => b.startMs - a.startMs || a.side - b.side);
+  return out;
+}
+
+export interface DvrPlayerSummary {
+  key: string;
+  label: string;
+  shortLabel: string;
+  isMe: boolean;
+  mapped: boolean;
+  basicMode: boolean;
+  sets: Array<{ key: string; side: 1 | 2; startMs: number; endMs: number }>;
+}
+
+export function summarizeDvrPlayers(lanes: ReadonlyArray<DvrLaneLike>): DvrPlayerSummary[] {
+  const map = new Map<string, DvrPlayerSummary>();
+  for (const lane of lanes) {
+    for (const p of lane.players) {
+      const key =
+        p.colorKey ||
+        playerColorKey({ label: p.label, isMe: p.isMe, basicMode: p.basicMode });
+      const existing = map.get(key);
+      if (!existing) {
+        map.set(key, {
+          key,
+          label: p.label,
+          shortLabel: p.shortLabel || formatShortPlayerLabel(p.label) || p.label,
+          isMe: p.isMe,
+          mapped: p.anyMapped,
+          basicMode: p.basicMode,
+          sets: [{ key: p.key, side: lane.side, startMs: p.startMs, endMs: p.endMs }],
+        });
+      } else {
+        existing.mapped = existing.mapped || p.anyMapped;
+        existing.sets.push({ key: p.key, side: lane.side, startMs: p.startMs, endMs: p.endMs });
+      }
+    }
+  }
+
+  const out = Array.from(map.values());
+  for (const entry of out) {
+    entry.sets.sort((a, b) => b.endMs - a.endMs || b.startMs - a.startMs);
+    const latest = entry.sets[0];
+    if (latest) {
+      const lane = lanes.find((l) => l.side === latest.side);
+      const latestPill = lane?.players.find((p) => p.key === latest.key);
+      if (latestPill) {
+        entry.label = latestPill.label;
+        entry.shortLabel = latestPill.shortLabel || formatShortPlayerLabel(latestPill.label) || latestPill.label;
+      }
+    }
+  }
+
+  out.sort((a, b) => {
+    if (a.isMe !== b.isMe) return a.isMe ? -1 : 1;
+    if (a.basicMode !== b.basicMode) return a.basicMode ? 1 : -1;
+    return (b.sets[0]?.endMs ?? 0) - (a.sets[0]?.endMs ?? 0);
+  });
+  return out;
 }

@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { DVRChunkItem, HLSGenerationItem } from "../types";
-import { clamp, parseHLSGenerations, spriteStyle, wallClockToVideoTime } from "./dvrTimelineMath";
+import {
+  type DvrLaneLike,
+  buildDvrSessionList,
+  clamp,
+  findActiveTimelineContext,
+  parseHLSGenerations,
+  spriteStyle,
+  summarizeDvrPlayers,
+  wallClockToVideoTime,
+} from "./dvrTimelineMath";
 
 describe("dvrTimelineMath", () => {
   it("clamp bounds values within [min, max]", () => {
@@ -46,5 +55,126 @@ describe("dvrTimelineMath", () => {
       backgroundRepeat: "no-repeat",
     });
     expect(spriteStyle(Date.parse("2026-06-01T12:00:00Z"), [])).toBeNull();
+  });
+
+  it("finds active timeline context, builds session list with song counts, and summarizes players", () => {
+    const t = (min: number) => Date.parse("2026-12-29T18:00:00Z") + min * 60_000;
+    const lanes: DvrLaneLike[] = [
+      {
+        side: 1,
+        label: "P1",
+        players: [
+          {
+            key: "p1-basic",
+            startMs: t(0),
+            endMs: t(10),
+            label: "Basic Mode",
+            shortLabel: "Basic Mode",
+            isMe: false,
+            anyMapped: false,
+            basicMode: true,
+            colorKey: "__basic__",
+          },
+          {
+            key: "p1-me",
+            startMs: t(15),
+            endMs: t(30),
+            label: "kmost",
+            shortLabel: "kmost",
+            isMe: true,
+            anyMapped: true,
+            basicMode: false,
+            colorKey: "__me__",
+          },
+        ],
+        songs: [
+          {
+            startMs: t(17),
+            endMs: t(19),
+            title: "Full Moon",
+            pillLabel: "Full Moon S16 950k AAA",
+            playerLabel: "kmost",
+            chart: "S16",
+          },
+          {
+            startMs: t(21),
+            endMs: t(23),
+            title: "Gargoyle",
+            pillLabel: "Gargoyle S21 940k AA+",
+            playerLabel: "kmost",
+            chart: "S21",
+          },
+        ],
+      },
+      {
+        side: 2,
+        label: "P2",
+        players: [
+          {
+            key: "p2-basic",
+            startMs: t(0),
+            endMs: t(10),
+            label: "Basic Mode",
+            shortLabel: "Basic Mode",
+            isMe: false,
+            anyMapped: false,
+            basicMode: true,
+            colorKey: "__basic__",
+          },
+          {
+            key: "p2-sasha",
+            startMs: t(20),
+            endMs: t(40),
+            label: "sasha",
+            shortLabel: "sasha",
+            isMe: false,
+            anyMapped: true,
+            basicMode: false,
+            colorKey: "sasha",
+          },
+          {
+            key: "p2-dragon",
+            startMs: t(42),
+            endMs: t(50),
+            label: "DRAGON#6075",
+            shortLabel: "DRAGON",
+            isMe: false,
+            anyMapped: false,
+            basicMode: false,
+            colorKey: "dragon#6075",
+          },
+        ],
+        songs: [],
+      },
+    ];
+
+    // Basic Mode on both sides collapses.
+    const basicCtx = findActiveTimelineContext(t(5), lanes);
+    expect(basicCtx.basicModeBoth).toBe(true);
+
+    // Active song & both players at t(22).
+    const activeCtx = findActiveTimelineContext(t(22), lanes);
+    expect(activeCtx.basicModeBoth).toBe(false);
+    expect(activeCtx.p1?.player?.shortLabel).toBe("kmost");
+    expect(activeCtx.p1?.song?.title).toBe("Gargoyle");
+    expect(activeCtx.p2?.player?.shortLabel).toBe("sasha");
+    expect(activeCtx.p2?.song).toBeUndefined();
+
+    // Sessions sorted newest-first with songCount per lane.
+    const sessions = buildDvrSessionList(lanes);
+    expect(sessions.map((s) => s.key)).toEqual([
+      "p2-dragon",
+      "p2-sasha",
+      "p1-me",
+      "p1-basic",
+      "p2-basic",
+    ]);
+    expect(sessions.find((s) => s.key === "p1-me")?.songCount).toBe(2);
+    expect(sessions.find((s) => s.key === "p2-sasha")?.songCount).toBe(0);
+
+    // Players sorted: isMe first, others by latest endMs desc, Basic Mode last.
+    const players = summarizeDvrPlayers(lanes);
+    expect(players.map((p) => p.shortLabel)).toEqual(["kmost", "DRAGON", "sasha", "Basic Mode"]);
+    expect(players[3].sets).toHaveLength(2);
   });
 });

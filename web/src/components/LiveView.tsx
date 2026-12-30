@@ -13,6 +13,8 @@ import type {
 import { cabActivityStatus, cabStatus, CollapsibleCard, StatusChip } from "./CollapsibleCard";
 import { useConfirmDialog } from "./ConfirmDialog";
 import { PlayTimelineBar } from "./PlayTimelineBar";
+import { getActiveOnPadPlayers } from "./playTimelineMath";
+import { getPlayerColor } from "./timelinePlayerStyle";
 
 const LazyDvrTimeline = lazy(() =>
   import("./DvrTimeline").then((m) => ({ default: m.DvrTimeline })),
@@ -48,6 +50,47 @@ export function LiveView({ cabs, liveViewLevel, ...rest }: LiveViewProps) {
         const showBar =
           Boolean(cab.play_timeline) &&
           (cab.online || (cab.play_timeline?.spans.length ?? 0) > 0);
+        const activeOnPad = cab.online ? getActiveOnPadPlayers(cab.play_timeline) : [];
+        const hasMeOnPad = activeOnPad.some((p) => p.isMe);
+        const onPadPill =
+          activeOnPad.length > 0 ? (
+            <span
+              className={`inline-flex max-w-[220px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
+                hasMeOnPad
+                  ? "border-sky-400/45 bg-sky-500/15 text-sky-100"
+                  : "border-emerald-400/35 bg-emerald-500/12 text-emerald-100"
+              }`}
+              title={`On pad: ${activeOnPad.map((p) => p.label).join(" · ")}`}
+            >
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full animate-pulse-dot ${
+                  hasMeOnPad ? "bg-sky-400" : "bg-ok"
+                }`}
+                aria-hidden="true"
+              />
+              <span className="truncate">
+                <span className="text-muted">On pad: </span>
+                {activeOnPad.map((p, idx) => {
+                  const color = getPlayerColor({
+                    label: p.label,
+                    mapped: p.mapped,
+                    isMe: p.isMe,
+                    basicMode: p.basicMode,
+                  });
+                  return (
+                    <span key={`${p.side}-${p.label}`} className="inline-flex items-center gap-1">
+                      {idx > 0 ? <span className="mx-0.5 text-subtle">·</span> : null}
+                      <span
+                        className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${color.dot}`}
+                        aria-hidden="true"
+                      />
+                      <span>{p.shortLabel}</span>
+                    </span>
+                  );
+                })}
+              </span>
+            </span>
+          ) : null;
         const bar =
           showBar && cab.play_timeline ? (
             <PlayTimelineBar
@@ -68,8 +111,8 @@ export function LiveView({ cabs, liveViewLevel, ...rest }: LiveViewProps) {
                 <h3 className="max-w-full shrink-0 truncate text-base font-semibold text-ink">
                   {cab.name}
                 </h3>
-                <div className="flex flex-wrap gap-1.5 justify-end">
-                  <StatusChip {...cabActivityStatus(cab)} />
+                <div className="flex flex-wrap items-center gap-1.5 justify-end">
+                  {onPadPill ?? <StatusChip {...cabActivityStatus(cab)} />}
                 </div>
               </div>
               {bar ? <div className="mt-2 min-w-0">{bar}</div> : null}
@@ -81,6 +124,7 @@ export function LiveView({ cabs, liveViewLevel, ...rest }: LiveViewProps) {
           <CollapsibleCard
             key={cab.id}
             title={cab.name}
+            headerMeta={onPadPill}
             headerBottom={bar}
             chips={[cabStatus(cab)]}
             open={openCabID === cab.id}
