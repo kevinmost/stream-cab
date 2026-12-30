@@ -133,15 +133,15 @@ describe("dvrTimelineMath", () => {
             colorKey: "sasha",
           },
           {
-            key: "p2-dragon",
+            key: "p2-walnut",
             startMs: t(42),
             endMs: t(50),
-            label: "DRAGON#6075",
-            shortLabel: "DRAGON",
+            label: "WALNUT#1234",
+            shortLabel: "WALNUT",
             isMe: false,
             anyMapped: false,
             basicMode: false,
-            colorKey: "dragon#6075",
+            colorKey: "walnut#1234",
           },
         ],
         songs: [],
@@ -163,7 +163,7 @@ describe("dvrTimelineMath", () => {
     // Sessions sorted newest-first with songCount per lane.
     const sessions = buildDvrSessionList(lanes);
     expect(sessions.map((s) => s.key)).toEqual([
-      "p2-dragon",
+      "p2-walnut",
       "p2-sasha",
       "p1-me",
       "p1-basic",
@@ -174,7 +174,7 @@ describe("dvrTimelineMath", () => {
 
     // Players sorted: isMe first, others by latest endMs desc, Basic Mode last.
     const players = summarizeDvrPlayers(lanes);
-    expect(players.map((p) => p.shortLabel)).toEqual(["kmost", "DRAGON", "sasha", "Basic Mode"]);
+    expect(players.map((p) => p.shortLabel)).toEqual(["kmost", "WALNUT", "sasha", "Basic Mode"]);
     expect(players[3].sets).toHaveLength(2);
   });
 });

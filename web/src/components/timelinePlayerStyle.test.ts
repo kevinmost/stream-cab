@@ -8,8 +8,8 @@ import {
 
 describe("timelinePlayerStyle", () => {
   it("strips #digits from player labels and preserves multi-player separators", () => {
-    expect(formatShortPlayerLabel("HUANTIAN#3578")).toBe("HUANTIAN");
-    expect(formatShortPlayerLabel("DRAGON#6075 · sasha")).toBe("DRAGON · sasha");
+    expect(formatShortPlayerLabel("STARFISH#1234")).toBe("STARFISH");
+    expect(formatShortPlayerLabel("WALNUT#1234 · sasha")).toBe("WALNUT · sasha");
     expect(formatShortPlayerLabel("Basic Mode")).toBe("Basic Mode");
     expect(formatShortPlayerLabel("  kmost  ")).toBe("kmost");
     expect(formatShortPlayerLabel("")).toBe("");
@@ -52,7 +52,7 @@ describe("timelinePlayerStyle", () => {
 
     // Cramped bar on the left spills right into open gap.
     const spillRight = computeLaneLabelPlacements(
-      [{ leftPct: 5, widthPct: 1, displayLabel: "HUANTIAN" }],
+      [{ leftPct: 5, widthPct: 1, displayLabel: "STARFISH" }],
       1000,
     );
     expect(spillRight[0].mode).toBe("outside-right");
@@ -60,7 +60,7 @@ describe("timelinePlayerStyle", () => {
 
     // Cramped bar near right edge ("Now") spills left and anchors peek right.
     const spillLeft = computeLaneLabelPlacements(
-      [{ leftPct: 96, widthPct: 1, displayLabel: "HUANTIAN" }],
+      [{ leftPct: 96, widthPct: 1, displayLabel: "STARFISH" }],
       1000,
     );
     expect(spillLeft[0].mode).toBe("outside-left");
@@ -69,8 +69,8 @@ describe("timelinePlayerStyle", () => {
     // Two cramped neighbors sharing a gap split it without exceeding raw gap width.
     const shared = computeLaneLabelPlacements(
       [
-        { leftPct: 10, widthPct: 1, displayLabel: "DRAGON" },
-        { leftPct: 20, widthPct: 1, displayLabel: "HUANTIAN" },
+        { leftPct: 10, widthPct: 1, displayLabel: "WALNUT" },
+        { leftPct: 20, widthPct: 1, displayLabel: "STARFISH" },
       ],
       1000,
     );
@@ -81,8 +81,8 @@ describe("timelinePlayerStyle", () => {
     // Right neighbor boxed in on its right forces shared gap split.
     const boxedRight = computeLaneLabelPlacements(
       [
-        { leftPct: 10, widthPct: 1, displayLabel: "DRAGON" },
-        { leftPct: 22, widthPct: 1, displayLabel: "HUANTIAN" },
+        { leftPct: 10, widthPct: 1, displayLabel: "WALNUT" },
+        { leftPct: 22, widthPct: 1, displayLabel: "STARFISH" },
         { leftPct: 23.2, widthPct: 20, displayLabel: "sasha" },
       ],
       1000,
