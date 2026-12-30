@@ -1938,7 +1938,10 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 		profiles, _ = s.store.ListArcadeProfiles(r.Context(), authRes.arcade.Slug)
 	}
 	annotations := resolveTimelineAnnotationsWithProfiles(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations)
-	songs := resolveTimelineSongsWithProfiles(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Songs)
+	if strings.TrimSpace(authRes.cab.GameType) != "" {
+		annotations = append(annotations, anonymousSets(tl.Annotations, tl.Songs)...)
+	}
+	songs := resolveTimelineSongsWithProfiles(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations, tl.Songs)
 
 	cv := toCabView(authRes.cab, now)
 	cvForETag := cv
@@ -2079,6 +2082,11 @@ func buildPlayTimeline(
 				spans = append(spans, playTimelineSpanView{Side: 2, StartTime: start, EndTime: end})
 			}
 		}
+		for _, set := range anonymousSets(tl.Annotations, tl.Songs) {
+			if start, end, ok := clampSpan(set.StartTime, set.EndTime); ok {
+				spans = append(spans, playTimelineSpanView{Side: set.Side, StartTime: start, EndTime: end})
+			}
+		}
 		sortSpans(spans)
 		merged := make([]playTimelineSpanView, 0, len(spans))
 		for _, sp := range spans {
@@ -2099,6 +2107,7 @@ func buildPlayTimeline(
 	}
 
 	resolved := resolveTimelineAnnotationsWithProfiles(profiles, cab.GameType, viewerSub, tl.Annotations)
+	resolved = append(resolved, anonymousSets(tl.Annotations, tl.Songs)...)
 	for _, ann := range resolved {
 		start, end, ok := clampSpan(ann.StartTime, ann.EndTime)
 		if !ok {
@@ -2210,19 +2219,20 @@ func resolveTimelineAnnotationsWithProfiles(profiles []cloudstore.ArcadeProfile,
 	return out
 }
 
-func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlug, gameType, viewerSub string, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
+func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlug, gameType, viewerSub string, annotations []cloudstore.DVRAnnotation, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
 	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
 		return []dvrSongView{}
 	}
 	profiles, _ := store.ListArcadeProfiles(ctx, arcadeSlug)
-	return resolveTimelineSongsWithProfiles(profiles, gameType, viewerSub, raw)
+	return resolveTimelineSongsWithProfiles(profiles, gameType, viewerSub, annotations, raw)
 }
 
-func resolveTimelineSongsWithProfiles(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
+func resolveTimelineSongsWithProfiles(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, annotations []cloudstore.DVRAnnotation, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
 	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
 		return []dvrSongView{}
 	}
 	out := make([]dvrSongView, 0, len(raw))
+	anonymous := anonymousSets(annotations, raw)
 	for _, song := range raw {
 		players := make([]dvrSongPlayerView, 0, len(song.Players))
 		for _, sp := range song.Players {
@@ -2251,7 +2261,9 @@ func resolveTimelineSongsWithProfiles(profiles []cloudstore.ArcadeProfile, gameT
 					}
 				}
 			}
-			if pv.Label == "" && sp.Side > 0 {
+			if pv.Label == "" && inAnonymousSet(anonymous, sp.Side, song) {
+				pv.Label = anonymousPlayerLabel
+			} else if pv.Label == "" && sp.Side > 0 {
 				pv.Label = fmt.Sprintf("P%d", sp.Side)
 			}
 			players = append(players, pv)

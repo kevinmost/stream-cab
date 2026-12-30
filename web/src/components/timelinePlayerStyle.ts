@@ -16,6 +16,12 @@ export interface PlayerColorOptions {
   anonymized?: boolean;
 }
 
+/**
+ * The server's label for someone who plays without a game account, such as an AMPass. Keep it in
+ * sync with anonymousPlayerLabel in internal/cloudserver/anonymous.go.
+ */
+export const ANONYMOUS_PLAYER = "Anonymous player";
+
 const ANON_STYLE: PlayerColorStyle = {
   bar: "border-emerald-400/45 bg-emerald-500/35 text-emerald-100",
   barHover: "hover:brightness-115",
@@ -26,7 +32,8 @@ const ANON_STYLE: PlayerColorStyle = {
   chipIdle: "border-emerald-400/35 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20",
 };
 
-const BASIC_STYLE: PlayerColorStyle = {
+/** For Basic Mode and players without a tag, who could be anyone. */
+const NEUTRAL_STYLE: PlayerColorStyle = {
   bar: "border-border-strong/75 bg-elevated/85 text-muted",
   barHover: "hover:bg-elevated hover:text-ink",
   barPeek: "border-border-strong bg-elevated text-ink",
@@ -217,7 +224,21 @@ export function playerColorKey(opts: {
   const norm = (opts.label ?? "").trim().toLowerCase();
   if (opts.basicMode || norm === "basic mode") return "__basic__";
   if (opts.isMe) return "__me__";
+  if (norm === ANONYMOUS_PLAYER.toLowerCase()) return "__no_tag__";
   return norm;
+}
+
+/** What to note next to a player's name on a timeline. */
+export function playerBadge(p: {
+  label: string;
+  mapped?: boolean;
+  isMe?: boolean;
+  basicMode?: boolean;
+}): string | undefined {
+  if (p.isMe) return "You";
+  // Without a tag, there is nothing to link.
+  if (p.mapped || p.basicMode || p.label === ANONYMOUS_PLAYER) return undefined;
+  return "Unlinked";
 }
 
 function hashFNV1a(input: string): number {
@@ -232,7 +253,7 @@ function hashFNV1a(input: string): number {
 export function getPlayerColor(opts: PlayerColorOptions): PlayerColorStyle {
   if (opts.anonymized) return ANON_STYLE;
   const key = playerColorKey(opts);
-  if (key === "__basic__") return BASIC_STYLE;
+  if (key === "__basic__" || key === "__no_tag__") return NEUTRAL_STYLE;
   if (key === "__me__") return ME_STYLE;
   const idx = hashFNV1a(key) % MAPPED_PALETTE.length;
   return opts.mapped === false ? UNMAPPED_PALETTE[idx] : MAPPED_PALETTE[idx];

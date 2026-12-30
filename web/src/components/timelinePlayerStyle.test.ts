@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  ANONYMOUS_PLAYER,
   computeLaneLabelPlacements,
   formatShortPlayerLabel,
   getPlayerColor,
+  playerBadge,
   playerColorKey,
 } from "./timelinePlayerStyle";
 
@@ -39,6 +41,16 @@ describe("timelinePlayerStyle", () => {
     expect(unmapped.bar).not.toEqual(mapped1.bar);
     // Mapped and unmapped share the same base hue dot family.
     expect(unmapped.dot.split("-")[1]).toBe(mapped1.dot.split("-")[1]);
+  });
+
+  it("does not give players without a tag a color of their own or call them unlinked", () => {
+    const basic = getPlayerColor({ label: "Basic Mode" });
+    expect(getPlayerColor({ label: ANONYMOUS_PLAYER, mapped: false })).toEqual(basic);
+    expect(playerBadge({ label: ANONYMOUS_PLAYER, mapped: false })).toBeUndefined();
+    expect(playerBadge({ label: "Basic Mode", basicMode: true })).toBeUndefined();
+    expect(playerBadge({ label: "MAPLE#1234", mapped: false })).toBe("Unlinked");
+    expect(playerBadge({ label: "maple", mapped: true })).toBeUndefined();
+    expect(playerBadge({ label: "maple", mapped: true, isMe: true })).toBe("You");
   });
 
   it("places wide labels inside, spills cramped labels into gaps, and avoids neighbor overlap", () => {

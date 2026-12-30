@@ -23,6 +23,7 @@ import {
   computeLaneLabelPlacements,
   formatShortPlayerLabel,
   getPlayerColor,
+  playerBadge,
   playerColorKey,
 } from "./timelinePlayerStyle";
 
@@ -289,11 +290,12 @@ export function PlayTimelineBar({
       isMe: activeCardItem.span.is_me,
       basicMode: activeCardItem.span.basic_mode,
     });
-    const badge = activeCardItem.span.is_me
-      ? "You"
-      : !activeCardItem.span.mapped && !activeCardItem.span.basic_mode
-        ? "Unlinked"
-        : undefined;
+    const badge = playerBadge({
+      label,
+      mapped: activeCardItem.span.mapped,
+      isMe: activeCardItem.span.is_me,
+      basicMode: activeCardItem.span.basic_mode,
+    });
     return {
       title: label,
       subtitle: dur
@@ -442,7 +444,7 @@ export function PlayTimelineBar({
                           className={
                             isPeeked
                               ? "whitespace-nowrap text-[11px] font-medium leading-none"
-                              : "sticky left-0 max-w-full truncate text-[11px] font-medium leading-none"
+                              : "sticky left-0 max-w-full truncate text-[11px] font-medium leading-3.5"
                           }
                         >
                           {shortLabel}
@@ -456,7 +458,7 @@ export function PlayTimelineBar({
                         (placement.mode === "outside-right" || placement.mode === "outside-left") ? (
                           <span
                             aria-hidden="true"
-                            className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-medium leading-none transition-opacity ${color.spillText} ${
+                            className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-medium leading-3.5 transition-opacity ${color.spillText} ${
                               dimmed ? "opacity-25" : ""
                             }`}
                             style={

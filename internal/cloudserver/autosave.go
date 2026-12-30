@@ -42,6 +42,10 @@ func autoSaveClaimID(cabID, userSub string, songStart time.Time) string {
 	return crypto.HashToken(fmt.Sprintf("autosave:%s:%s:%d", cabID, userSub, songStart.UTC().Unix()))
 }
 
+// missedTagWindow is how long before a song a player's tag may have been read last, when it was
+// missed on the result screen.
+const missedTagWindow = time.Minute
+
 func latestSideTagInWindow(annotations []cloudstore.DVRAnnotation, side int, minEnd, maxStart time.Time) string {
 	var (
 		bestEnd time.Time
@@ -76,7 +80,7 @@ func resolveAutoSaveSongPlayers(song cloudstore.DVRSongAnnotation, annotations [
 		if idx, exists := bySide[side]; exists {
 			// Side present on Stage Result, but OCR missed the tag.
 			if out[idx].RawTag == "" {
-				out[idx].RawTag = latestSideTagInWindow(annotations, side, song.StartTime.Add(-60*time.Second), song.EndTime)
+				out[idx].RawTag = latestSideTagInWindow(annotations, side, song.StartTime.Add(-missedTagWindow), song.EndTime)
 			}
 			continue
 		}
