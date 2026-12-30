@@ -36,6 +36,12 @@ func openTestFirestore(t *testing.T) *FirestoreStore {
 	return st
 }
 
+// storeNow returns the current time in microseconds, because Firestore keeps no more than that. Linux
+// clocks count nanoseconds, so a test that compares time.Now() with a stored time fails there, but not on macOS.
+func storeNow() time.Time {
+	return time.Now().UTC().Truncate(time.Microsecond)
+}
+
 // rawUserTokens returns a user's tokens as the database holds them.
 func rawUserTokens(t *testing.T, st Store, sub string) (refresh, access string) {
 	t.Helper()

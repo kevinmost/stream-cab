@@ -57,7 +57,7 @@ func TestInviteCodes(t *testing.T) { onEachStore(t, testInviteCodes) }
 func testInviteCodes(t *testing.T, st Store) {
 	ctx := context.Background()
 
-	now := time.Now().UTC()
+	now := storeNow()
 	invCreate := InviteCode{
 		Code:         "  ab12-cd34  ",
 		Kind:         InviteArcadeCreate,
@@ -208,7 +208,7 @@ func testSuperAdmins(t *testing.T, st Store) {
 	}
 
 	// InviteSuperAdmin create/list/redeem.
-	now := time.Now().UTC()
+	now := storeNow()
 	if err := st.CreateInviteCode(ctx, InviteCode{
 		Code:         "SUPR-1234",
 		Kind:         InviteSuperAdmin,
@@ -290,7 +290,7 @@ func testArcadesUsersAndSessions(t *testing.T, st Store) {
 	}
 
 	// Users (encrypted tokens, zero PII) & sessions
-	exp := time.Now().UTC().Add(time.Hour)
+	exp := storeNow().Add(time.Hour)
 	if err := st.UpsertUser(ctx, User{
 		GoogleSub:    "sub-1",
 		RefreshToken: "refresh-secret",
@@ -344,7 +344,7 @@ func TestSQLiteHasNoLegacyTables(t *testing.T) {
 func seedFullCab(t *testing.T, st Store) Cab {
 	t.Helper()
 	ctx := context.Background()
-	now := time.Now().UTC()
+	now := storeNow()
 	if err := st.UpsertCab(ctx, Cab{
 		ID:               "cab-1",
 		ArcadeSlug:       "arcade-a",
@@ -427,7 +427,7 @@ func TestCabDiagnosticsAndPairingInvite(t *testing.T) { onEachStore(t, testCabDi
 func testCabDiagnosticsAndPairingInvite(t *testing.T, st Store) {
 	ctx := context.Background()
 	cab := seedFullCab(t, st)
-	now := time.Now().UTC()
+	now := storeNow()
 	report := &CabReport{
 		SplitMinutes:       5,
 		KeepRecording:      true,
@@ -538,7 +538,7 @@ func testCabsMembersAndTimeline(t *testing.T, st Store) {
 		t.Fatalf("GetCab cab-2 = (%+v, %v), want cab-2", got2, err)
 	}
 
-	now := time.Now().UTC()
+	now := storeNow()
 	hb := CabHeartbeat{
 		OBSConnected:      true,
 		RecordingActive:   true,
@@ -640,7 +640,7 @@ func TestClipsJobsAndCommands(t *testing.T) { onEachStore(t, testClipsJobsAndCom
 func testClipsJobsAndCommands(t *testing.T, st Store) {
 	ctx := context.Background()
 
-	base := time.Now().UTC().Add(-time.Hour)
+	base := storeNow().Add(-time.Hour)
 	for _, c := range []Clip{
 		{ID: "clip-1", ArcadeSlug: "arcade-a", CabID: "cab-1", CabName: "Cab 1", UserSub: "u1", Title: "Clip 1", StartTime: base, EndTime: base.Add(2 * time.Minute), DurationSec: 120, Status: ClipStatusQueued, CreatedAt: base, ExpiresAt: base.Add(24 * time.Hour)},
 		{ID: "clip-2", ArcadeSlug: "arcade-b", CabID: "cab-2", UserSub: "u1", Title: "Clip B", Status: ClipStatusReady, CreatedAt: base.Add(time.Minute)},
@@ -701,7 +701,7 @@ func testClipsJobsAndCommands(t *testing.T, st Store) {
 	}
 
 	// Commands CRUD + expiry timeout (no SQLite deadlock).
-	now := time.Now().UTC()
+	now := storeNow()
 	if err := st.CreateCommand(ctx, Command{
 		ID: "cmd-expired", ArcadeSlug: "arcade-a", CabID: "cab-1", Type: "split_file", RequestedBySub: "u1",
 		Status: CommandPending, StatusDetail: "Queued", CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(-time.Second),
@@ -1172,7 +1172,7 @@ func testArcadeProfileAccess(t *testing.T, st Store) {
 	if err := st.UpsertArcadeProfile(ctx, profile); err != nil {
 		t.Fatal(err)
 	}
-	requested := time.Now().UTC()
+	requested := storeNow()
 	if _, err := st.UpdateArcadeProfileAccess(ctx, "arc", "u1", func(a *PlayerAccess) error {
 		*a = PlayerAccess{Status: AccessPending, RequestedAt: requested}
 		return nil
