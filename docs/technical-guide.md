@@ -38,19 +38,15 @@ Windows OBS PC (stream-cab-daemon.exe)
 
 ## Cabinet Daemon Setup (Windows + OBS)
 
-1. In **`https://stream.cab/admin`**, create a cabinet to get a **15-minute single-use pairing code** (`CB-XXXX-XXXX`) and a PowerShell one-liner with your server URL baked in.
-2. On that cabinet's Windows OBS PC, run the installer in PowerShell and enter the pairing code when prompted:
+1. In **`https://stream.cab/admin`**, create a cabinet.
+2. On that cabinet's Windows OBS PC, open `https://stream.cab/install-daemon.exe` (your own server's address if you host one) and run the download. The file is not code-signed, so Windows may warn: choose **More info**, then **Run anyway**.
+3. Press Enter to accept the server, or type your own. The installer shows a code.
+4. Type that code into the cab's card on the Admin page within 15 minutes. The installer shows a new code when one expires.
 
-```powershell
-$env:STREAM_CAB_SERVER_URL = 'https://stream.cab'; irm https://raw.githubusercontent.com/kevinmost/stream-cab/main/scripts/install-daemon.ps1 | iex
-```
-
-The installer downloads and verifies `stream-cab-daemon.exe` from GitHub Releases (SHA-256 + Ed25519 signature; pin a specific tag with `$env:STREAM_CAB_VERSION`), installs `ffmpeg` via `winget` if missing (refreshing `PATH`), runs `stream-cab-daemon.exe pair` (exchanging `CB-XXXX-XXXX` for a fresh token sealed with Windows DPAPI), and registers a silent `conhost.exe --headless` startup Scheduled Task (`StreamCab-Daemon`).
-
-The CLI `setup` wizard and `daemon.json` remain available as an advanced fallback.
+The server redirects `/install-daemon.exe` to the GitHub Release that matches its version. It is the daemon under another name: run that way, it pairs (sealing the cab token with Windows DPAPI), copies itself to `C:\stream-cab-daemon`, installs `ffmpeg` via `winget` if missing, and registers a silent `conhost.exe --headless` startup Scheduled Task (`StreamCab-Daemon`).
 
 After pairing, finish setup from the **Setup checklist** inside the cab card on `/admin/<slug>` (auto-hides once all 5 steps pass, and reappears if any step regresses):
-- **Daemon online:** Generate a fresh pairing code anytime without interrupting a working cab; **Danger Zone → Rotate token** revokes the old token immediately and returns a new pairing code.
+- **Daemon online:** Run the installer on the PC and enter its code here. A working cab can be paired to another PC at any time; **Danger Zone → Rotate token** disconnects the old one immediately.
 - **FFmpeg ready:** Click **Install FFmpeg** to install via `winget` and hot-swap FFmpeg paths without restarting the daemon.
 - **OBS WebSocket self-healing & safe control:** If OBS WebSocket is already on, the daemon silently syncs the port and password into DPAPI (and re-syncs on auth failure). If OBS is closed with WebSocket off, it enables WebSocket in `config.json` automatically. It never modifies `config.json` while OBS is running and never force-kills OBS (**Launch OBS** / **Restart OBS** refuse while live streaming and abort if graceful close exceeds 15s).
 - **Recommended DVR settings:** Click **Apply recommended settings** (sets Output Mode to `Advanced`, Recording Format to `Matroska Video (.mkv)`, Recording Type to `Standard`, and time-based splitting). If switching from Simple to Advanced requires a restart, click **Restart OBS to finish setup**.

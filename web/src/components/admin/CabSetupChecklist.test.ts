@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AdminCabSummary } from "../../types";
-import { computeSetupSteps, installOneLiner } from "./CabSetupChecklist";
+import { computeSetupSteps } from "./CabSetupChecklist";
 
 function baseCab(overrides: Partial<AdminCabSummary> = {}): AdminCabSummary {
   return {
@@ -74,13 +74,5 @@ describe("computeSetupSteps", () => {
       baseCab({ diagnostics_reported: true, ffmpeg_available: false }),
     );
     expect(steps.find((s) => s.id === "ffmpeg")?.done).toBe(false);
-  });
-});
-
-describe("installOneLiner", () => {
-  it("bakes in the server URL and pins release tags", () => {
-    const cmd = installOneLiner("https://stream.cab", "kevinmost/stream-cab", "v0.6.52");
-    expect(cmd).toContain("$env:STREAM_CAB_SERVER_URL = 'https://stream.cab'");
-    expect(cmd).toContain("/kevinmost/stream-cab/v0.6.52/scripts/install-daemon.ps1");
   });
 });

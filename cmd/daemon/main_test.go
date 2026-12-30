@@ -1,12 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/kevinmost/stream-cab/internal/secrets"
 )
 
 func TestValidateServerURL(t *testing.T) {
@@ -46,35 +52,75 @@ func TestNewReleaseUpdaterRequiresSignature(t *testing.T) {
 	}
 }
 
-func TestRunDaemonPair(t *testing.T) {
-	var gotCode string
+func TestInstallerArgs(t *testing.T) {
+	cases := []struct {
+		exe  string
+		args []string
+		want bool
+	}{
+		{"/downloads/install-daemon.exe", nil, true},
+		{"/downloads/Install-Daemon (1).exe", nil, true},
+		{"/stream-cab/stream-cab-daemon.exe", nil, false},
+		{"/stream-cab/stream-cab-daemon.exe", []string{"install"}, true},
+		{"/downloads/install-daemon.exe", []string{"version"}, false},
+	}
+	for _, tc := range cases {
+		if _, got := installerArgs(tc.exe, tc.args); got != tc.want {
+			t.Errorf("installerArgs(%q, %v) = %v, want %v", tc.exe, tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestPairWithServer(t *testing.T) {
+	starts, finishes := 0, 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/daemon/v1/pair" || r.Method != http.MethodPost {
+		switch r.URL.Path {
+		case "/daemon/v1/pair/start":
+			starts++
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": fmt.Sprintf("CODE-000%d", starts), "secret": "s"})
+		case "/daemon/v1/pair/finish":
+			finishes++
+			switch finishes {
+			case 1:
+				w.WriteHeader(http.StatusAccepted)
+			case 2:
+				w.WriteHeader(http.StatusBadGateway)
+			case 3:
+				w.WriteHeader(http.StatusGone)
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]string{"cab_name": "PIU Cab", "cab_token": "tok-paired-123"})
+			}
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		var req struct {
-			Code string `json:"code"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		gotCode = req.Code
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"cab_id":    "piu-1",
-			"cab_name":  "PIU Cab",
-			"cab_token": "tok-paired-123",
-		})
 	}))
 	defer srv.Close()
 
+	var out strings.Builder
+	got, err := pairWithServer(context.Background(), srv.URL, &out, time.Millisecond)
+	if err != nil {
+		t.Fatalf("pairWithServer: %v", err)
+	}
+	if got != (pairedCab{CabName: "PIU Cab", CabToken: "tok-paired-123"}) || starts != 2 {
+		t.Fatalf("got %+v after %d codes", got, starts)
+	}
+	for _, code := range []string{"CODE-0001", "CODE-0002"} {
+		if !strings.Contains(out.String(), code) {
+			t.Errorf("output does not show %s", code)
+		}
+	}
+}
+
+func TestSaveCredentials(t *testing.T) {
 	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "daemon.json")
-	if err := runDaemonPair([]string{"-config", cfgPath, "-server-url", srv.URL, "-code", "cb-abcd-efgh", "-no-restart"}); err != nil {
-		t.Fatalf("runDaemonPair: %v", err)
+	cfg := defaultDaemonConfig()
+	cfg.DataDir = filepath.Join(dir, "data")
+	cfg.ServerURL = "https://stream.cab"
+	path := filepath.Join(dir, "daemon.json")
+	if err := saveCredentials(cfg, path, "tok-paired-123"); err != nil {
+		t.Fatalf("saveCredentials: %v", err)
 	}
-	if gotCode != "CB-ABCD-EFGH" {
-		t.Fatalf("sent code = %q, want CB-ABCD-EFGH", gotCode)
-	}
-	raw, err := os.ReadFile(cfgPath)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read daemon.json: %v", err)
 	}
@@ -82,11 +128,12 @@ func TestRunDaemonPair(t *testing.T) {
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		t.Fatalf("parse daemon.json: %v", err)
 	}
-	if saved.ServerURL != srv.URL {
-		t.Fatalf("ServerURL = %q, want %q", saved.ServerURL, srv.URL)
+	// On Windows the token goes into the DPAPI vault instead.
+	want := "tok-paired-123"
+	if secrets.NativeSupported() {
+		want = ""
 	}
-	// On non-Windows tests, token is saved in mode-0600 daemon.json; on Windows, in DPAPI vault.
-	if saved.CabToken != "" && saved.CabToken != "tok-paired-123" {
-		t.Fatalf("CabToken = %q, want tok-paired-123", saved.CabToken)
+	if saved.ServerURL != cfg.ServerURL || saved.CabToken != want {
+		t.Fatalf("saved server %q and token %q", saved.ServerURL, saved.CabToken)
 	}
 }

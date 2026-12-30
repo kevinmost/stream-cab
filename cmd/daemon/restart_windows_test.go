@@ -141,7 +141,7 @@ func TestWindowsScheduledTaskRestart(t *testing.T) {
 		t.Fatalf("write daemon.json: %v", err)
 	}
 
-	// Register the task the same way scripts/install-daemon.ps1 does (conhost.exe --headless, Interactive logon).
+	// Register the task the same way the installer does (conhost.exe --headless, Interactive logon).
 	registerScript := `
 $ErrorActionPreference = "Stop"
 $Conhost = "$env:SystemRoot\System32\conhost.exe"

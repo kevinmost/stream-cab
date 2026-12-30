@@ -470,7 +470,12 @@ func TestDemoContractGolden(t *testing.T) {
 	call(owner, "updateCabLogUpload", "PUT", adminCab+"/log-upload", `{"on":true}`)
 	call(owner, "sendCabLogs", "POST", adminCab+"/send-logs", "")
 	call(owner, "configureOBS", "POST", adminCab+"/configure-obs", "")
-	call(owner, "createCabPairingCode", "POST", adminCab+"/pairing-code", "")
+	resp, err := http.Post(h.server.URL+"/daemon/v1/pair/start", "application/json", nil)
+	must(err)
+	var started struct{ Code string }
+	must(json.NewDecoder(resp.Body).Decode(&started))
+	must(resp.Body.Close())
+	call(owner, "pairCab", "POST", adminCab+"/pair", `{"code":"`+started.Code+`"}`)
 	call(owner, "launchOBS", "POST", adminCab+"/obs/launch", "")
 	call(owner, "restartOBS", "POST", adminCab+"/obs/restart", "")
 	call(owner, "installFFmpeg", "POST", adminCab+"/install-ffmpeg", "")

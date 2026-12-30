@@ -157,7 +157,5 @@ stream-cab/
 │   └── vps/                      # Ubuntu VPS deploy, hardened systemd unit, Caddyfile & tests
 ├── docs/
 │   └── self-hosting.md     # Self-hosting guide (VPS, Caddy, fnox, OAuth, env vars)
-├── scripts/
-│   └── install-daemon.ps1  # One-liner Windows Cab Daemon installer (headless Task Scheduler)
 └── .github/workflows/      # CI (Linux + Windows daemon tests) and multi-binary GitHub Releases
 ```

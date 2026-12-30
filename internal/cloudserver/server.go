@@ -57,7 +57,6 @@ const (
 	staleUploadRetryAfter  = 15 * time.Minute
 	maxClipTitleRunes      = 100
 	inviteTTL              = 14 * 24 * time.Hour
-	pairCodeTTL            = 15 * time.Minute
 	maxTimelineHLSSegments = 24000 // 24 hours of 4-second segments, and some to spare
 	timelineCacheTTL       = 2 * time.Second
 	inviteCodeAlphabet     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -134,6 +133,8 @@ type Server struct {
 	inviteLimiter         *ipRateLimiter
 	badDaemonTokenLimiter *ipRateLimiter
 	pairLimiter           *ipRateLimiter
+	pairPollLimiter       *ipRateLimiter
+	pairings              pairings
 
 	timelineMu    sync.Mutex
 	timelineCache map[string]cachedTimeline
@@ -234,6 +235,7 @@ func New(st cloudstore.Store, g *auth.GoogleClient, cfg Config) *Server {
 		inviteLimiter:         newIPRateLimiter(20, 10),
 		badDaemonTokenLimiter: newIPRateLimiter(30, 15),
 		pairLimiter:           newIPRateLimiter(10, 5),
+		pairPollLimiter:       newIPRateLimiter(120, 30),
 		timelineCache:         make(map[string]cachedTimeline),
 		playlistCache:         make(map[string]cachedHLSPlaylist),
 		timelineGen:           make(map[string]uint64),
@@ -320,8 +322,6 @@ func inviteCodePrefix(kind cloudstore.InviteKind) string {
 		return "AR-"
 	case cloudstore.InviteArcadeCoAdmin:
 		return "CO-"
-	case cloudstore.InviteCabPair:
-		return "CB-"
 	default:
 		return "SC-"
 	}
@@ -538,7 +538,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/obs/launch", s.handleAdminLaunchOBS)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/obs/restart", s.handleAdminRestartOBS)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/install-ffmpeg", s.handleAdminInstallFFmpeg)
-	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/pairing-code", s.handleAdminCreatePairingCode)
+	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/pair", s.handleAdminPairCab)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/admin/cabs/{cabId}/logs", s.handleAdminCabLogs)
 	s.mux.HandleFunc("PUT /api/arcades/{slug}/admin/cabs/{cabId}/log-upload", s.handleAdminUpdateCabLogUpload)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/send-logs", s.handleAdminSendCabLogs)
@@ -548,8 +548,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/arcades/{slug}/admin/cabs/{cabId}/rotate-token", s.handleAdminRotateToken)
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/admin/cabs/{cabId}", s.handleAdminDeleteCab)
 
-	// Outbound Cab Daemon APIs (authenticated via per-cab Bearer token or single-use pairing code).
-	s.mux.HandleFunc("POST /daemon/v1/pair", s.handleDaemonPair)
+	// Outbound Cab Daemon APIs (authenticated via per-cab Bearer token). A PC gets its
+	// token by pairing, which gives out nothing until an admin enters its code.
+	s.mux.HandleFunc("POST /daemon/v1/pair/start", s.handleDaemonPairStart)
+	s.mux.HandleFunc("POST /daemon/v1/pair/finish", s.handleDaemonPairFinish)
+	s.mux.HandleFunc("GET /install-daemon.exe", s.handleDaemonInstaller)
 	s.mux.HandleFunc("POST /daemon/v1/heartbeat", s.handleDaemonHeartbeat)
 	s.mux.HandleFunc("GET "+tunnel.Path, s.handleDaemonTunnel)
 	s.mux.HandleFunc("POST /daemon/v1/dvr/timeline", s.handleDaemonUploadDVRTimeline)

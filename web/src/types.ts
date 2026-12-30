@@ -513,14 +513,6 @@ export interface CreateCabRequest {
 
 export interface CreateCabResponse {
   cab: { id: string; name: string };
-  cab_token?: string;
-  pairing_code?: string;
-  pairing_expires_at?: string;
-}
-
-export interface PairingCodeResponse {
-  pairing_code: string;
-  expires_at: string;
 }
 
 export interface CabLogsResponse {
@@ -624,7 +616,5 @@ export interface UpdatePlayerResponse {
 }
 
 export interface RotateTokenResponse {
-  cab_token?: string;
-  pairing_code?: string;
-  pairing_expires_at?: string;
+  ok: boolean;
 }

@@ -139,11 +139,15 @@ func (h *adminTestHarness) createCab(cl *http.Client, slug, body string) (int, s
 		h.t.Fatalf("create cab: %v", err)
 	}
 	var out struct {
-		CabToken string `json:"cab_token"`
+		Cab struct {
+			ID string `json:"id"`
+		} `json:"cab"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
-	_ = resp.Body.Close()
-	return resp.StatusCode, out.CabToken
+	if resp.StatusCode != http.StatusCreated {
+		return resp.StatusCode, ""
+	}
+	return resp.StatusCode, pairTestPC(h.t, h.server.URL, cl, slug, out.Cab.ID)
 }
 
 func (h *adminTestHarness) daemonHeartbeat(token string, body map[string]any) (*http.Response, map[string]any) {
@@ -466,15 +470,11 @@ func TestMultiTenantAdminIsolationAndPlayers(t *testing.T) {
 	}
 
 	rotResp, _ := cabAdminCl.Post(h.server.URL+"/api/arcades/arcade-a/admin/cabs/cab-a/rotate-token", "application/json", nil)
-	var rotData struct {
-		CabToken string `json:"cab_token"`
-	}
-	_ = json.NewDecoder(rotResp.Body).Decode(&rotData)
 	_ = rotResp.Body.Close()
 	if oldHB, _ := h.daemonHeartbeat(oldTok, map[string]any{}); oldHB.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("old token should be 401, got %d", oldHB.StatusCode)
 	}
-	if newHB, _ := h.daemonHeartbeat(rotData.CabToken, map[string]any{}); newHB.StatusCode != http.StatusOK {
+	if newHB, _ := h.daemonHeartbeat(pairTestPC(t, h.server.URL, cabAdminCl, "arcade-a", "cab-a"), map[string]any{}); newHB.StatusCode != http.StatusOK {
 		t.Fatalf("new token should be 200, got %d", newHB.StatusCode)
 	}
 

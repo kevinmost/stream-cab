@@ -17,7 +17,6 @@ import type {
   JoinResponse,
   LogSettings,
   MeResponse,
-  PairingCodeResponse,
   PlatformMeResponse,
   RedeemCoAdminResponse,
   RedeemInviteResponse,
@@ -427,11 +426,12 @@ export function createArcadeAPI(slug: string) {
       );
     },
 
-    createCabPairingCode(cabID: string): Promise<PairingCodeResponse> {
-      return fetchJSON<PairingCodeResponse>(
-        `${base}/admin/cabs/${encodeURIComponent(cabID)}/pairing-code`,
-        { method: "POST" },
-      );
+    pairCab(cabID: string, code: string): Promise<{ ok: boolean }> {
+      return fetchJSON<{ ok: boolean }>(`${base}/admin/cabs/${encodeURIComponent(cabID)}/pair`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code }),
+      });
     },
 
     getCabLogs(

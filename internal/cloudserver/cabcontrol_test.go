@@ -324,65 +324,84 @@ func TestPairingCodesRotationAndRemoteCommands(t *testing.T) {
 	e := newAutoSaveTestEnv(t)
 	ctx := context.Background()
 
-	// Create cab returns a 15-minute CB- pairing code.
-	var created struct {
-		Cab               cloudstore.Cab `json:"cab"`
-		CabToken          string         `json:"cab_token"`
-		PairingCode       string         `json:"pairing_code"`
-		PairingExpiresAt  time.Time      `json:"pairing_expires_at"`
-	}
-	if code := e.call(t, e.ownerCl, "POST", "/api/arcades/club-piu/admin/cabs", map[string]string{"id": "pair-cab", "name": "Pair Cab"}, &created); code != http.StatusCreated {
+	if code := e.call(t, e.ownerCl, "POST", "/api/arcades/club-piu/admin/cabs", map[string]string{"id": "pair-cab", "name": "Pair Cab"}, nil); code != http.StatusCreated {
 		t.Fatalf("createCab = %d", code)
 	}
-	if !strings.HasPrefix(created.PairingCode, "CB-") || created.PairingExpiresAt.Before(time.Now().Add(10*time.Minute)) {
-		t.Fatalf("unexpected pairing code: %q exp=%v", created.PairingCode, created.PairingExpiresAt)
+	type started struct {
+		Code   string `json:"code"`
+		Secret string `json:"secret"`
 	}
-
-	// Pair endpoint exchanges code once for a fresh token.
-	var paired struct {
+	start := func() started {
+		t.Helper()
+		var pc started
+		if code := e.call(t, http.DefaultClient, "POST", "/daemon/v1/pair/start", struct{}{}, &pc); code != http.StatusOK || len(pc.Code) != 9 || pc.Secret == "" {
+			t.Fatalf("pair/start = %d %+v", code, pc)
+		}
+		return pc
+	}
+	type paired struct {
 		CabID    string `json:"cab_id"`
 		CabToken string `json:"cab_token"`
 	}
-	if code := e.call(t, http.DefaultClient, "POST", "/daemon/v1/pair", map[string]string{"code": strings.ToLower(created.PairingCode)}, &paired); code != http.StatusOK {
-		t.Fatalf("pair = %d", code)
+	finish := func(secret string, out *paired) int {
+		t.Helper()
+		return e.call(t, http.DefaultClient, "POST", "/daemon/v1/pair/finish", map[string]string{"secret": secret}, out)
 	}
-	if paired.CabID != "pair-cab" || paired.CabToken == "" || paired.CabToken == created.CabToken {
-		t.Fatalf("unexpected pair reply: %+v", paired)
-	}
-	// Replay rejected.
-	if code := e.call(t, http.DefaultClient, "POST", "/daemon/v1/pair", map[string]string{"code": created.PairingCode}, nil); code != http.StatusUnauthorized {
-		t.Fatalf("replayed pair = %d, want 401", code)
+	enter := func(cl *http.Client, cabPath, code string) int {
+		t.Helper()
+		return e.call(t, cl, "POST", cabPath+"/pair", map[string]string{"code": code}, nil)
 	}
 
-	// Minting a re-pairing code keeps the existing token working until redeemed.
-	var rePair struct {
-		PairingCode string `json:"pairing_code"`
+	// A PC waits until an admin of the arcade enters its code.
+	pc := start()
+	if code := finish(pc.Secret, &paired{}); code != http.StatusAccepted {
+		t.Fatalf("finish before the code is entered = %d, want 202", code)
 	}
-	if code := e.call(t, e.ownerCl, "POST", testCabAdmin+"/pairing-code", nil, &rePair); code != http.StatusCreated || !strings.HasPrefix(rePair.PairingCode, "CB-") {
-		t.Fatalf("pairing-code = %d %+v", code, rePair)
+	if code := enter(http.DefaultClient, testCabAdmin, pc.Code); code == http.StatusOK {
+		t.Fatal("a signed-out visitor entered a code")
 	}
+	if code := enter(e.ownerCl, testCabAdmin, "WRON-GONE"); code != http.StatusBadRequest {
+		t.Fatalf("wrong code = %d, want 400", code)
+	}
+	e.heartbeat(t, roomyStorage()) // The cab's current PC keeps working.
+
+	// Typed in lower case without the hyphen.
+	if code := enter(e.ownerCl, testCabAdmin, strings.ToLower(strings.Replace(pc.Code, "-", "", 1))); code != http.StatusOK {
+		t.Fatalf("enter code = %d", code)
+	}
+	if code := enter(e.ownerCl, "/api/arcades/club-piu/admin/cabs/pair-cab", pc.Code); code != http.StatusBadRequest {
+		t.Fatalf("entering a used code = %d, want 400", code)
+	}
+	e.heartbeat(t, roomyStorage()) // Until the new PC collects its token.
+
+	var got paired
+	if code := finish(pc.Secret, &got); code != http.StatusOK || got.CabID != "piu-1" || got.CabToken == "" {
+		t.Fatalf("finish = %d %+v", code, got)
+	}
+	if code := finish(pc.Secret, &paired{}); code != http.StatusGone {
+		t.Fatalf("second finish = %d, want 410", code)
+	}
+	if code := e.call(t, http.DefaultClient, "POST", "/daemon/v1/heartbeat", cloudstore.CabHeartbeat{}, nil); code != http.StatusUnauthorized {
+		t.Fatalf("old token after pairing = %d, want 401", code)
+	}
+	e.cabToken = got.CabToken
 	e.heartbeat(t, roomyStorage())
 
-	// Rotate token revokes immediately AND returns a fresh pairing code.
-	var rotated struct {
-		CabToken    string `json:"cab_token"`
-		PairingCode string `json:"pairing_code"`
-	}
-	if code := e.call(t, e.ownerCl, "POST", testCabAdmin+"/rotate-token", nil, &rotated); code != http.StatusOK || !strings.HasPrefix(rotated.PairingCode, "CB-") {
-		t.Fatalf("rotate-token = %d %+v", code, rotated)
+	// Rotating the token takes the cab offline until a PC pairs again.
+	if code := e.call(t, e.ownerCl, "POST", testCabAdmin+"/rotate-token", nil, nil); code != http.StatusOK {
+		t.Fatalf("rotate-token = %d", code)
 	}
 	if code := e.call(t, http.DefaultClient, "POST", "/daemon/v1/heartbeat", cloudstore.CabHeartbeat{}, nil); code != http.StatusUnauthorized {
 		t.Fatalf("old token after rotate = %d, want 401", code)
 	}
-	// Re-pair with the rotated pairing code restores access.
-	var pairedAfter struct {
-		CabID    string `json:"cab_id"`
-		CabToken string `json:"cab_token"`
+	pc = start()
+	if code := enter(e.ownerCl, testCabAdmin, pc.Code); code != http.StatusOK {
+		t.Fatalf("enter code after rotate = %d", code)
 	}
-	if code := e.call(t, http.DefaultClient, "POST", "/daemon/v1/pair", map[string]string{"code": rotated.PairingCode}, &pairedAfter); code != http.StatusOK || pairedAfter.CabID != "piu-1" {
-		t.Fatalf("pair after rotate = %d %+v", code, pairedAfter)
+	if code := finish(pc.Secret, &got); code != http.StatusOK {
+		t.Fatalf("finish after rotate = %d", code)
 	}
-	e.cabToken = pairedAfter.CabToken
+	e.cabToken = got.CabToken
 	e.heartbeat(t, roomyStorage())
 
 	// Setup game skip & clear on selecting a game.

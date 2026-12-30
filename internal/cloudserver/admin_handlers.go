@@ -559,46 +559,7 @@ func (s *Server) handleAdminCreateCab(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save cab."})
 		return
 	}
-	inv, err := s.createCabPairingInvite(r.Context(), arcade.Slug, cab.ID, u.GoogleSub)
-	if err != nil {
-		s.cfg.Logger.Error("CreateInviteCode failed for cab pairing", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create pairing code."})
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"cab":                cab,
-		"cab_token":          rawToken,
-		"pairing_code":       inv.Code,
-		"pairing_expires_at": inv.ExpiresAt,
-	})
-}
-
-func (s *Server) createCabPairingInvite(ctx context.Context, arcadeSlug, cabID, createdBySub string) (cloudstore.InviteCode, error) {
-	return s.createUniqueInvite(ctx, cloudstore.InviteCode{
-		Kind:         cloudstore.InviteCabPair,
-		ArcadeSlug:   arcadeSlug,
-		Label:        cabID,
-		CreatedBySub: createdBySub,
-		ExpiresAt:    time.Now().UTC().Add(pairCodeTTL),
-	})
-}
-
-func (s *Server) handleAdminCreatePairingCode(w http.ResponseWriter, r *http.Request) {
-	arcade, cab, ok := s.authorizeCabAdmin(w, r)
-	if !ok {
-		return
-	}
-	u, _ := s.currentUser(r)
-	inv, err := s.createCabPairingInvite(r.Context(), arcade.Slug, cab.ID, u.GoogleSub)
-	if err != nil {
-		s.cfg.Logger.Error("CreateInviteCode failed for cab re-pairing", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create pairing code."})
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"pairing_code": inv.Code,
-		"expires_at":   inv.ExpiresAt,
-	})
+	writeJSON(w, http.StatusCreated, map[string]any{"cab": cab})
 }
 
 func (s *Server) authorizeCabAdmin(w http.ResponseWriter, r *http.Request) (cloudstore.Arcade, cloudstore.Cab, bool) {
@@ -1019,18 +980,7 @@ func (s *Server) handleAdminRotateToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.tunnels.Disconnect(cab.ID)
-	u, _ := s.currentUser(r)
-	inv, err := s.createCabPairingInvite(r.Context(), arcade.Slug, cab.ID, u.GoogleSub)
-	if err != nil {
-		s.cfg.Logger.Error("CreateInviteCode failed on rotate token", "arcade", arcade.Slug, "cab_id", cab.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Token rotated, but failed to create a pairing code. Generate one from the cab card."})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"cab_token":          rawToken,
-		"pairing_code":       inv.Code,
-		"pairing_expires_at": inv.ExpiresAt,
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAdminDeleteCab(w http.ResponseWriter, r *http.Request) {

@@ -657,7 +657,6 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
           <AdminView
             api={api}
             baseUrl={cfg.base_url}
-            githubRepo={cfg.github_repo}
             onArcadeUpdated={handleArcadeUpdated}
             onChanged={handleRefreshMe}
           />
@@ -684,7 +683,6 @@ function ArcadeApp({ onResetDemo }: { onResetDemo?: () => void }) {
         <AdminView
           api={api}
           baseUrl={cfg.base_url}
-          githubRepo={cfg.github_repo}
           onArcadeUpdated={handleArcadeUpdated}
           onChanged={handleRefreshMe}
         />

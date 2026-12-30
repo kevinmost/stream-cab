@@ -90,6 +90,8 @@ jobs:
           GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
             -o dist/stream-cab-daemon-linux-amd64 ./cmd/daemon
           (cd dist && sha256sum stream-cab-* > checksums.txt)
+          # The same program under the name that makes it install itself.
+          cp dist/stream-cab-daemon-windows-amd64.exe dist/install-daemon.exe
           KEY_FILE="$(mktemp)"
           PUB_FILE="$(mktemp)"
           SIG_BIN="$(mktemp)"

@@ -165,7 +165,7 @@ describe("replies match the real server", () => {
     launchOBS: ({ admin }) => admin.launchOBS("demo-cab-1"),
     restartOBS: ({ admin }) => admin.restartOBS("demo-cab-1"),
     installFFmpeg: ({ admin }) => admin.installFFmpeg("demo-cab-1"),
-    createCabPairingCode: ({ admin }) => admin.createCabPairingCode("demo-cab-1"),
+    pairCab: ({ admin }) => admin.pairCab("demo-cab-1", "ABCD-EFGH"),
     getCabLogs: ({ admin }) => admin.getCabLogs("demo-cab-1"),
     testCabDetection: ({ admin }) => admin.testCabDetection("demo-cab-1"),
     restartCab: ({ admin }) => admin.restartCab("demo-cab-1"),
@@ -372,16 +372,14 @@ describe("the demo arcade", () => {
     ).rejects.toThrow("does not fit");
   });
 
-  it("supports pairing codes, remote OBS/FFmpeg actions, and daemon logs", async () => {
+  it("supports pairing, remote OBS/FFmpeg actions, and daemon logs", async () => {
     const { api, backend } = visit("admin", memoryStorage());
-    const created = await api.createCab({ id: "extra-cab", name: "Extra" });
-    expect(created.pairing_code).toMatch(/^CB-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
-    const rePair = await api.createCabPairingCode("demo-cab-1");
-    expect(rePair.pairing_code).toMatch(/^CB-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    await api.createCab({ id: "extra-cab", name: "Extra" });
+    await expect(api.pairCab("extra-cab", "ABCD-EFGH")).resolves.toEqual({ ok: true });
+    await expect(api.pairCab("extra-cab", " ")).rejects.toThrow("does not match");
     expect((await api.getAdminOverview()).cabs[0].online).toBe(true);
 
-    const rotated = await api.rotateCabToken("demo-cab-1");
-    expect(rotated.pairing_code).toMatch(/^CB-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    await api.rotateCabToken("demo-cab-1");
     expect((await api.getAdminOverview()).cabs[0].online).toBe(false);
     pass(25_000);
     expect((await api.getAdminOverview()).cabs[0].online).toBe(true);

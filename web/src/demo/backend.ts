@@ -67,7 +67,6 @@ function normalizeAccess(a: PlayerAccess): PlayerAccess {
 }
 const DAY_MS = 24 * 60 * 60_000;
 const INVITE_LIFETIME_MS = 14 * 24 * 60 * 60_000;
-const PAIR_CODE_LIFETIME_MS = 15 * 60_000;
 const REPORT_LIFETIME_MS = 14 * DAY_MS;
 const GB = 1024 ** 3;
 const ZERO_TIME = "0001-01-01T00:00:00Z";
@@ -122,8 +121,6 @@ function randomCode(length: number): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(length)), (x) => letters[x % letters.length]).join("");
 }
 
-const fakeToken = () => `demo-token-does-not-work-${randomCode(12).toLowerCase()}`;
-const pairingCode = () => `CB-${randomCode(4)}-${randomCode(4)}`;
 
 /** Like NormalizeGameTag in internal/gamedetect, minus the corrections for misread text. */
 export function normalizeTag(raw: string | undefined): string {
@@ -454,14 +451,11 @@ export class DemoBackend {
             this.requireOnline(cab, ctx.now);
             cab.ffmpegAvailable = true;
             return this.queue(ctx, cab, "install_ffmpeg");
-          case "POST pairing-code":
-            return {
-              status: 201,
-              body: {
-                pairing_code: pairingCode(),
-                expires_at: iso(ctx.now + PAIR_CODE_LIFETIME_MS),
-              },
-            };
+          case "POST pair":
+            if (typeof body.code !== "string" || !body.code.trim()) {
+              throw new HTTPError(400, "That code does not match any PC. Check the code on the PC's screen.");
+            }
+            return { body: { ok: true } };
           case "GET logs":
             return this.cabLogs(ctx, cab, query);
           case "POST test-detection":
@@ -469,15 +463,9 @@ export class DemoBackend {
           case "POST restart":
             return this.restart(ctx, cab);
           case "POST rotate-token":
-            // The cab needs the new token or pairing code. Somebody typed it in on the imaginary PC.
+            // The cab needs to pair again. Somebody does that on the imaginary PC.
             this.goOffline(cab, ctx.now, ROTATE_OFFLINE_MS);
-            return {
-              body: {
-                cab_token: fakeToken(),
-                pairing_code: pairingCode(),
-                pairing_expires_at: iso(ctx.now + PAIR_CODE_LIFETIME_MS),
-              },
-            };
+            return { body: { ok: true } };
         }
       }
     }
@@ -1443,9 +1431,6 @@ export class DemoBackend {
       status: 201,
       body: {
         cab: this.cabRecord(ctx, cab),
-        cab_token: fakeToken(),
-        pairing_code: pairingCode(),
-        pairing_expires_at: iso(now + PAIR_CODE_LIFETIME_MS),
       },
     };
   }

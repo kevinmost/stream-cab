@@ -1,15 +1,9 @@
 import type { ArcadeAPI } from "../../lib/api";
 import type { AdminCabSummary } from "../../types";
 import { useConfirmDialog } from "../ConfirmDialog";
-import { type Act, CopyRow, Notice, plainButton } from "./ui";
+import { PairPC } from "./PairPC";
+import { type Act, Notice, plainButton } from "./ui";
 import { useCabJob } from "./useCabJob";
-
-export function installOneLiner(publicURL: string, githubRepo: string, daemonVersion: string): string {
-  const installerRef = /^v\d+\.\d+\.\d+$/.test(daemonVersion) ? daemonVersion : "main";
-  const repo = githubRepo || "kevinmost/stream-cab";
-  const escapedURL = publicURL.replace(/'/g, "''");
-  return `$env:STREAM_CAB_SERVER_URL = '${escapedURL}'; irm https://raw.githubusercontent.com/${repo}/${installerRef}/scripts/install-daemon.ps1 | iex`;
-}
 
 export interface SetupStep {
   id: "daemon" | "ffmpeg" | "obs" | "dvr" | "game";
@@ -56,22 +50,16 @@ export interface CabSetupChecklistProps {
   api: ArcadeAPI;
   cab: AdminCabSummary;
   publicURL: string;
-  githubRepo: string;
-  daemonVersion: string;
   act: Act;
   onRefresh: () => void | Promise<void>;
-  onGeneratePairingCode: () => void;
 }
 
 export function CabSetupChecklist({
   api,
   cab,
   publicURL,
-  githubRepo,
-  daemonVersion,
   act,
   onRefresh,
-  onGeneratePairingCode,
 }: CabSetupChecklistProps) {
   const { job, runJob } = useCabJob(api);
   const { confirm, dialog: confirmDialog } = useConfirmDialog();
@@ -79,8 +67,6 @@ export function CabSetupChecklist({
   if (steps.every((s) => s.done)) return null;
 
   const doneCount = steps.filter((s) => s.done).length;
-  const cmd = installOneLiner(publicURL, githubRepo, daemonVersion);
-
   const confirmRestartOBS = async (title: string, message: string, confirmLabel: string) => {
     const ok = await confirm({ title, message, confirmLabel, tone: "warn" });
     if (!ok) return;
@@ -119,11 +105,6 @@ export function CabSetupChecklist({
                 </span>
                 {step.label}
               </span>
-              {!step.done && step.id === "daemon" ? (
-                <button type="button" onClick={onGeneratePairingCode} className={plainButton}>
-                  Generate pairing code
-                </button>
-              ) : null}
               {!step.done && step.id === "ffmpeg" && cab.online && cab.winget_available ? (
                 <button
                   type="button"
@@ -222,9 +203,8 @@ export function CabSetupChecklist({
             </div>
 
             {!step.done && step.id === "daemon" ? (
-              <div className="space-y-1.5 pl-6 text-xs text-muted">
-                <p>Run this on the cab&apos;s Windows PC, then enter a pairing code:</p>
-                <CopyRow text={cmd} />
+              <div className="pl-6">
+                <PairPC api={api} cabID={cab.id} publicURL={publicURL} act={act} />
               </div>
             ) : null}
             {!step.done && step.id === "ffmpeg" && cab.online && !cab.winget_available ? (

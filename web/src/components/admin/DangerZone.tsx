@@ -2,14 +2,13 @@ import { useId, useLayoutEffect, useRef, useState } from "react";
 import { type ArcadeAPI, platformAPI } from "../../lib/api";
 import type { AdminArcadeSettings, AdminCabSummary } from "../../types";
 import { CollapsibleCard } from "../CollapsibleCard";
-import { type Act, CopyRow, dangerButton, inputClass, plainButton, warnButton } from "./ui";
+import { type Act, dangerButton, inputClass, plainButton, warnButton } from "./ui";
 
 export interface DangerZoneProps {
   api: ArcadeAPI;
   arcade: AdminArcadeSettings;
   cabs: AdminCabSummary[];
   isOwner: boolean;
-  publicURL: string;
   act: Act;
 }
 
@@ -25,14 +24,9 @@ interface Confirmation {
   change: () => Promise<unknown>;
 }
 
-export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: DangerZoneProps) {
+export function DangerZone({ api, arcade, cabs, isOwner, act }: DangerZoneProps) {
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState<Confirmation | null>(null);
-  // Kept here, so that closing the card does not lose pairing codes that are shown only once.
-  const [pairCodes, setPairCodes] = useState<Record<string, { code: string; expiresAt?: string }>>(
-    {},
-  );
-
   if (cabs.length === 0 && !isOwner) return null;
 
   const rotateToken = (cab: AdminCabSummary) =>
@@ -41,19 +35,13 @@ export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: Dange
       name: cab.name,
       effects: [
         "The current token stops working right away, and the cab goes offline.",
-        "You get a 15-minute single-use pairing code to reconnect the PC.",
+        "To reconnect, run the installer on the PC again and enter its code on the cab's card.",
         "While it is offline, nobody can use its live view or play its clips.",
       ],
-      confirmLabel: "Revoke & get pairing code",
+      confirmLabel: "Revoke token",
       busyLabel: "Rotating…",
       tone: "warn",
-      change: async () => {
-        const res = await api.rotateCabToken(cab.id);
-        setPairCodes((prev) => ({
-          ...prev,
-          [cab.id]: { code: res.pairing_code ?? res.cab_token ?? "", expiresAt: res.pairing_expires_at },
-        }));
-      },
+      change: () => api.rotateCabToken(cab.id),
     });
 
   const deleteCab = (cab: AdminCabSummary) =>
@@ -107,7 +95,7 @@ export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: Dange
       >
         <ul className="divide-y divide-danger/25">
           {cabs.map((cab) => (
-            <li key={cab.id} className="space-y-3 py-3">
+            <li key={cab.id} className="py-3">
               <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
                 <span className="max-w-full min-w-0 text-sm font-medium break-words text-ink">
                   {cab.name}
@@ -131,22 +119,6 @@ export function DangerZone({ api, arcade, cabs, isOwner, publicURL, act }: Dange
                   </button>
                 </div>
               </div>
-              {pairCodes[cab.id] ? (
-                <div className="space-y-2">
-                  <p className="text-xs leading-relaxed text-amber-200">
-                    Token revoked for {cab.name}. On the cab&apos;s PC, run{" "}
-                    <code className="font-mono text-ink">
-                      stream-cab-daemon.exe pair -server-url {publicURL}
-                    </code>{" "}
-                    and enter this single-use pairing code
-                    {pairCodes[cab.id].expiresAt
-                      ? ` (valid until ${new Date(pairCodes[cab.id].expiresAt!).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })})`
-                      : " (valid for 15 minutes)"}
-                    :
-                  </p>
-                  <CopyRow text={pairCodes[cab.id].code} />
-                </div>
-              ) : null}
             </li>
           ))}
           {isOwner ? (

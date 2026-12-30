@@ -8,13 +8,13 @@ import { type ConfirmDialogOptions, useConfirmDialog } from "../ConfirmDialog";
 import { CabDiagnostics } from "./CabDiagnostics";
 import { CabLogViewer } from "./CabLogViewer";
 import { CabRecording } from "./CabRecording";
-import { CabSetupChecklist, installOneLiner } from "./CabSetupChecklist";
+import { CabSetupChecklist } from "./CabSetupChecklist";
 import { CabStorageSettings } from "./CabStorageSettings";
 import { DetectionResult } from "./DetectionResult";
+import { PairPC } from "./PairPC";
 import {
   type Act,
   cardClass,
-  CopyRow,
   Field,
   inputClass,
   Notice,
@@ -31,7 +31,6 @@ export interface CabsSectionProps {
   games: GameProfile[];
   daemonVersion: string;
   publicURL: string;
-  githubRepo: string;
   act: Act;
   onRefresh: () => void | Promise<void>;
   openCabID: string;
@@ -41,7 +40,6 @@ export interface CabsSectionProps {
 export function CabsSection({
   cabs,
   publicURL,
-  githubRepo,
   openCabID,
   onOpenCab,
   ...rest
@@ -71,9 +69,7 @@ export function CabsSection({
           api={rest.api}
           act={rest.act}
           cabs={cabs}
-          daemonVersion={rest.daemonVersion}
           publicURL={publicURL}
-          githubRepo={githubRepo}
           onPaired={(cabID) => {
             setAdding(false);
             onOpenCab(cabID);
@@ -85,7 +81,6 @@ export function CabsSection({
           key={cab.id}
           {...rest}
           publicURL={publicURL}
-          githubRepo={githubRepo}
           cab={cab}
           open={openCabID === cab.id}
           onToggle={() => onOpenCab(openCabID === cab.id ? "" : cab.id)}
@@ -106,25 +101,16 @@ function AddCab({
   api,
   act,
   cabs,
-  daemonVersion,
   publicURL,
-  githubRepo,
   onPaired,
-}: Pick<CabsSectionProps, "api" | "act" | "cabs" | "daemonVersion" | "publicURL" | "githubRepo"> & {
+}: Pick<CabsSectionProps, "api" | "act" | "cabs" | "publicURL"> & {
   onPaired: (cabID: string) => void;
 }) {
   const [name, setName] = useState("");
   const [customID, setCustomID] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const [regenerating, setRegenerating] = useState(false);
-  const [created, setCreated] = useState<{
-    id: string;
-    name: string;
-    pairingCode: string;
-    expiresAt?: string;
-  } | null>(null);
+  const [created, setCreated] = useState<{ id: string; name: string } | null>(null);
   const id = customID ?? slugify(name, 49);
-  const oneLiner = installOneLiner(publicURL, githubRepo, daemonVersion);
 
   useEffect(() => {
     if (!created) return;
@@ -137,26 +123,9 @@ function AddCab({
     setCreating(true);
     await act(async () => {
       const res = await api.createCab({ id, name: name.trim() });
-      setCreated({
-        id: res.cab.id,
-        name: res.cab.name,
-        pairingCode: res.pairing_code ?? "",
-        expiresAt: res.pairing_expires_at,
-      });
+      setCreated({ id: res.cab.id, name: res.cab.name });
     });
     setCreating(false);
-  };
-
-  const regenerate = async () => {
-    if (!created) return;
-    setRegenerating(true);
-    await act(async () => {
-      const res = await api.createCabPairingCode(created.id);
-      setCreated((prev) =>
-        prev ? { ...prev, pairingCode: res.pairing_code, expiresAt: res.expires_at } : prev,
-      );
-    });
-    setRegenerating(false);
   };
 
   return (
@@ -207,41 +176,7 @@ function AddCab({
         </form>
       )}
 
-      <ol className="list-decimal space-y-4 pl-5 text-sm text-muted marker:font-semibold marker:text-ink">
-        <li className="space-y-2">
-          <p>On the cab&apos;s Windows PC, run this in PowerShell:</p>
-          <CopyRow text={oneLiner} />
-        </li>
-        <li className="space-y-2">
-          <p>When it asks for the pairing code, enter:</p>
-          {created ? (
-            <div className="space-y-2">
-              <CopyRow text={created.pairingCode} />
-              <div className="flex flex-wrap items-center gap-3">
-                <p className="text-xs text-amber-200">
-                  Single-use · valid for 15 minutes
-                  {created.expiresAt
-                    ? ` (until ${new Date(created.expiresAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })})`
-                    : ""}
-                  .
-                </p>
-                <button
-                  type="button"
-                  disabled={regenerating}
-                  onClick={() => void regenerate()}
-                  className={plainButton}
-                >
-                  {regenerating ? "Generating…" : "New code"}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <p className="text-xs text-subtle">
-              A short pairing code appears here once you add the cab.
-            </p>
-          )}
-        </li>
-      </ol>
+      {created ? <PairPC api={api} cabID={created.id} publicURL={publicURL} act={act} /> : null}
 
       <details className="text-xs leading-relaxed text-muted">
         <summary className="min-h-8 cursor-pointer font-medium text-ink">
@@ -250,8 +185,7 @@ function AddCab({
         <p className="mt-1">
           The daemon automatically syncs OBS WebSocket settings and reports any missing setup in the
           cab&apos;s checklist. For manual fallback on the PC, use{" "}
-          <code className="font-mono text-ink">stream-cab-daemon.exe setup</code> or{" "}
-          <code className="font-mono text-ink">configure-obs</code>.
+          <code className="font-mono text-ink">stream-cab-daemon.exe configure-obs</code>.
         </p>
       </details>
     </div>
@@ -268,7 +202,7 @@ interface CabForm {
 
 type CabCardProps = Pick<
   CabsSectionProps,
-  "api" | "games" | "daemonVersion" | "publicURL" | "githubRepo" | "act" | "onRefresh"
+  "api" | "games" | "daemonVersion" | "publicURL" | "act" | "onRefresh"
 > & {
   cab: AdminCabSummary;
   open: boolean;
@@ -282,7 +216,6 @@ function CabCard({
   games,
   daemonVersion,
   publicURL,
-  githubRepo,
   act,
   onRefresh,
   open,
@@ -292,19 +225,9 @@ function CabCard({
   // Only what was typed, so that a reload does not undo it. Kept here so closing the card does not either.
   const [edits, setEdits] = useState<Partial<CabForm>>({});
   const [saving, setSaving] = useState(false);
-  const [pairing, setPairing] = useState<{ code: string; expiresAt: string } | null>(null);
-  const [pairingBusy, setPairingBusy] = useState(false);
+  const [pairing, setPairing] = useState(false);
   const { job, runJob } = useCabJob(api);
   const isGone = useIsGone();
-
-  const generatePairingCode = async () => {
-    setPairingBusy(true);
-    await act(async () => {
-      const res = await api.createCabPairingCode(cab.id);
-      setPairing({ code: res.pairing_code, expiresAt: res.expires_at });
-    });
-    setPairingBusy(false);
-  };
 
   const saved: CabForm = {
     name: cab.name,
@@ -394,33 +317,16 @@ function CabCard({
           api={api}
           cab={cab}
           publicURL={publicURL}
-          githubRepo={githubRepo}
-          daemonVersion={daemonVersion}
           act={act}
           onRefresh={onRefresh}
-          onGeneratePairingCode={() => void generatePairingCode()}
         />
 
-        {pairing ? (
-          <div className="space-y-2 rounded-xl border border-accent/35 bg-accent/5 p-3.5 text-xs text-muted">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-ink">
-                New pairing code (keeps the current PC online until redeemed)
-              </span>
-              <button type="button" onClick={() => setPairing(null)} className={plainButton}>
-                Dismiss
-              </button>
-            </div>
-            <CopyRow text={pairing.code} />
-            <p className="text-amber-200">
-              Single-use · valid until{" "}
-              {new Date(pairing.expiresAt).toLocaleTimeString([], {
-                hour: "numeric",
-                minute: "2-digit",
-              })}
-              . Run this on the PC to pair:
+        {pairing && cab.online ? (
+          <div className="space-y-2 rounded-xl border border-accent/35 bg-accent/5 p-3.5">
+            <p className="text-xs font-semibold text-ink">
+              The current PC keeps working until the new one pairs.
             </p>
-            <CopyRow text={installOneLiner(publicURL, githubRepo, daemonVersion)} />
+            <PairPC api={api} cabID={cab.id} publicURL={publicURL} act={act} />
           </div>
         ) : null}
 
@@ -530,14 +436,17 @@ function CabCard({
             >
               Restart
             </button>
-            <button
-              type="button"
-              disabled={pairingBusy}
-              onClick={() => void generatePairingCode()}
-              className={plainButton}
-            >
-              {pairingBusy ? "Generating…" : "Generate pairing code"}
-            </button>
+            {/* An offline cab has the same steps in its setup checklist. */}
+            {cab.online ? (
+              <button
+                type="button"
+                aria-expanded={pairing}
+                onClick={() => setPairing((prev) => !prev)}
+                className={plainButton}
+              >
+                Pair another PC
+              </button>
+            ) : null}
           </div>
           {noDetection || noSplit ? (
             <p className="text-xs text-subtle">{noDetection || noSplit}</p>

@@ -42,7 +42,8 @@ There are three logs:
 - If a change affects what we store, log, or show to others, or for how long, update
   `web/src/entries/privacy.tsx` in the same change.
 - `/daemon/` routes skip the cross-site request check. They must accept only a cab token or a pairing
-  code, never a login cookie.
+  secret, never a login cookie. Starting a pairing needs neither, so it must give out nothing until a
+  signed-in admin enters its code.
 
 ## Database
 

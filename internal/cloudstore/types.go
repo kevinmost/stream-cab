@@ -55,7 +55,6 @@ const (
 	InviteSuperAdmin    InviteKind = "super_admin"
 	InviteArcadeCreate  InviteKind = "arcade_create"
 	InviteArcadeCoAdmin InviteKind = "arcade_coadmin"
-	InviteCabPair       InviteKind = "cab_pair"
 )
 
 // InviteCode represents a single-use invite code for creating an arcade or joining as a co-admin.

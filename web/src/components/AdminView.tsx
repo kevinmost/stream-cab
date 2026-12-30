@@ -17,13 +17,12 @@ const POLL_INTERVAL_MS = 5_000;
 export interface AdminViewProps {
   api: ArcadeAPI;
   baseUrl: string;
-  githubRepo: string;
   onArcadeUpdated: (name: string) => void;
   /** Something changed that the rest of the page may show too. */
   onChanged: () => Promise<void>;
 }
 
-export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged }: AdminViewProps) {
+export function AdminView({ api, baseUrl, onArcadeUpdated, onChanged }: AdminViewProps) {
   const [data, setData] = useState<AdminOverviewResponse | null>(null);
   const [loadError, setLoadError] = useState("");
   const [actionError, setActionError] = useState("");
@@ -136,7 +135,6 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
         games={data.supported_games}
         daemonVersion={data.desired_daemon_version}
         publicURL={publicURL}
-        githubRepo={githubRepo}
         act={act}
         onRefresh={load}
         openCabID={openCabID}
@@ -156,7 +154,6 @@ export function AdminView({ api, baseUrl, githubRepo, onArcadeUpdated, onChanged
         arcade={data.arcade}
         cabs={data.cabs}
         isOwner={data.is_arcade_owner}
-        publicURL={publicURL}
         act={act}
       />
 

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"os/exec"
 	"syscall"
 	"time"
@@ -101,29 +100,4 @@ func buildRestartCmdLine(taskName string, includeEnd bool) string {
 		`cmd.exe /D /S /C "ping -n 4 127.0.0.1 >NUL & taskkill /F /IM stream-cab-daemon.exe >NUL 2>&1 & ping -n 2 127.0.0.1 >NUL & schtasks /Run /TN "%s""`,
 		taskName,
 	)
-}
-
-// restartTaskIfExists stops any other running stream-cab-daemon.exe process
-// and restarts the named Windows Scheduled Task if it exists.
-func restartTaskIfExists(taskName string) bool {
-	if taskName == "" {
-		return false
-	}
-	query := exec.Command("schtasks", "/Query", "/TN", taskName)
-	query.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if err := query.Run(); err != nil {
-		return false
-	}
-
-	kill := exec.Command("taskkill", "/F", "/FI", fmt.Sprintf("PID ne %d", os.Getpid()), "/IM", "stream-cab-daemon.exe")
-	kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = kill.Run()
-
-	end := exec.Command("schtasks", "/End", "/TN", taskName)
-	end.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	_ = end.Run()
-
-	run := exec.Command("schtasks", "/Run", "/TN", taskName)
-	run.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return run.Run() == nil
 }

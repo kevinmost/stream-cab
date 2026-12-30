@@ -2,16 +2,13 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -23,8 +20,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"golang.org/x/term"
 
 	"github.com/kevinmost/stream-cab/internal/daemon"
 	"github.com/kevinmost/stream-cab/internal/events"
@@ -156,7 +151,7 @@ func loadDaemonConfig(path string) (daemonConfig, error) {
 
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 	if cfg.ServerURL == "" {
-		return cfg, errors.New("server_url is required (run `stream-cab-daemon.exe setup` or set STREAM_CAB_SERVER_URL)")
+		return cfg, errors.New("server_url is required (run install-daemon.exe or set STREAM_CAB_SERVER_URL)")
 	}
 	allowInsecure := strings.EqualFold(strings.TrimSpace(os.Getenv("STREAM_CAB_ALLOW_INSECURE_HTTP")), "1") ||
 		strings.EqualFold(strings.TrimSpace(os.Getenv("STREAM_CAB_ALLOW_INSECURE_HTTP")), "true")
@@ -164,7 +159,7 @@ func loadDaemonConfig(path string) (daemonConfig, error) {
 		return cfg, err
 	}
 	if cfg.CabToken == "" {
-		return cfg, errors.New("cab_token is required (run `stream-cab-daemon.exe setup` or set STREAM_CAB_TOKEN)")
+		return cfg, errors.New("cab_token is required (run install-daemon.exe or set STREAM_CAB_TOKEN)")
 	}
 	if cfg.DVRRetentionHours <= 0 {
 		cfg.DVRRetentionHours = 6
@@ -263,20 +258,12 @@ func loadOBSConnectionSettings(path string) (daemonConfig, error) {
 }
 
 func main() {
+	exePath, _ := os.Executable()
+	if args, ok := installerArgs(exePath, os.Args[1:]); ok {
+		os.Exit(runInstallerCommand(args))
+	}
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
-		case "pair":
-			if err := runDaemonPair(os.Args[2:]); err != nil {
-				fmt.Fprintf(os.Stderr, "pair failed: %v\n", err)
-				os.Exit(1)
-			}
-			return
-		case "setup":
-			if err := runDaemonSetup(os.Args[2:]); err != nil {
-				fmt.Fprintf(os.Stderr, "setup failed: %v\n", err)
-				os.Exit(1)
-			}
-			return
 		case "configure-obs":
 			if err := runConfigureOBS(os.Args[2:]); err != nil {
 				fmt.Fprintf(os.Stderr, "configure-obs failed: %v\n", err)
@@ -306,7 +293,6 @@ func main() {
 	disableAutoSync := flag.Bool("disable-auto-sync", false, "Disable server-directed lockstep binary updates")
 	flag.Parse()
 
-	exePath, _ := os.Executable()
 	taskName := strings.TrimSpace(*taskNameFlag)
 	if exePath != "" {
 		if rolledBack, badVer, rbErr := updater.BeginStartupCheck(exePath, 2); rbErr != nil {
@@ -829,352 +815,6 @@ func waitForOBSConnected(ctx context.Context, client *obs.Client, timeout time.D
 	return errors.New("OBS Studio started, but WebSocket did not connect within 20 seconds.")
 }
 
-func runDaemonPair(args []string) error {
-	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
-	configPath := fs.String("config", "daemon.json", "Path to non-secret daemon.json")
-	serverURLFlag := fs.String("server-url", "", "Stream Cab server URL")
-	codeFlag := fs.String("code", "", "15-minute pairing code (e.g. CB-XXXX-XXXX)")
-	defaultTaskName := "StreamCab-Daemon"
-	if v := envOr("STREAM_CAB_TASK_NAME"); v != "" {
-		defaultTaskName = strings.TrimSpace(v)
-	}
-	taskName := fs.String("task-name", defaultTaskName, "Windows Scheduled Task name to restart after pairing")
-	noRestart := fs.Bool("no-restart", false, "Do not restart the Windows Scheduled Task after pairing")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	cfg := defaultDaemonConfig()
-	if raw, err := os.ReadFile(*configPath); err == nil {
-		_ = json.Unmarshal(raw, &cfg)
-	}
-	if v := strings.TrimSpace(*serverURLFlag); v != "" {
-		cfg.ServerURL = v
-	} else if v := strings.TrimSpace(envOr("STREAM_CAB_SERVER_URL", "SERVER_URL")); v != "" {
-		cfg.ServerURL = v
-	}
-	r := bufio.NewReader(os.Stdin)
-	if strings.TrimSpace(cfg.ServerURL) == "" {
-		cfg.ServerURL = promptText(r, "Stream Cab Server URL", "")
-	}
-	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
-	allowInsecure := strings.EqualFold(strings.TrimSpace(os.Getenv("STREAM_CAB_ALLOW_INSECURE_HTTP")), "1") ||
-		strings.EqualFold(strings.TrimSpace(os.Getenv("STREAM_CAB_ALLOW_INSECURE_HTTP")), "true")
-	if err := validateServerURL(cfg.ServerURL, allowInsecure); err != nil {
-		return err
-	}
-
-	code := strings.ToUpper(strings.TrimSpace(*codeFlag))
-	if code == "" {
-		code = strings.ToUpper(strings.TrimSpace(promptText(r, "Pairing code (e.g. CB-XXXX-XXXX)", "")))
-	}
-
-	payload, err := json.Marshal(map[string]string{"code": code})
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.ServerURL+"/daemon/v1/pair", bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("contact %s: %w", cfg.ServerURL, err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
-	if resp.StatusCode != http.StatusOK {
-		var errDoc struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(body, &errDoc) == nil && strings.TrimSpace(errDoc.Error) != "" {
-			return errors.New(errDoc.Error)
-		}
-		return fmt.Errorf("server returned HTTP %d", resp.StatusCode)
-	}
-	var paired struct {
-		CabID    string `json:"cab_id"`
-		CabName  string `json:"cab_name"`
-		CabToken string `json:"cab_token"`
-	}
-	if err := json.Unmarshal(body, &paired); err != nil || paired.CabToken == "" {
-		return errors.New("server returned an invalid pairing response")
-	}
-
-	vaultPath := filepath.Join(cfg.DataDir, "daemon-secrets.dpapi")
-	vault := secrets.DefaultVault(vaultPath)
-	var bundle secrets.Bundle
-	if secrets.NativeSupported() {
-		if existing, found, err := vault.Load(); err == nil && found {
-			bundle = existing
-		}
-	}
-	bundle.CabToken = paired.CabToken
-
-	// Best-effort silent OBS WebSocket sync (never prompts or restarts OBS).
-	if obsPath := obs.DefaultWebSocketConfigPath(); obsPath != "" {
-		if wsCfg, err := obs.ReadWebSocketConfig(obsPath); err == nil {
-			if wsCfg.Exists && wsCfg.ServerEnabled {
-				cfg.OBSWsURL = fmt.Sprintf("ws://127.0.0.1:%d", wsCfg.ServerPort)
-				if wsCfg.AuthRequired {
-					bundle.OBSWsPassword = wsCfg.ServerPassword
-				} else {
-					bundle.OBSWsPassword = ""
-				}
-			} else if !obs.IsOBSRunning() && (wsCfg.Exists || obs.FindOBSExecutable() != "") {
-				pw := bundle.OBSWsPassword
-				if pw == "" {
-					if gen, genErr := obs.GenerateWebSocketPassword(); genErr == nil {
-						pw = gen
-					}
-				}
-				port := wsCfg.ServerPort
-				if port <= 0 || port > 65535 {
-					port = obs.DefaultWebSocketPort
-				}
-				if pw != "" {
-					if err := obs.WriteWebSocketConfig(obsPath, port, pw); err == nil {
-						cfg.OBSWsURL = fmt.Sprintf("ws://127.0.0.1:%d", port)
-						bundle.OBSWsPassword = pw
-					}
-				}
-			}
-		}
-	}
-
-	if secrets.NativeSupported() {
-		if err := vault.Save(bundle); err != nil {
-			return err
-		}
-		pub := cfg
-		pub.CabToken = ""
-		pub.OBSWsPassword = ""
-		raw, _ := json.MarshalIndent(pub, "", "  ")
-		if err := os.WriteFile(*configPath, append(raw, '\n'), 0o644); err != nil {
-			return err
-		}
-	} else {
-		cfg.CabToken = bundle.CabToken
-		cfg.OBSWsPassword = bundle.OBSWsPassword
-		raw, _ := json.MarshalIndent(cfg, "", "  ")
-		if err := os.WriteFile(*configPath, append(raw, '\n'), 0o600); err != nil {
-			return err
-		}
-	}
-
-	if !*noRestart && restartTaskIfExists(*taskName) {
-		fmt.Printf("Restarted Windows Scheduled Task %q.\n", *taskName)
-	}
-	name := paired.CabName
-	if name == "" {
-		name = paired.CabID
-	}
-	fmt.Printf("Paired with %s! Finish setup from the arcade's Admin page.\n", name)
-	return nil
-}
-
-func runDaemonSetup(args []string) error {
-	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
-	configPath := fs.String("config", "daemon.json", "Path to non-secret daemon.json")
-	defaultTaskName := "StreamCab-Daemon"
-	if v := envOr("STREAM_CAB_TASK_NAME"); v != "" {
-		defaultTaskName = strings.TrimSpace(v)
-	}
-	taskName := fs.String("task-name", defaultTaskName, "Windows Scheduled Task name to restart after saving ('' disables auto-restart)")
-	noRestart := fs.Bool("no-restart", false, "Do not restart the Windows Scheduled Task after saving")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	cfg := defaultDaemonConfig()
-	if raw, err := os.ReadFile(*configPath); err == nil {
-		_ = json.Unmarshal(raw, &cfg)
-	}
-	if cfg.DVRRetentionHours <= 0 {
-		cfg.DVRRetentionHours = 6
-	}
-	if cfg.DVRChunkMinutes <= 0 {
-		cfg.DVRChunkMinutes = 5
-	}
-
-	vaultPath := filepath.Join(cfg.DataDir, "daemon-secrets.dpapi")
-	vault := secrets.DefaultVault(vaultPath)
-	var existing secrets.Bundle
-	if secrets.NativeSupported() {
-		if b, found, err := vault.Load(); err == nil && found {
-			existing = b
-		}
-	}
-
-	r := bufio.NewReader(os.Stdin)
-	fmt.Println("=== Stream Cab Daemon Setup ===")
-	if secrets.NativeSupported() {
-		fmt.Printf("Secrets (cab_token, obs_ws_password) will be sealed with Windows DPAPI into %s\n", vaultPath)
-		fmt.Println("Zero Google OAuth secrets or player refresh tokens are ever stored on this PC.")
-	}
-	fmt.Println()
-
-	// Step A: Auto-detect or bootstrap OBS WebSocket settings from config.json.
-	bundle := existing
-	obsWSConfigured := false
-	obsWroteConfigFile := false
-	obsWSPath := obs.DefaultWebSocketConfigPath()
-	if obsWSPath != "" {
-		wsCfg, readErr := obs.ReadWebSocketConfig(obsWSPath)
-		if readErr == nil && wsCfg.Exists && wsCfg.ServerEnabled {
-			authLabel := "disabled"
-			if wsCfg.AuthRequired {
-				authLabel = "enabled (password loaded)"
-			}
-			fmt.Printf("Detected OBS WebSocket settings in %s\n", wsCfg.Path)
-			fmt.Printf("  Port: %d · Auth: %s\n", wsCfg.ServerPort, authLabel)
-			if promptYesNo(r, "Use auto-detected OBS WebSocket settings?", true) {
-				cfg.OBSWsURL = fmt.Sprintf("ws://127.0.0.1:%d", wsCfg.ServerPort)
-				if wsCfg.AuthRequired {
-					bundle.OBSWsPassword = wsCfg.ServerPassword
-				} else {
-					bundle.OBSWsPassword = ""
-				}
-				obsWSConfigured = true
-				fmt.Println()
-			}
-		} else if readErr == nil {
-			obsStudioDir := filepath.Dir(filepath.Dir(filepath.Dir(obsWSPath)))
-			if _, statErr := os.Stat(obsStudioDir); statErr == nil {
-				fmt.Printf("OBS WebSocket is not enabled yet (%s).\n", obsWSPath)
-				if promptYesNo(r, "Enable OBS WebSocket automatically in OBS config.json?", true) {
-					skip := false
-					if obs.IsOBSRunning() {
-						fmt.Println("OBS Studio is currently running (it overwrites config.json when it closes).")
-						fmt.Print("Please close OBS Studio, then press Enter (or type 'skip' to configure manually): ")
-						line, _ := r.ReadString('\n')
-						if strings.EqualFold(strings.TrimSpace(line), "skip") {
-							skip = true
-						}
-					}
-					if !skip {
-						pw := existing.OBSWsPassword
-						if pw == "" {
-							gen, genErr := obs.GenerateWebSocketPassword()
-							if genErr != nil {
-								return genErr
-							}
-							pw = gen
-						}
-						if err := obs.WriteWebSocketConfig(obsWSPath, obs.DefaultWebSocketPort, pw); err != nil {
-							fmt.Printf("  Warning: could not update %s (%v); falling back to manual entry.\n\n", obsWSPath, err)
-						} else {
-							cfg.OBSWsURL = fmt.Sprintf("ws://127.0.0.1:%d", obs.DefaultWebSocketPort)
-							bundle.OBSWsPassword = pw
-							obsWSConfigured = true
-							obsWroteConfigFile = true
-							fmt.Printf("Enabled OBS WebSocket on ws://127.0.0.1:%d with a generated password saved to your daemon vault.\n", obs.DefaultWebSocketPort)
-							fmt.Println("Start (or restart) OBS Studio for the WebSocket server to activate.")
-							fmt.Println()
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// Step B: Prompt core settings.
-	cfg.ServerURL = promptText(r, "Stream Cab Server URL", cfg.ServerURL)
-	if !obsWSConfigured {
-		cfg.OBSWsURL = promptText(r, "OBS WebSocket URL", cfg.OBSWsURL)
-	}
-
-	bundle.CabToken = promptSecret(r, "Cab Daemon Token (from Admin UI)", existing.CabToken, true)
-	if !obsWSConfigured {
-		bundle.OBSWsPassword = promptSecret(r, "OBS WebSocket Password (blank if disabled)", existing.OBSWsPassword, false)
-	}
-
-	cfg.DVRRetentionHours = promptInt(r, "DVR local retention in hours", cfg.DVRRetentionHours, 1)
-	cfg.DVRChunkMinutes = promptInt(r, "DVR chunk split interval in minutes", cfg.DVRChunkMinutes, 1)
-	cfg.AutoStartRecording = boolPtr(promptYesNo(r, "Auto-start OBS Recording when connected?", autoStartEnabled(cfg)))
-
-	if secrets.NativeSupported() {
-		if err := vault.Save(bundle); err != nil {
-			return err
-		}
-		pub := cfg
-		pub.CabToken = ""
-		pub.OBSWsPassword = ""
-		raw, _ := json.MarshalIndent(pub, "", "  ")
-		if err := os.WriteFile(*configPath, append(raw, '\n'), 0o644); err != nil {
-			return err
-		}
-		fmt.Printf("\nSaved encrypted secrets to %s (Windows DPAPI).\n", vaultPath)
-		fmt.Printf("Saved non-secret settings to %s.\n", *configPath)
-	} else {
-		cfg.CabToken = bundle.CabToken
-		cfg.OBSWsPassword = bundle.OBSWsPassword
-		raw, _ := json.MarshalIndent(cfg, "", "  ")
-		if err := os.WriteFile(*configPath, append(raw, '\n'), 0o600); err != nil {
-			return err
-		}
-		fmt.Printf("\nSaved daemon config to %s (mode 0600).\n", *configPath)
-	}
-
-	// Step C: Live OBS DVR profile inspection & configuration.
-	obsConfiguredLive := false
-	if !obsWroteConfigFile {
-		connCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		client, closeFn, connErr := obs.ConnectOnce(connCtx, cfg.OBSWsURL, bundle.OBSWsPassword, nil)
-		cancel()
-		if connErr == nil {
-			func() {
-				defer closeFn()
-				opCtx, opCancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer opCancel()
-				report, inspErr := client.InspectDVRProfile(opCtx, cfg.DVRChunkMinutes, cfg.DVRDir)
-				if inspErr != nil {
-					fmt.Printf("\nCould not inspect OBS profile (%v).\n", inspErr)
-					return
-				}
-				obsConfiguredLive = true
-				if len(report.Changes) == 0 {
-					name := report.ProfileName
-					if name == "" {
-						name = "(active)"
-					}
-					fmt.Printf("\n✓ OBS profile %q is already configured for Stream Cab MKV DVR!\n", name)
-					return
-				}
-				printOBSProfileDiff(report)
-				if promptYesNo(r, "Apply these OBS DVR settings automatically now?", true) {
-					res, cfgErr := client.ConfigureDVRProfile(opCtx, obs.ConfigureDVROptions{
-						ChunkMinutes:     cfg.DVRChunkMinutes,
-						RecordDir:        cfg.DVRDir,
-						RestartRecording: autoStartEnabled(cfg),
-					})
-					if cfgErr != nil {
-						fmt.Printf("  Warning: failed to apply OBS settings: %v\n", cfgErr)
-						return
-					}
-					printOBSConfigureResult(res)
-				}
-			}()
-		}
-	}
-
-	// Step D: Restart Windows Scheduled Task if enabled.
-	if !*noRestart && restartTaskIfExists(*taskName) {
-		fmt.Printf("Restarted Windows Scheduled Task %q with updated settings.\n", *taskName)
-	}
-
-	if !obsConfiguredLive {
-		fmt.Println("\nOBS Studio is not reachable right now. Once OBS is open, run:")
-		fmt.Println("  stream-cab-daemon.exe configure-obs")
-		fmt.Println("\n(Or configure manually: Settings → Output → Advanced → Recording Format: .mkv + Automatic File Splitting by Time)")
-	}
-	fmt.Println("\nDaemon setup complete!")
-	return nil
-}
-
 func newReleaseUpdater(repo, currentVersion, githubToken string, logger *slog.Logger) *updater.Updater {
 	return &updater.Updater{
 		Repo:             repo,
@@ -1245,23 +885,6 @@ func promptText(r *bufio.Reader, label, def string) string {
 	}
 }
 
-func promptInt(r *bufio.Reader, label string, def, minVal int) int {
-	for {
-		fmt.Printf("%s [%d]: ", label, def)
-		line, _ := r.ReadString('\n')
-		val := strings.TrimSpace(line)
-		if val == "" {
-			return def
-		}
-		n, err := strconv.Atoi(val)
-		if err != nil || n < minVal {
-			fmt.Printf("  Please enter a whole number >= %d.\n", minVal)
-			continue
-		}
-		return n
-	}
-}
-
 func promptYesNo(r *bufio.Reader, label string, def bool) bool {
 	hint := "Y/n"
 	if !def {
@@ -1280,49 +903,6 @@ func promptYesNo(r *bufio.Reader, label string, def bool) bool {
 		default:
 			fmt.Println("  Please enter y or n.")
 		}
-	}
-}
-
-func promptSecret(r *bufio.Reader, label, existing string, required bool) string {
-	for {
-		if existing != "" {
-			if required {
-				fmt.Printf("%s [Enter to keep existing]: ", label)
-			} else {
-				fmt.Printf("%s [Enter to keep existing, '-' to clear]: ", label)
-			}
-		} else {
-			fmt.Printf("%s: ", label)
-		}
-		var val string
-		fd := int(os.Stdin.Fd())
-		if term.IsTerminal(fd) {
-			raw, err := term.ReadPassword(fd)
-			fmt.Println()
-			if err != nil && !errors.Is(err, os.ErrClosed) {
-				line, _ := r.ReadString('\n')
-				val = strings.TrimSpace(line)
-			} else {
-				val = strings.TrimSpace(string(raw))
-			}
-		} else {
-			line, _ := r.ReadString('\n')
-			val = strings.TrimSpace(line)
-		}
-		if !required && existing != "" && val == "-" {
-			return ""
-		}
-		if val == "" {
-			if existing != "" {
-				return existing
-			}
-			if !required {
-				return ""
-			}
-			fmt.Println("  This field is required.")
-			continue
-		}
-		return val
 	}
 }
 

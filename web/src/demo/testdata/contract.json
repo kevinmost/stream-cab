@@ -43,17 +43,7 @@
         "recording_active": "boolean",
         "split_supported": "boolean",
         "updated_at": "string"
-      },
-      "cab_token": "string",
-      "pairing_code": "string",
-      "pairing_expires_at": "string"
-    },
-    "status": 201
-  },
-  "createCabPairingCode": {
-    "body": {
-      "expires_at": "string",
-      "pairing_code": "string"
+      }
     },
     "status": 201
   },
@@ -624,6 +614,12 @@
     },
     "status": 200
   },
+  "pairCab": {
+    "body": {
+      "ok": "boolean"
+    },
+    "status": 200
+  },
   "removeArcadeAdmin": {
     "body": {
       "ok": "boolean"
@@ -676,9 +672,7 @@
   },
   "rotateCabToken": {
     "body": {
-      "cab_token": "string",
-      "pairing_code": "string",
-      "pairing_expires_at": "string"
+      "ok": "boolean"
     },
     "status": 200
   },

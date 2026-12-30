@@ -34,7 +34,3 @@ func prepareRestart(_ string, stop func(), logger *slog.Logger) (func(), error) 
 		}
 	}, nil
 }
-
-func restartTaskIfExists(_ string) bool {
-	return false
-}

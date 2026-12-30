@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
-	"github.com/kevinmost/stream-cab/internal/crypto"
 	"github.com/kevinmost/stream-cab/internal/daemon"
 	"github.com/kevinmost/stream-cab/internal/logging"
 	"github.com/kevinmost/stream-cab/internal/media"
@@ -548,7 +547,6 @@ func TestAdminSavesDoNotRestoreStaleCab(t *testing.T) {
 			defer resp.Body.Close()
 			var out struct {
 				Cab      cloudstore.Cab `json:"cab"`
-				CabToken string         `json:"cab_token"`
 			}
 			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 				t.Fatal(err)
@@ -575,7 +573,11 @@ func TestAdminSavesDoNotRestoreStaleCab(t *testing.T) {
 
 			wantHash := e.cab.DaemonTokenHash
 			if tc.method == http.MethodPost {
-				wantHash = crypto.HashToken(out.CabToken)
+				// A token that no PC has, until one pairs.
+				if cab.DaemonTokenHash == wantHash {
+					t.Error("rotating did not change the token")
+				}
+				return
 			} else {
 				if tc.name == "rename while token rotated" {
 					wantHash = rotatedHash

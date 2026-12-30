@@ -237,14 +237,8 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	if err != nil || cabResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create cab failed: status=%v err=%v", cabResp.StatusCode, err)
 	}
-	var createdCab struct {
-		CabToken string `json:"cab_token"`
-	}
-	_ = json.NewDecoder(cabResp.Body).Decode(&createdCab)
 	_ = cabResp.Body.Close()
-	if createdCab.CabToken == "" {
-		t.Fatal("expected cab_token")
-	}
+	cabToken := pairTestPC(t, ts.URL, ownerCl, "club-arcade", "club-cab-1")
 
 	// 4. Alice sees access status "none" and zero PII in /me.
 	meResp, _ := aliceCl.Get(ts.URL + "/api/arcades/club-arcade/me")
@@ -340,7 +334,7 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	// 6. Daemon heartbeat, sprite PUT, and DVR timeline sync.
 	daemonDo := func(method, path string, body io.Reader, ct string) *http.Response {
 		req, _ := http.NewRequest(method, ts.URL+path, body)
-		req.Header.Set("Authorization", "Bearer "+createdCab.CabToken)
+		req.Header.Set("Authorization", "Bearer "+cabToken)
 		if ct != "" {
 			req.Header.Set("Content-Type", ct)
 		}
@@ -380,7 +374,7 @@ func TestZeroPIIAuthInvitesAndPrivateClips(t *testing.T) {
 	}
 	tunClient := tunnel.NewClient(tunnel.ClientConfig{
 		ServerURL: ts.URL,
-		Token:     createdCab.CabToken,
+		Token:     cabToken,
 		Roots: map[string]tunnel.Root{
 			tunnel.RootSprites: {Dir: func() string { return cabSpritesDir }},
 			tunnel.RootClips:   {Dir: func() string { return cabClipsDir }},
