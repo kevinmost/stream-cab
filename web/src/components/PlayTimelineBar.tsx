@@ -19,13 +19,13 @@ import {
 } from "./playTimelineMath";
 import { TimelineHoverCard } from "./TimelineHoverCard";
 import {
-  LANE_LABEL_SIZE,
-  computeLaneLabelPlacements,
   formatShortPlayerLabel,
   getPlayerColor,
   playerBadge,
   playerColorKey,
+  segmentLabelPadding,
 } from "./timelinePlayerStyle";
+import { useSegmentAnchor } from "./useSegmentAnchor";
 
 export interface PlayTimelineBarProps {
   timeline: PlayTimeline;
@@ -33,11 +33,6 @@ export interface PlayTimelineBarProps {
   offline?: boolean;
   /** True when tapping a block toggles its tooltip. */
   interactive?: boolean;
-}
-
-interface AnchorState {
-  key: string;
-  anchorX: number;
 }
 
 /** Room that the "Now" label and half of a clock label need. */
@@ -65,8 +60,8 @@ export function PlayTimelineBar({
   const hasSpans = layout.lanes[1].length > 0 || layout.lanes[2].length > 0;
   const hours = Math.max(1, Math.round(layout.spanMs / 3_600_000));
 
-  const [hovered, setHovered] = useState<AnchorState | null>(null);
-  const [selected, setSelected] = useState<AnchorState | null>(null);
+  const [hovered, setHovered] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
   const [hoveredPlayerKey, setHoveredPlayerKey] = useState<string | null>(null);
   const [pinnedPlayerKey, setPinnedPlayerKey] = useState<string | null>(null);
   const [scrolledBack, setScrolledBack] = useState(false);
@@ -84,7 +79,7 @@ export function PlayTimelineBar({
   const didDragRef = useRef(false);
 
   const activePlayerKey = hoveredPlayerKey ?? pinnedPlayerKey;
-  const activeCardState = hovered ?? selected;
+  const activeCardKey = hovered ?? selected;
 
   const spanLookup = useMemo(() => {
     const map = new Map<string, LayoutPlaySpan>();
@@ -94,35 +89,10 @@ export function PlayTimelineBar({
     return map;
   }, [layout]);
 
-  const activeCardItem = activeCardState ? spanLookup.get(activeCardState.key) ?? null : null;
+  const activeCardItem = activeCardKey ? spanLookup.get(activeCardKey) ?? null : null;
+  const activeCardAnchor = useSegmentAnchor(rootRef, scrollRef, activeCardKey);
 
   const canvasPx = (layout.canvasWidthPct / 100) * Math.max(1, viewportPx);
-
-  const lanePlacements = useMemo(() => {
-    if (timeline.anonymized) {
-      return { 1: [], 2: [] };
-    }
-    return {
-      1: computeLaneLabelPlacements(
-        layout.lanes[1].map((item) => ({
-          leftPct: item.leftPct,
-          widthPct: item.widthPct,
-          displayLabel: formatShortPlayerLabel(rawSpanLabel(item)),
-        })),
-        canvasPx,
-        LANE_LABEL_SIZE,
-      ),
-      2: computeLaneLabelPlacements(
-        layout.lanes[2].map((item) => ({
-          leftPct: item.leftPct,
-          widthPct: item.widthPct,
-          displayLabel: formatShortPlayerLabel(rawSpanLabel(item)),
-        })),
-        canvasPx,
-        LANE_LABEL_SIZE,
-      ),
-    };
-  }, [canvasPx, layout, timeline.anonymized]);
 
   useEffect(() => {
     const rootEl = rootRef.current;
@@ -194,13 +164,6 @@ export function PlayTimelineBar({
     };
   }, [hovered, selected]);
 
-  const computeAnchorX = (el: HTMLElement): number => {
-    const rootRect = rootRef.current?.getBoundingClientRect();
-    const rect = el.getBoundingClientRect();
-    if (!rootRect) return 0;
-    return rect.left + rect.width / 2 - rootRect.left;
-  };
-
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
@@ -271,7 +234,7 @@ export function PlayTimelineBar({
   };
 
   const activeCardDetails = useMemo(() => {
-    if (!activeCardItem || !activeCardState) return null;
+    if (!activeCardItem) return null;
     const startLabel = formatClockTime(Date.parse(activeCardItem.span.start_time), timezone, false);
     const endLabel = formatClockTime(Date.parse(activeCardItem.span.end_time), timezone, false);
     const dur = formatPlaySpanDuration(activeCardItem.span.start_time, activeCardItem.span.end_time);
@@ -304,7 +267,7 @@ export function PlayTimelineBar({
       dotClass: color.dot,
       badge,
     };
-  }, [activeCardItem, activeCardState, timeline.anonymized, timezone]);
+  }, [activeCardItem, timeline.anonymized, timezone]);
 
   return (
     <div
@@ -316,9 +279,9 @@ export function PlayTimelineBar({
           : `Play timeline over the last ${hours} hours`
       }
     >
-      {activeCardDetails && activeCardState ? (
+      {activeCardDetails && activeCardAnchor ? (
         <TimelineHoverCard
-          anchorX={activeCardState.anchorX}
+          anchor={activeCardAnchor}
           containerWidth={rootWidthPx}
           title={activeCardDetails.title}
           badge={activeCardDetails.badge}
@@ -372,7 +335,7 @@ export function PlayTimelineBar({
               {([1, 2] as const).map((side) => (
                 <div key={side} className="relative flex h-5 items-center">
                   <div className="relative h-4 w-full">
-                    {layout.lanes[side].map((item, idx) => {
+                    {layout.lanes[side].map((item) => {
                       const tooltip = formatPlaySpanTooltip(item.span, timeline.anonymized, timezone);
                       const fullLabel = rawSpanLabel(item);
                       const shortLabel = formatShortPlayerLabel(fullLabel) || fullLabel;
@@ -389,151 +352,80 @@ export function PlayTimelineBar({
                         basicMode: item.span.basic_mode,
                         anonymized: timeline.anonymized,
                       });
-                      const placement = lanePlacements[side][idx];
-                      const isActiveSpan = activeCardState?.key === item.key;
-                      const isPeeked =
-                        !timeline.anonymized &&
-                        isActiveSpan &&
-                        Boolean(placement) &&
-                        placement.mode !== "inside";
+                      const isActiveSpan = activeCardKey === item.key;
                       const dimmed = Boolean(activePlayerKey) && activePlayerKey !== pKey;
                       const emphasized = Boolean(activePlayerKey) && activePlayerKey === pKey;
 
-                      const padClass = isPeeked
-                        ? "px-1.5"
-                        : placement?.mode === "inside-tight"
-                          ? "px-0.5"
-                          : placement?.mode === "inside"
-                            ? "px-1.5"
-                            : "px-0";
+                      const labelPadding = timeline.anonymized
+                        ? null
+                        : segmentLabelPadding(shortLabel, (item.widthPct / 100) * canvasPx);
 
-                      const cls = `absolute inset-y-0 flex items-center rounded-sm border text-left transition-opacity ${padClass} ${
-                        isPeeked
-                          ? `z-20 overflow-hidden shadow-float ${color.barPeek}`
-                          : `overflow-clip ${color.bar} ${color.barHover}`
-                      } ${dimmed ? "opacity-25" : ""} ${
-                        emphasized ? "brightness-115 ring-1 ring-white/80" : ""
-                      } ${isActiveSpan && !isPeeked ? "z-10 ring-1 ring-white/85" : ""}`;
+                      const cls = `absolute inset-y-0 flex items-center overflow-clip rounded-sm border text-left transition-opacity ${labelPadding ?? "px-0"} ${color.bar} ${color.barHover} ${
+                        dimmed ? "opacity-25" : ""
+                      } ${emphasized ? "brightness-115 ring-1 ring-white/80" : ""} ${
+                        isActiveSpan ? "z-10 ring-1 ring-white/85" : ""
+                      }`;
+                      const style = { left: `${item.leftPct}%`, width: `${item.widthPct}%` };
 
-                      const style =
-                        isPeeked && placement
-                          ? placement.peekAnchor === "right"
-                            ? {
-                                right: `${Math.max(0, 100 - (item.leftPct + item.widthPct))}%`,
-                                left: "auto",
-                                width: "auto",
-                                minWidth: `${item.widthPct}%`,
-                                maxWidth: "200px",
-                              }
-                            : {
-                                left: `${item.leftPct}%`,
-                                width: "auto",
-                                minWidth: `${item.widthPct}%`,
-                                maxWidth: "200px",
-                              }
-                          : { left: `${item.leftPct}%`, width: `${item.widthPct}%` };
-
-                      const showInsideLabel =
-                        !timeline.anonymized &&
-                        (isPeeked ||
-                          placement?.mode === "inside" ||
-                          placement?.mode === "inside-tight");
-
-                      const labelNode = showInsideLabel ? (
-                        <span
-                          className={
-                            isPeeked
-                              ? "whitespace-nowrap text-[11px] font-medium leading-none"
-                              : "sticky left-0 max-w-full truncate text-[11px] font-medium leading-3.5"
-                          }
-                        >
+                      const labelNode = labelPadding ? (
+                        <span className="sticky left-0 max-w-full truncate text-[11px] font-medium leading-3.5">
                           {shortLabel}
                         </span>
                       ) : null;
 
-                      const spillNode =
-                        !timeline.anonymized &&
-                        !isPeeked &&
-                        placement &&
-                        (placement.mode === "outside-right" || placement.mode === "outside-left") ? (
-                          <span
-                            aria-hidden="true"
-                            className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-medium leading-3.5 transition-opacity ${color.spillText} ${
-                              dimmed ? "opacity-25" : ""
-                            }`}
-                            style={
-                              placement.mode === "outside-right"
-                                ? {
-                                    left: `calc(${item.leftPct + item.widthPct}% + 4px)`,
-                                    maxWidth: `${placement.maxWidthPx}px`,
-                                  }
-                                : {
-                                    right: `calc(${Math.max(0, 100 - item.leftPct)}% + 4px)`,
-                                    maxWidth: `${placement.maxWidthPx}px`,
-                                  }
-                            }
-                          >
-                            {shortLabel}
-                          </span>
-                        ) : null;
-
                       const onEnter = (e: ReactPointerEvent<HTMLElement>) => {
                         if (e.pointerType === "touch" || didDragRef.current) return;
-                        setHovered({ key: item.key, anchorX: computeAnchorX(e.currentTarget) });
+                        setHovered(item.key);
                       };
                       const onLeave = (e: ReactPointerEvent<HTMLElement>) => {
                         if (e.pointerType === "touch") return;
-                        setHovered((prev) => (prev?.key === item.key ? null : prev));
+                        setHovered((prev) => (prev === item.key ? null : prev));
                       };
                       const onFocus = (e: ReactFocusEvent<HTMLElement>) => {
-                        setHovered({ key: item.key, anchorX: computeAnchorX(e.currentTarget) });
+                        // A tap also focuses, but shows the card by selecting.
+                        if (e.currentTarget.matches(":focus-visible")) setHovered(item.key);
                       };
                       const onBlur = () => {
-                        setHovered((prev) => (prev?.key === item.key ? null : prev));
+                        setHovered((prev) => (prev === item.key ? null : prev));
                       };
 
                       if (interactive) {
-                        const isSelected = selected?.key === item.key;
+                        const isSelected = selected === item.key;
                         return (
-                          <div key={item.key} className="contents">
-                            <button
-                              type="button"
-                              aria-label={tooltip}
-                              aria-pressed={isSelected}
-                              onPointerEnter={onEnter}
-                              onPointerLeave={onLeave}
-                              onFocus={onFocus}
-                              onBlur={onBlur}
-                              onClick={(e) => {
-                                if (didDragRef.current) return;
-                                const anchorX = computeAnchorX(e.currentTarget);
-                                setSelected((prev) =>
-                                  prev?.key === item.key ? null : { key: item.key, anchorX },
-                                );
-                              }}
-                              className={`${cls} cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-white`}
-                              style={style}
-                            >
-                              {labelNode}
-                            </button>
-                            {spillNode}
-                          </div>
+                          <button
+                            key={item.key}
+                            data-segment={item.key}
+                            type="button"
+                            aria-label={tooltip}
+                            aria-pressed={isSelected}
+                            onPointerEnter={onEnter}
+                            onPointerLeave={onLeave}
+                            onFocus={onFocus}
+                            onBlur={onBlur}
+                            onClick={() => {
+                              if (didDragRef.current) return;
+                              setSelected((prev) => (prev === item.key ? null : item.key));
+                            }}
+                            className={`${cls} cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-white`}
+                            style={style}
+                          >
+                            {labelNode}
+                          </button>
                         );
                       }
 
                       return (
-                        <div key={item.key} className="contents">
-                          <span
-                            aria-label={tooltip}
-                            onPointerEnter={onEnter}
-                            onPointerLeave={onLeave}
-                            className={cls}
-                            style={style}
-                          >
-                            {labelNode}
-                          </span>
-                          {spillNode}
-                        </div>
+                        <span
+                          key={item.key}
+                          data-segment={item.key}
+                          aria-label={tooltip}
+                          onPointerEnter={onEnter}
+                          onPointerLeave={onLeave}
+                          className={cls}
+                          style={style}
+                        >
+                          {labelNode}
+                        </span>
                       );
                     })}
                   </div>

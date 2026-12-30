@@ -46,13 +46,13 @@ import { DvrPickList } from "./DvrPickList";
 import { DvrSaveBar } from "./DvrSaveBar";
 import { TimelineHoverCard } from "./TimelineHoverCard";
 import {
-  LANE_LABEL_SIZE,
-  computeLaneLabelPlacements,
   formatShortPlayerLabel,
   getPlayerColor,
   playerBadge,
   playerColorKey,
+  segmentLabelPadding,
 } from "./timelinePlayerStyle";
+import { useSegmentAnchor } from "./useSegmentAnchor";
 
 export { spriteStyle };
 
@@ -335,7 +335,6 @@ export function DvrTimeline({
   const [hoveredPill, setHoveredPill] = useState<{
     kind: "player" | "song";
     key: string;
-    anchorX: number;
   } | null>(null);
   const [hoveredPlayerKey, setHoveredPlayerKey] = useState<string | null>(null);
   const [selectedPlayerKey, setSelectedPlayerKey] = useState<string | null>(null);
@@ -1492,42 +1491,6 @@ export function DvrTimeline({
   const activePlayerKey = hoveredPlayerKey ?? selectedPlayerKey;
   const dvrPlayers = useMemo(() => summarizeDvrPlayers(sideLanes), [sideLanes]);
   const sessionsInTimeline = useMemo(() => buildDvrSessionList(sideLanes), [sideLanes]);
-  const lanePlacements = useMemo(() => {
-    const out: Record<
-      1 | 2,
-      {
-        players: ReturnType<typeof computeLaneLabelPlacements>;
-        songs: ReturnType<typeof computeLaneLabelPlacements>;
-      }
-    > = {
-      1: { players: [], songs: [] },
-      2: { players: [], songs: [] },
-    };
-    for (const lane of sideLanes) {
-      out[lane.side] = {
-        players: computeLaneLabelPlacements(
-          lane.players.map((p) => ({
-            leftPct: p.leftPct,
-            widthPct: p.widthPct,
-            displayLabel: p.shortLabel,
-          })),
-          innerTrackWidthPx,
-          LANE_LABEL_SIZE,
-        ),
-        songs: computeLaneLabelPlacements(
-          lane.songs.map((s) => ({
-            leftPct: s.leftPct,
-            widthPct: s.widthPct,
-            displayLabel: s.pillLabel,
-          })),
-          innerTrackWidthPx,
-          LANE_LABEL_SIZE,
-        ),
-      };
-    }
-    return out;
-  }, [innerTrackWidthPx, sideLanes]);
-
   const hudTsMs = showScrubOverlay ? previewTsMs : effectivePlayheadMs;
   const hudContext = useMemo(
     () => findActiveTimelineContext(hudTsMs, sideLanes),
@@ -1537,13 +1500,6 @@ export function DvrTimeline({
     () => (hoverMs !== null && videoPlaying ? findActiveTimelineContext(hoverMs, sideLanes) : null),
     [hoverMs, sideLanes, videoPlaying],
   );
-
-  const computePillAnchorX = (el: HTMLElement): number => {
-    const wrapRect = editorWrapRef.current?.getBoundingClientRect();
-    const rect = el.getBoundingClientRect();
-    if (!wrapRect) return 0;
-    return rect.left + rect.width / 2 - wrapRect.left;
-  };
 
   const hoveredCardDetails = useMemo(() => {
     if (!hoveredPill) return null;
@@ -1566,7 +1522,6 @@ export function DvrTimeline({
           subtitle: `${lane.label} · ${startStr}–${endStr}${dur ? ` · ${dur}` : ""}`,
           detail: "Click to select this set",
           dotClass: color.dot,
-          anchorX: hoveredPill.anchorX,
         };
       }
       const song = lane.songs.find((s) => s.key === hoveredPill.key);
@@ -1580,11 +1535,17 @@ export function DvrTimeline({
         subtitle: `${lane.label} · ${startStr}–${endStr}${dur ? ` · ${dur}` : ""}`,
         detail: song.tooltip,
         dotClass: song.isMe ? "bg-sky-400" : "bg-subtle",
-        anchorX: hoveredPill.anchorX,
       };
     }
     return null;
   }, [hoveredPill, sideLanes, timezone]);
+  // Songs are mostly too short for their title, so the picked one gets it in a card.
+  const pickedSong = picked ? songsInTimeline.find((s) => s.key === pickedKey) : undefined;
+  const cardAnchor = useSegmentAnchor(
+    editorWrapRef,
+    scrollRef,
+    hoveredPill?.key ?? pickedSong?.key ?? null,
+  );
 
   const formatHudContextLabel = (ctx: ReturnType<typeof findActiveTimelineContext>) => {
     if (ctx.basicModeBoth) return "Basic Mode";
@@ -1957,22 +1918,25 @@ export function DvrTimeline({
 
             {/* Dual-lane editor container: fixed left icon rail + scrollable zoomed track */}
             <div ref={editorWrapRef} className="relative">
-              {hoveredCardDetails ? (
+              {cardAnchor && hoveredCardDetails ? (
                 <TimelineHoverCard
-                  anchorX={hoveredCardDetails.anchorX}
+                  anchor={cardAnchor}
                   containerWidth={editorWidthPx}
-                  title={hoveredCardDetails.title}
-                  badge={hoveredCardDetails.badge}
-                  subtitle={hoveredCardDetails.subtitle}
-                  detail={hoveredCardDetails.detail}
-                  dotClass={hoveredCardDetails.dotClass}
+                  {...hoveredCardDetails}
                 />
               ) : hoverMs !== null && videoPlaying && hoverPct !== null && hoverTrackContext ? (
                 <TimelineHoverCard
-                  anchorX={(hoverPct / 100) * innerTrackWidthPx - effectiveScrollLeft + 32}
+                  anchor={{ x: (hoverPct / 100) * innerTrackWidthPx - effectiveScrollLeft + 32, y: 0 }}
                   containerWidth={editorWidthPx}
                   title={formatClockTime(hoverMs, timezone, true)}
                   subtitle={formatHudContextLabel(hoverTrackContext) || "Timeline preview"}
+                />
+              ) : cardAnchor && pickedSong ? (
+                <TimelineHoverCard
+                  anchor={cardAnchor}
+                  containerWidth={editorWidthPx}
+                  title={pickedSong.pillLabel}
+                  picked
                 />
               ) : null}
 
@@ -2048,279 +2012,131 @@ export function DvrTimeline({
                   {sideLanes.map((lane) => {
                     const hasSongs = lane.songs.length > 0;
                     const playerRowH = hasSongs ? "h-6" : "h-7";
-                    const pPlacements = lanePlacements[lane.side].players;
-                    const sPlacements = lanePlacements[lane.side].songs;
                     return (
                       <div
                         key={`lane-${lane.side}`}
                         className={`${hasSongs ? "h-12" : "h-7"} flex flex-col border-b border-border/60 bg-surface/40`}
                       >
                         <div className={`relative ${playerRowH}`}>
-                          {lane.players.map((ann, idx) => {
+                          {lane.players.map((ann) => {
                             const color = getPlayerColor({
                               label: ann.label,
                               mapped: ann.anyMapped,
                               isMe: ann.isMe,
                               basicMode: ann.basicMode,
                             });
-                            const placement = pPlacements[idx];
-                            const isHovered =
-                              hoveredPill?.kind === "player" && hoveredPill.key === ann.key;
-                            const isPeeked =
-                              isHovered && Boolean(placement) && placement.mode !== "inside";
                             const dimmed =
                               Boolean(activePlayerKey) && activePlayerKey !== ann.colorKey;
                             const isPicked = picked && pickedKey === ann.key;
                             const emphasized =
                               Boolean(activePlayerKey) && activePlayerKey === ann.colorKey;
-                            const padClass = isPeeked
-                              ? "px-1.5"
-                              : placement?.mode === "inside-tight"
-                                ? "px-0.5"
-                                : placement?.mode === "inside"
-                                  ? "px-1.5"
-                                  : "px-0";
-                            const showInside =
-                              isPeeked ||
-                              placement?.mode === "inside" ||
-                              placement?.mode === "inside-tight";
-                            const pillStyle =
-                              isPeeked && placement
-                                ? placement.peekAnchor === "right"
-                                  ? {
-                                      right: `${Math.max(0, 100 - (ann.leftPct + ann.widthPct))}%`,
-                                      left: "auto",
-                                      width: "auto",
-                                      minWidth: `${ann.widthPct}%`,
-                                      maxWidth: "200px",
-                                    }
-                                  : {
-                                      left: `${ann.leftPct}%`,
-                                      width: "auto",
-                                      minWidth: `${ann.widthPct}%`,
-                                      maxWidth: "200px",
-                                    }
-                                : { left: `${ann.leftPct}%`, width: `${ann.widthPct}%` };
+                            const labelPadding = segmentLabelPadding(
+                              ann.shortLabel,
+                              (ann.widthPct / 100) * innerTrackWidthPx,
+                            );
                             const ariaLabel = `${lane.label} · ${ann.label} (${formatClockTime(ann.startMs, timezone, false)}–${formatClockTime(ann.endMs, timezone, false)}). Select this set`;
                             return (
-                              <div key={ann.key} className="contents">
-                                <button
-                                  type="button"
-                                  aria-label={ariaLabel}
-                                  onPointerEnter={(e) => {
-                                    if (e.pointerType === "touch") return;
-                                    setHoveredPill({
-                                      kind: "player",
-                                      key: ann.key,
-                                      anchorX: computePillAnchorX(e.currentTarget),
-                                    });
-                                  }}
-                                  onPointerLeave={(e) => {
-                                    if (e.pointerType === "touch") return;
-                                    setHoveredPill((prev) =>
-                                      prev?.kind === "player" && prev.key === ann.key
-                                        ? null
-                                        : prev,
-                                    );
-                                  }}
-                                  onFocus={(e) => {
-                                    setHoveredPill({
-                                      kind: "player",
-                                      key: ann.key,
-                                      anchorX: computePillAnchorX(e.currentTarget),
-                                    });
-                                  }}
-                                  onBlur={() => {
-                                    setHoveredPill((prev) =>
-                                      prev?.kind === "player" && prev.key === ann.key
-                                        ? null
-                                        : prev,
-                                    );
-                                  }}
-                                  onClick={() => selectRange(ann.key, ann.startMs, ann.endMs)}
-                                  style={pillStyle}
-                                  className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center rounded-sm border text-[11px] font-semibold whitespace-nowrap transition-opacity ${padClass} ${
-                                    isPeeked
-                                      ? `z-20 overflow-hidden shadow-float ${color.barPeek}`
-                                      : `overflow-clip ${color.bar} ${color.barHover}`
-                                  } ${dimmed ? "opacity-25" : ""} ${
-                                    isPicked
-                                      ? "ring-2 ring-ink"
-                                      : emphasized
-                                        ? "brightness-115 ring-1 ring-white/80"
-                                        : ""
-                                  } focus:outline-none focus-visible:ring-1 focus-visible:ring-white`}
-                                >
-                                  {showInside ? (
-                                    <span
-                                      className={
-                                        isPeeked
-                                          ? "whitespace-nowrap"
-                                          : "sticky left-0 max-w-full truncate"
-                                      }
-                                    >
-                                      {ann.shortLabel}
-                                    </span>
-                                  ) : null}
-                                </button>
-                                {!isPeeked &&
-                                placement &&
-                                (placement.mode === "outside-right" ||
-                                  placement.mode === "outside-left") ? (
-                                  <span
-                                    aria-hidden="true"
-                                    className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-semibold leading-3.5 transition-opacity ${color.spillText} ${
-                                      dimmed ? "opacity-25" : ""
-                                    }`}
-                                    style={
-                                      placement.mode === "outside-right"
-                                        ? {
-                                            left: `calc(${ann.leftPct + ann.widthPct}% + 4px)`,
-                                            maxWidth: `${placement.maxWidthPx}px`,
-                                          }
-                                        : {
-                                            right: `calc(${Math.max(0, 100 - ann.leftPct)}% + 4px)`,
-                                            maxWidth: `${placement.maxWidthPx}px`,
-                                          }
-                                    }
-                                  >
-                                    {ann.shortLabel}
-                                  </span>
+                              <button
+                                key={ann.key}
+                                data-segment={ann.key}
+                                type="button"
+                                aria-label={ariaLabel}
+                                onPointerEnter={(e) => {
+                                  if (e.pointerType === "touch") return;
+                                  setHoveredPill({ kind: "player", key: ann.key });
+                                }}
+                                onPointerLeave={(e) => {
+                                  if (e.pointerType === "touch") return;
+                                  setHoveredPill((prev) =>
+                                    prev?.kind === "player" && prev.key === ann.key
+                                      ? null
+                                      : prev,
+                                  );
+                                }}
+                                onFocus={(e) => {
+                                  // A tap also focuses, but picks the segment instead.
+                                  if (!e.currentTarget.matches(":focus-visible")) return;
+                                  setHoveredPill({ kind: "player", key: ann.key });
+                                }}
+                                onBlur={() => {
+                                  setHoveredPill((prev) =>
+                                    prev?.kind === "player" && prev.key === ann.key
+                                      ? null
+                                      : prev,
+                                  );
+                                }}
+                                onClick={() => selectRange(ann.key, ann.startMs, ann.endMs)}
+                                style={{ left: `${ann.leftPct}%`, width: `${ann.widthPct}%` }}
+                                className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center rounded-sm border text-[11px] font-semibold whitespace-nowrap overflow-clip transition-opacity ${labelPadding ?? "px-0"} ${color.bar} ${color.barHover} ${dimmed ? "opacity-25" : ""} ${
+                                  isPicked
+                                    ? "ring-2 ring-ink"
+                                    : emphasized
+                                      ? "brightness-115 ring-1 ring-white/80"
+                                      : ""
+                                } focus:outline-none focus-visible:ring-1 focus-visible:ring-white`}
+                              >
+                                {labelPadding ? (
+                                  <span className="sticky left-0 max-w-full truncate">{ann.shortLabel}</span>
                                 ) : null}
-                              </div>
+                              </button>
                             );
                           })}
                         </div>
                         {hasSongs ? (
                           <div className="relative h-6 bg-bg/45">
-                            {lane.songs.map((song, idx) => {
-                              const placement = sPlacements[idx];
-                              const isHovered =
-                                hoveredPill?.kind === "song" && hoveredPill.key === song.key;
-                              const isPeeked =
-                                isHovered && Boolean(placement) && placement.mode !== "inside";
+                            {lane.songs.map((song) => {
                               const dimmed =
                                 Boolean(activePlayerKey) &&
                                 activePlayerKey !== song.playerColorKey;
                               const isPicked = picked && pickedKey === song.key;
-                              const cls = isPeeked
-                                ? song.isMe
-                                  ? "border-sky-400 bg-[#10263a] text-sky-50"
-                                  : "border-control bg-elevated text-ink"
-                                : song.isMe
-                                  ? "border-sky-400/65 bg-sky-500/25 text-sky-100 hover:bg-sky-500/35"
-                                  : "border-border-strong bg-elevated text-ink hover:bg-border";
-                              const padClass = isPeeked
-                                ? "px-1.5"
-                                : placement?.mode === "inside-tight"
-                                  ? "px-0.5"
-                                  : placement?.mode === "inside"
-                                    ? "px-1.5"
-                                    : "px-0";
-                              const showInside =
-                                isPeeked ||
-                                placement?.mode === "inside" ||
-                                placement?.mode === "inside-tight";
-                              const pillStyle =
-                                isPeeked && placement
-                                  ? placement.peekAnchor === "right"
-                                    ? {
-                                        right: `${Math.max(0, 100 - (song.leftPct + song.widthPct))}%`,
-                                        left: "auto",
-                                        width: "auto",
-                                        minWidth: `${song.widthPct}%`,
-                                        maxWidth: "200px",
-                                      }
-                                    : {
-                                        left: `${song.leftPct}%`,
-                                        width: "auto",
-                                        minWidth: `${song.widthPct}%`,
-                                        maxWidth: "200px",
-                                      }
-                                  : { left: `${song.leftPct}%`, width: `${song.widthPct}%` };
+                              const labelPadding = segmentLabelPadding(
+                                song.pillLabel,
+                                (song.widthPct / 100) * innerTrackWidthPx,
+                              );
+                              const cls = song.isMe
+                                ? "border-sky-400/65 bg-sky-500/25 text-sky-100 hover:bg-sky-500/35"
+                                : "border-border-strong bg-elevated text-ink hover:bg-border";
                               const ariaLabel = `${lane.label} · ${song.tooltip} (${formatClockTime(song.startMs, timezone, false)}–${formatClockTime(song.endMs, timezone, false)}). Select this song and fill in its title`;
                               return (
-                                <div key={song.key} className="contents">
-                                  <button
-                                    type="button"
-                                    aria-label={ariaLabel}
-                                    onPointerEnter={(e) => {
-                                      if (e.pointerType === "touch") return;
-                                      setHoveredPill({
-                                        kind: "song",
-                                        key: song.key,
-                                        anchorX: computePillAnchorX(e.currentTarget),
-                                      });
-                                    }}
-                                    onPointerLeave={(e) => {
-                                      if (e.pointerType === "touch") return;
-                                      setHoveredPill((prev) =>
-                                        prev?.kind === "song" && prev.key === song.key
-                                          ? null
-                                          : prev,
-                                      );
-                                    }}
-                                    onFocus={(e) => {
-                                      setHoveredPill({
-                                        kind: "song",
-                                        key: song.key,
-                                        anchorX: computePillAnchorX(e.currentTarget),
-                                      });
-                                    }}
-                                    onBlur={() => {
-                                      setHoveredPill((prev) =>
-                                        prev?.kind === "song" && prev.key === song.key
-                                          ? null
-                                          : prev,
-                                      );
-                                    }}
-                                    onClick={() => selectSong(song)}
-                                    style={pillStyle}
-                                    className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center rounded-sm border text-[11px] font-medium whitespace-nowrap transition-opacity ${padClass} ${
-                                      isPeeked
-                                        ? "z-20 overflow-hidden shadow-float"
-                                        : "overflow-clip"
-                                    } ${cls} ${dimmed && !isPicked ? "opacity-25" : ""} ${
-                                      isPicked ? "ring-2 ring-ink" : ""
-                                    } focus:outline-none focus-visible:ring-1 focus-visible:ring-white`}
-                                  >
-                                    {showInside ? (
-                                      <span
-                                        className={
-                                          isPeeked
-                                            ? "whitespace-nowrap"
-                                            : "sticky left-0 max-w-full truncate"
-                                        }
-                                      >
-                                        {song.pillLabel}
-                                      </span>
-                                    ) : null}
-                                  </button>
-                                  {!isPeeked &&
-                                  placement &&
-                                  (placement.mode === "outside-right" ||
-                                    placement.mode === "outside-left") ? (
-                                    <span
-                                      aria-hidden="true"
-                                      className={`pointer-events-none absolute top-1/2 -translate-y-1/2 truncate text-[11px] font-medium leading-3.5 transition-opacity ${
-                                        song.isMe ? "text-sky-200" : "text-muted"
-                                      } ${dimmed ? "opacity-25" : ""}`}
-                                      style={
-                                        placement.mode === "outside-right"
-                                          ? {
-                                              left: `calc(${song.leftPct + song.widthPct}% + 4px)`,
-                                              maxWidth: `${placement.maxWidthPx}px`,
-                                            }
-                                          : {
-                                              right: `calc(${Math.max(0, 100 - song.leftPct)}% + 4px)`,
-                                              maxWidth: `${placement.maxWidthPx}px`,
-                                            }
-                                      }
-                                    >
-                                      {song.pillLabel}
-                                    </span>
+                                <button
+                                  key={song.key}
+                                  data-segment={song.key}
+                                  type="button"
+                                  aria-label={ariaLabel}
+                                  onPointerEnter={(e) => {
+                                    if (e.pointerType === "touch") return;
+                                    setHoveredPill({ kind: "song", key: song.key });
+                                  }}
+                                  onPointerLeave={(e) => {
+                                    if (e.pointerType === "touch") return;
+                                    setHoveredPill((prev) =>
+                                      prev?.kind === "song" && prev.key === song.key
+                                        ? null
+                                        : prev,
+                                    );
+                                  }}
+                                  onFocus={(e) => {
+                                    // A tap also focuses, but picks the segment instead.
+                                    if (!e.currentTarget.matches(":focus-visible")) return;
+                                    setHoveredPill({ kind: "song", key: song.key });
+                                  }}
+                                  onBlur={() => {
+                                    setHoveredPill((prev) =>
+                                      prev?.kind === "song" && prev.key === song.key
+                                        ? null
+                                        : prev,
+                                    );
+                                  }}
+                                  onClick={() => selectSong(song)}
+                                  style={{ left: `${song.leftPct}%`, width: `${song.widthPct}%` }}
+                                  className={`absolute top-0.5 bottom-0.5 flex min-w-1 items-center rounded-sm border text-[11px] font-medium whitespace-nowrap overflow-clip transition-opacity ${labelPadding ?? "px-0"} ${cls} ${dimmed && !isPicked ? "opacity-25" : ""} ${
+                                    isPicked ? "ring-2 ring-ink" : ""
+                                  } focus:outline-none focus-visible:ring-1 focus-visible:ring-white`}
+                                >
+                                  {labelPadding ? (
+                                    <span className="sticky left-0 max-w-full truncate">{song.pillLabel}</span>
                                   ) : null}
-                                </div>
+                                </button>
                               );
                             })}
                           </div>
