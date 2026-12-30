@@ -4,6 +4,7 @@ import { formatRecordedAt } from "../lib/hub";
 import type {
   CabView,
   ClipItem,
+  ClipResult,
   DVRAnnotationItem,
   DVRChunkItem,
   DVRSongItem,
@@ -263,6 +264,7 @@ function CabLivePanel({
     startTime: string;
     endTime: string;
     title: string;
+    result?: ClipResult;
   }): Promise<boolean> => {
     if (extracting) return false;
     onAlert("");
@@ -275,6 +277,7 @@ function CabLivePanel({
             start_time: payload.startTime,
             end_time: payload.endTime,
             title: payload.title,
+            ...(payload.result ? { result: payload.result } : {}),
             ...(replaceID ? { replace_clip_id: replaceID } : {}),
           });
           if (!mountedRef.current) return false;

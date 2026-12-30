@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -908,6 +909,56 @@ func TestAutoSaveSongOutcomesAndPaddedRanges(t *testing.T) {
 		} else if !cl.EndTime.Equal(chunkEnd) {
 			t.Fatalf("unexpected unnamed clip: %+v", cl)
 		}
+	}
+}
+
+// A clip keeps whether the player passed. Only a plate makes it a pass, so a score is not enough.
+func TestAutoSaveKeepsTheResult(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1111", true, now.Add(-time.Hour))
+	env.approvePlayer(t, "sub-bob", "Bob", "BOB#2222", true, now.Add(-time.Hour))
+
+	song := func(minutesAgo int, title, outcome string, players ...cloudstore.DVRSongPlayer) cloudstore.DVRSongAnnotation {
+		end := now.Add(-time.Duration(minutesAgo) * time.Minute)
+		return cloudstore.DVRSongAnnotation{StartTime: end.Add(-2 * time.Minute), EndTime: end, Title: title, Outcome: outcome, Players: players}
+	}
+	alice := func(score int, result, plate string) cloudstore.DVRSongPlayer {
+		return cloudstore.DVRSongPlayer{RawTag: "ALICE#1111", Side: 1, Chart: "D22", Score: score, Result: result, Plate: plate}
+	}
+	env.postTimeline(t,
+		[]cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-30 * time.Minute), EndTime: now}},
+		nil,
+		[]cloudstore.DVRSongAnnotation{
+			song(20, "Fail Screen", cloudstore.SongOutcomeFailed, alice(0, "", "")),
+			song(16, "Versus", cloudstore.SongOutcomeFinished, alice(971_000, cloudstore.PlayerPassed, "TALENTED"),
+				cloudstore.DVRSongPlayer{RawTag: "BOB#2222", Side: 2, Chart: "S21", Score: 333_000, Result: cloudstore.PlayerFailed}),
+			song(12, "Unread Plate", cloudstore.SongOutcomeFinished, alice(987_000, cloudstore.PlayerPassed, "")),
+			song(8, "Score Only", cloudstore.SongOutcomeFinished, alice(950_000, "", "")),
+		},
+	)
+	results := func(sub string) map[string]string {
+		clips, err := env.store.ListClipsByUserAndArcade(ctx, sub, env.arcade.Slug, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for _, c := range clips {
+			out[c.Title] = c.Result
+		}
+		return out
+	}
+	if got, want := results("sub-alice"), map[string]string{
+		"ALICE Fail Screen D22":           cloudstore.PlayerFailed,
+		"ALICE Versus D22 971k S TG":      cloudstore.PlayerPassed,
+		"ALICE Unread Plate D22 987k SS+": cloudstore.PlayerPassed,
+		"ALICE Score Only D22 950k AAA":   cloudstore.PlayerUnknown,
+	}; !maps.Equal(got, want) {
+		t.Errorf("Alice's clips = %q, want %q", got, want)
+	}
+	if got, want := results("sub-bob"), map[string]string{"BOB Versus S21 333k F": cloudstore.PlayerFailed}; !maps.Equal(got, want) {
+		t.Errorf("Bob's clips = %q, want %q", got, want)
 	}
 }
 

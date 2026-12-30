@@ -58,8 +58,8 @@ export function songClipTitle(
   return [name, title, stats].filter(Boolean).join(" ");
 }
 
-const CLIP_CHART = String.raw`[SD]\d{1,2}|CO-OP`;
-const CLIP_SCORE = String.raw`PG|\d{1,3}k (?:${SCORE_GRADES.map(([, grade]) => grade.replace(/\+/g, "\\+")).join("|")}|F)(?: [A-Z]G)?`;
+export const CLIP_CHART = String.raw`[SD]\d{1,2}|CO-OP`;
+export const CLIP_SCORE = String.raw`PG|\d{1,3}k (?:${SCORE_GRADES.map(([, grade]) => grade.replace(/\+/g, "\\+")).join("|")}|F)(?: [A-Z]G)?`;
 const CLIP_TITLE = new RegExp(`^(.+?) (${CLIP_CHART})(?: (${CLIP_SCORE}))?$`);
 
 /**

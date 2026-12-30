@@ -334,6 +334,8 @@ type DVRSongPlayer struct {
 const (
 	PlayerPassed = "passed"
 	PlayerFailed = "failed"
+	// PlayerUnknown is only for clips. It sets them apart from clips without a result.
+	PlayerUnknown = "unknown"
 )
 
 // How a song ended.
@@ -343,6 +345,18 @@ const (
 	// SongOutcomeEndedEarly means play stopped with no result or fail screen, such as a cab reset.
 	SongOutcomeEndedEarly = "ended_early"
 )
+
+// ResultFor returns how the song ended for one of its players: PlayerPassed, PlayerFailed, or
+// PlayerUnknown. A score alone does not make it a pass: only a plate does.
+func (s DVRSongAnnotation) ResultFor(p DVRSongPlayer) string {
+	switch {
+	case s.Outcome == SongOutcomeFailed:
+		return PlayerFailed
+	case s.Outcome == SongOutcomeFinished && p.Result != "":
+		return p.Result
+	}
+	return PlayerUnknown
+}
 
 // DVRSongAnnotation represents a single played song span.
 type DVRSongAnnotation struct {
@@ -427,9 +441,12 @@ type Clip struct {
 	StatusDetail  string     `json:"status_detail" firestore:"status_detail"`
 	ErrorMessage  string     `json:"error_message,omitempty" firestore:"error_message"`
 	AutoSaved     bool       `json:"auto_saved,omitempty" firestore:"auto_saved,omitempty"`
-	CreatedAt     time.Time  `json:"created_at" firestore:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at" firestore:"updated_at"`
-	ExpiresAt     time.Time  `json:"expires_at" firestore:"expires_at"`
+	// Result is PlayerPassed, PlayerFailed, or PlayerUnknown for a clip of a song. It is "" for
+	// other clips, and for clips from before it was saved.
+	Result    string    `json:"result,omitempty" firestore:"result,omitempty"`
+	CreatedAt time.Time `json:"created_at" firestore:"created_at"`
+	UpdatedAt time.Time `json:"updated_at" firestore:"updated_at"`
+	ExpiresAt time.Time `json:"expires_at" firestore:"expires_at"`
 }
 
 // JobRetention is how long finished or failed YouTube upload jobs are kept before automatic pruning.

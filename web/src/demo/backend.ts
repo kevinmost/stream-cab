@@ -2,11 +2,13 @@
 // one, so replies must look exactly like those of internal/cloudserver: contract.test.ts compares
 // them with replies recorded from the real server.
 
+import { clipResult, songOutcome } from "../lib/filters";
 import { formatResultShort, songClipTitle } from "../lib/hub";
 import { fitsOnDisk } from "../lib/storage";
 import type {
   ArcadeMode,
   CabStorage,
+  ClipResult,
   LiveViewLevel,
   OBSState,
   PlayerAccess,
@@ -48,6 +50,10 @@ const PLAY_TIMELINE_MERGE_GAP_MS = 5_000;
 
 function isLiveViewLevel(v: unknown): v is LiveViewLevel {
   return v === "none" || v === "anonymized" || v === "names" || v === "full";
+}
+
+function isClipResult(v: unknown): v is ClipResult {
+  return v === "passed" || v === "failed" || v === "unknown";
 }
 
 function effectiveLiveViewLevel(a: PlayerAccess): LiveViewLevel {
@@ -531,6 +537,7 @@ export class DemoBackend {
           expiresAt: createdAt + cab.clipDays * DAY_MS,
           song: song.index,
           autoSaved: true,
+          result: clipResult(songOutcome(song, player)),
         });
       }
     }
@@ -846,6 +853,7 @@ export class DemoBackend {
       status: "queued",
       status_detail: "Queued — waiting for cab daemon…",
       ...(clip.autoSaved ? { auto_saved: true } : {}),
+      ...(clip.result ? { result: clip.result } : {}),
       created_at: iso(clip.createdAt),
       updated_at: iso(clip.createdAt),
       expires_at: iso(clip.expiresAt),
@@ -1095,6 +1103,7 @@ export class DemoBackend {
       end: range?.end ?? end,
       createdAt: now,
       expiresAt: now + cab.clipDays * DAY_MS,
+      ...(isClipResult(body.result) ? { result: body.result } : {}),
       ...(range ? { pieces: range.pieces } : {}),
     };
     store.clips.push(clip);

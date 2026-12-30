@@ -11,10 +11,11 @@ import {
   useRef,
   useState,
 } from "react";
-import type { SongOutcome } from "../lib/filters";
+import { type SongOutcome, clipResult, songOutcome } from "../lib/filters";
 import { formatClockTime, formatResultShort, formatScoreShort, formatSpanDuration, gradeForScore, scrollBehavior, songClipTitle } from "../lib/hub";
 import type {
   CabView,
+  ClipResult,
   DVRAnnotationItem,
   DVRChunkItem,
   DVRSongItem,
@@ -64,10 +65,17 @@ export interface DvrTimelineProps {
   timezone: string;
   loading: boolean;
   extracting: boolean;
-  onExtract: (payload: { startTime: string; endTime: string; title: string }) => Promise<boolean>;
+  onExtract: (payload: {
+    startTime: string;
+    endTime: string;
+    title: string;
+    result?: ClipResult;
+  }) => Promise<boolean>;
 }
 
 const MIN_CLIP_MS = 5_000;
+/** How far past a song its clip can go and still count as a clip of that song. */
+const SONG_CLIP_SLACK_MS = 15_000;
 const MAX_CLIP_MS = 4 * 60 * 60_000;
 const NUDGE_MS = 5_000;
 const DEFAULT_SELECTION_MS = 5 * 60_000;
@@ -289,15 +297,6 @@ export function DvrTimeline({
         const tipDetails = [p?.label, p?.chart, exactScore || scoreK, gradeForScore(p?.score)].filter(Boolean).join(" ");
         const plate = p?.plate ? `${p.plate} GAME` : "";
         const tooltip = [baseTitle || "Song", tipDetails, plate, resultLabel].filter(Boolean).join(" · ");
-        const isFailed = song.outcome === "failed" || p?.result === "failed";
-        const isEndedEarly = song.outcome === "ended_early";
-        const songOutcome: SongOutcome = isFailed
-          ? "failed"
-          : isEndedEarly
-            ? "ended_early"
-            : p?.result === "passed" || (p?.score ?? 0) > 0
-              ? "passed"
-              : "";
 
         const songPlayerLabel = p?.label?.trim() || "";
         lanes[laneIdx].songs.push({
@@ -316,7 +315,7 @@ export function DvrTimeline({
               ? playerColorKey({ label: songPlayerLabel, isMe: Boolean(p?.is_me) })
               : "",
           plate: p?.plate?.trim() || "",
-          songOutcome,
+          songOutcome: songOutcome(song, p),
           pillLabel,
           result: formatResultShort(p?.score, p?.plate) || resultLabel,
           clipTitle,
@@ -365,6 +364,8 @@ export function DvrTimeline({
   const [endMs, setEndMs] = useState(0);
   const [customTitle, setCustomTitle] = useState("");
   const lastAutoTitleRef = useRef<string>("");
+  /** The song that was picked last, also after its times were changed. */
+  const pickedSongKeyRef = useRef("");
   const [activeDrag, setActiveDrag] = useState<"start" | "end" | null>(null);
   const [hoverMs, setHoverMs] = useState<number | null>(null);
   const [pinnedPreview, setPinnedPreview] = useState<"start" | "end">("end");
@@ -1390,6 +1391,7 @@ export function DvrTimeline({
   const clearPick = () => {
     setPicked(false);
     setPickedKey("");
+    pickedSongKeyRef.current = "";
     setFineTuneOpen(false);
     setCustomTitle("");
     lastAutoTitleRef.current = "";
@@ -1415,10 +1417,16 @@ export function DvrTimeline({
       setValidationError("Clip title must be 100 characters or fewer.");
       return;
     }
+    const song = songsInTimeline.find((s) => s.key === pickedSongKeyRef.current);
+    const isOfSong =
+      song &&
+      effectiveStartMs >= song.startMs - SONG_CLIP_SLACK_MS &&
+      effectiveEndMs <= song.endMs + SONG_CLIP_SLACK_MS;
     const ok = await onExtract({
       startTime: new Date(effectiveStartMs).toISOString(),
       endTime: new Date(effectiveEndMs).toISOString(),
       title: trimmedTitle,
+      ...(isOfSong ? { result: clipResult(song.outcome) } : {}),
     });
     if (ok) clearPick();
   };
@@ -1459,6 +1467,7 @@ export function DvrTimeline({
     setEndMs(nextEnd);
     setPicked(true);
     setPickedKey(song.key);
+    pickedSongKeyRef.current = song.key;
     setPinnedPreview("start");
     setValidationError("");
     fillTitle(song.clipTitle);
@@ -1603,6 +1612,7 @@ export function DvrTimeline({
     setEndMs(nextEnd);
     setPicked(true);
     setPickedKey(key);
+    pickedSongKeyRef.current = "";
     setPinnedPreview("start");
     setValidationError("");
     fillTitle("");

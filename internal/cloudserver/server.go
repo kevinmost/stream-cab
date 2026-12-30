@@ -2707,6 +2707,8 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 		StartTime string `json:"start_time"`
 		EndTime   string `json:"end_time"`
 		Title     string `json:"title"`
+		// Result is how the song that the player picked on the timeline ended.
+		Result string `json:"result"`
 		// ReplaceClipID is the auto-saved clip that the player agreed to lose.
 		ReplaceClipID string `json:"replace_clip_id"`
 	}
@@ -2795,6 +2797,10 @@ func (s *Server) handleCreateClip(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:    now,
 		UpdatedAt:    now,
 		ExpiresAt:    now.Add(authRes.cab.ClipRetention()),
+	}
+	switch req.Result {
+	case cloudstore.PlayerPassed, cloudstore.PlayerFailed, cloudstore.PlayerUnknown:
+		clip.Result = req.Result
 	}
 	if err := s.store.CreateClip(r.Context(), clip); err != nil {
 		s.cfg.Logger.Error("CreateClip failed", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "clip_id", clip.ID, "err", err)

@@ -1,5 +1,6 @@
 import type {
   ArcadeMode,
+  ClipResult,
   DVRChunkItem,
   GameProfile,
   HLSGenerationItem,
@@ -111,6 +112,7 @@ export interface StoredClip {
   /** Set for a clip that this browser puts together. */
   pieces?: ClipPiece[];
   autoSaved?: boolean;
+  result?: ClipResult;
 }
 
 export interface StoredCommand {

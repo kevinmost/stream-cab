@@ -1,4 +1,5 @@
-import type { ClipItem } from "../types";
+import type { ClipItem, ClipResult, DVRSongItem, DVRSongPlayer } from "../types";
+import { CLIP_CHART, CLIP_SCORE } from "./hub";
 
 export type ClipSourceFilter = "all" | "auto" | "manual";
 export type OutcomeFilter = "all" | "passed" | "failed";
@@ -45,6 +46,9 @@ export const DEFAULT_SONG_FILTER: SongFilterState = {
 };
 
 const FAILED_TITLE_RE = /\bfailed\b/i;
+/** The end of a title from songClipTitle without a score, and with one. */
+const CHART_LAST_RE = new RegExp(`\\s(?:${CLIP_CHART})$`);
+const SCORE_LAST_RE = new RegExp(`\\s(?:${CLIP_SCORE})$`);
 const SINGLES_CHART_RE = /^S\d/i;
 const DOUBLES_CHART_RE = /^D\d/i;
 
@@ -69,12 +73,32 @@ export function hasActiveClipFilter(state: ClipFilterState): boolean {
   );
 }
 
-export function clipIsFailed(clip: Pick<ClipItem, "status" | "title">): boolean {
-  return clip.status === "failed" || FAILED_TITLE_RE.test(clip.title || "");
+/** How a song ended for a player. Only a plate makes it a pass, and `result` says whether there was one. */
+export function songOutcome(
+  song: Pick<DVRSongItem, "outcome">,
+  player: Pick<DVRSongPlayer, "result"> | undefined,
+): SongOutcome {
+  if (song.outcome === "failed" || player?.result === "failed") return "failed";
+  return song.outcome || player?.result || "";
+}
+
+/** What to save with a clip of a song that ended this way. */
+export function clipResult(outcome: SongOutcome): ClipResult {
+  return outcome === "passed" || outcome === "failed" ? outcome : "unknown";
+}
+
+/** How the song in a clip ended, or "" if unknown. */
+export function clipOutcome(clip: Pick<ClipItem, "status" | "title" | "result">): "passed" | "failed" | "" {
+  if (clip.result) return clip.result === "unknown" ? "" : clip.result;
+  // Clips from before results were saved, and clips that are not of a song, only have a title.
+  const title = clip.title.trim();
+  // Fail screens show no score, so the title of a failed song ends with its chart.
+  if (clip.status === "failed" || FAILED_TITLE_RE.test(title) || CHART_LAST_RE.test(title)) return "failed";
+  return SCORE_LAST_RE.test(title) ? "passed" : "";
 }
 
 export function filterClips<
-  T extends Pick<ClipItem, "title" | "cab_id" | "cab_name" | "auto_saved" | "status">,
+  T extends Pick<ClipItem, "title" | "cab_id" | "cab_name" | "auto_saved" | "status" | "result">,
 >(clips: readonly T[], state: ClipFilterState): T[] {
   if (!hasActiveClipFilter(state)) {
     return clips.slice();
@@ -84,8 +108,7 @@ export function filterClips<
     if (state.cabID && clip.cab_id !== state.cabID) return false;
     if (state.source === "auto" && !clip.auto_saved) return false;
     if (state.source === "manual" && clip.auto_saved) return false;
-    if (state.outcome === "failed" && !clipIsFailed(clip)) return false;
-    if (state.outcome === "passed" && clipIsFailed(clip)) return false;
+    if (state.outcome !== "all" && clipOutcome(clip) !== state.outcome) return false;
     if (tokens.length > 0) {
       const haystack = `${clip.title || ""} ${clip.cab_name || ""}`;
       if (!matchesTokens(haystack, tokens)) return false;

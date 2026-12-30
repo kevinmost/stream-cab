@@ -182,6 +182,7 @@ CREATE TABLE IF NOT EXISTS clips (
 	video_blob_key TEXT NOT NULL DEFAULT '',
 	error_message TEXT NOT NULL DEFAULT '',
 	auto_saved INTEGER NOT NULL DEFAULT 0,
+	result TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
 	expires_at INTEGER NOT NULL DEFAULT 0
@@ -271,6 +272,7 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE cab_timelines ADD COLUMN annotations_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE cab_timelines ADD COLUMN songs_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE clips ADD COLUMN auto_saved INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE clips ADD COLUMN result TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE commands ADD COLUMN result_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE jobs ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`,
@@ -1798,7 +1800,7 @@ FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &ch
 
 const clipSelectCols = `id, arcade_slug, cab_id, cab_name, user_sub, title,
 	start_time, end_time, duration_sec, size_bytes, bytes_uploaded,
-	status, status_detail, error_message, auto_saved, created_at, updated_at, expires_at`
+	status, status_detail, error_message, auto_saved, result, created_at, updated_at, expires_at`
 
 func (s *SQLiteStore) CreateClip(ctx context.Context, c Clip) error {
 	return insertClip(ctx, s.db, c)
@@ -1819,10 +1821,10 @@ func insertClip(ctx context.Context, db interface {
 	}
 	_, err := db.ExecContext(ctx, `
 INSERT INTO clips (`+clipSelectCols+`)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.ArcadeSlug, c.CabID, c.CabName, c.UserSub, c.Title,
 		unixNanoOrZero(c.StartTime), unixNanoOrZero(c.EndTime), c.DurationSec, c.SizeBytes, c.BytesUploaded,
-		string(statusVal), c.StatusDetail, c.ErrorMessage, boolToInt(c.AutoSaved),
+		string(statusVal), c.StatusDetail, c.ErrorMessage, boolToInt(c.AutoSaved), c.Result,
 		unixNanoOrZero(created), unixNanoOrZero(now), unixNanoOrZero(c.ExpiresAt))
 	return err
 }
@@ -1832,11 +1834,11 @@ func (s *SQLiteStore) UpdateClip(ctx context.Context, c Clip) error {
 UPDATE clips SET
 	arcade_slug=?, cab_name=?, title=?, start_time=?, end_time=?, duration_sec=?,
 	size_bytes=?, bytes_uploaded=?, status=?, status_detail=?,
-	error_message=?, auto_saved=?, updated_at=?, expires_at=?
+	error_message=?, auto_saved=?, result=?, updated_at=?, expires_at=?
 WHERE id=?`,
 		c.ArcadeSlug, c.CabName, c.Title, unixNanoOrZero(c.StartTime), unixNanoOrZero(c.EndTime), c.DurationSec,
 		c.SizeBytes, c.BytesUploaded, string(c.Status), c.StatusDetail,
-		c.ErrorMessage, boolToInt(c.AutoSaved), unixNanoOrZero(time.Now().UTC()), unixNanoOrZero(c.ExpiresAt), c.ID)
+		c.ErrorMessage, boolToInt(c.AutoSaved), c.Result, unixNanoOrZero(time.Now().UTC()), unixNanoOrZero(c.ExpiresAt), c.ID)
 	if err != nil {
 		return err
 	}
@@ -2310,7 +2312,7 @@ func scanSQLiteClip(sc rowScanner) (Clip, error) {
 	err := sc.Scan(
 		&c.ID, &c.ArcadeSlug, &c.CabID, &c.CabName, &c.UserSub, &c.Title,
 		&start, &end, &c.DurationSec, &c.SizeBytes, &c.BytesUploaded,
-		&status, &c.StatusDetail, &c.ErrorMessage, &autoSaved, &created, &updated, &expires,
+		&status, &c.StatusDetail, &c.ErrorMessage, &autoSaved, &c.Result, &created, &updated, &expires,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Clip{}, ErrNotFound

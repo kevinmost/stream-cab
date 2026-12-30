@@ -1097,7 +1097,7 @@ func testAutoSaveStorage(t *testing.T, st Store) {
 
 	// ListPendingClipsByCab prioritizes manual clips ahead of older auto-saved clips.
 	for _, c := range []Clip{
-		{ID: "auto-1", ArcadeSlug: "piu-arc", CabID: "cab-optout", UserSub: "sub-1", Title: "Auto 1", Status: ClipStatusQueued, AutoSaved: true, CreatedAt: now.Add(-2 * time.Minute), ExpiresAt: now.Add(24 * time.Hour)},
+		{ID: "auto-1", ArcadeSlug: "piu-arc", CabID: "cab-optout", UserSub: "sub-1", Title: "Auto 1", Status: ClipStatusQueued, AutoSaved: true, Result: PlayerFailed, CreatedAt: now.Add(-2 * time.Minute), ExpiresAt: now.Add(24 * time.Hour)},
 		{ID: "manual-1", ArcadeSlug: "piu-arc", CabID: "cab-optout", UserSub: "sub-1", Title: "Manual 1", Status: ClipStatusQueued, AutoSaved: false, CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(24 * time.Hour)},
 		{ID: "auto-2", ArcadeSlug: "piu-arc", CabID: "cab-optout", UserSub: "sub-1", Title: "Auto 2", Status: ClipStatusQueued, AutoSaved: true, CreatedAt: now.Add(-3 * time.Minute), ExpiresAt: now.Add(24 * time.Hour)},
 	} {
@@ -1115,10 +1115,17 @@ func testAutoSaveStorage(t *testing.T, st Store) {
 
 	testAutoSavedClips(t, st)
 
-	// auto_saved is serialized in JSON output.
+	// auto_saved is serialized in JSON output, and the result survives an update.
 	gotClip, err := st.GetClip(ctx, "auto-1")
-	if err != nil {
-		t.Fatalf("GetClip auto-1: %v", err)
+	if err != nil || gotClip.Result != PlayerFailed {
+		t.Fatalf("GetClip auto-1 = (%+v, %v)", gotClip, err)
+	}
+	gotClip.Status, gotClip.Result = ClipStatusReady, PlayerPassed
+	if err := st.UpdateClip(ctx, gotClip); err != nil {
+		t.Fatalf("UpdateClip auto-1: %v", err)
+	}
+	if gotClip, err = st.GetClip(ctx, "auto-1"); err != nil || gotClip.Result != PlayerPassed {
+		t.Fatalf("GetClip auto-1 after an update = (%+v, %v)", gotClip, err)
 	}
 	rawJSON, _ := json.Marshal(gotClip)
 	if !strings.Contains(string(rawJSON), `"auto_saved":true`) {

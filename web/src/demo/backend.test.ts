@@ -228,6 +228,7 @@ describe("the demo arcade", () => {
       title: "NOVA Gargoyle S21 946k AA+ RG",
       status: "ready",
       auto_saved: true,
+      result: "passed",
       video_url: footage.song_clips[0]!.video_url,
     });
     await api.deleteClip(first[0].id);

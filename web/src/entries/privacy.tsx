@@ -224,8 +224,9 @@ function PrivacyPage() {
           <p>
             Opaque account identifiers, invite codes, per-arcade display names and admin lists,
             per-arcade access and permissions, timeline manifests (including low-resolution audio
-            waveform peak arrays for timeline scrubbing), clip metadata, problem reports, and upload job history are
-            stored in Google Cloud Firestore.
+            waveform peak arrays for timeline scrubbing), clip metadata (such as its title and
+            whether you passed the song), problem reports, and upload job history are stored in
+            Google Cloud Firestore.
           </p>
           <p>
             We keep your YouTube tokens for an arcade until you disconnect YouTube there or ask us to

@@ -4,11 +4,12 @@ import {
   DEFAULT_CLIP_FILTER,
   DEFAULT_SONG_FILTER,
   type TimelineSongFilterItem,
-  clipIsFailed,
+  clipOutcome,
   filterClips,
   filterTimelineSongs,
   hasActiveClipFilter,
   hasActiveSongFilter,
+  songOutcome,
 } from "./filters";
 
 function makeClip(overrides: Partial<ClipItem>): ClipItem {
@@ -79,6 +80,7 @@ describe("clip filters", () => {
       title: "Warmup D14 Full Combo",
       auto_saved: undefined,
       status: "ready",
+      result: "passed",
     }),
   ];
 
@@ -91,12 +93,26 @@ describe("clip filters", () => {
     expect(hasActiveClipFilter({ ...DEFAULT_CLIP_FILTER, cabID: "cab-1" })).toBe(true);
   });
 
-  it("detects failed clips via status or word-bounded title", () => {
-    expect(clipIsFailed({ status: "failed", title: "Clean run" })).toBe(true);
-    expect(clipIsFailed({ status: "ready", title: "Song D20 (Failed)" })).toBe(true);
-    expect(clipIsFailed({ status: "ready", title: "failed attempt" })).toBe(true);
-    expect(clipIsFailed({ status: "ready", title: "Unfailed song" })).toBe(false);
-    expect(clipIsFailed({ status: "ready", title: "Gargoyle S21" })).toBe(false);
+  it("goes by the saved result of the song, whatever the title says", () => {
+    expect(clipOutcome({ status: "ready", title: "NOVA Conflict D24", result: "passed" })).toBe("passed");
+    expect(clipOutcome({ status: "ready", title: "NOVA Conflict D24 933k AA", result: "failed" })).toBe("failed");
+    // A score without a plate is not a pass.
+    expect(clipOutcome({ status: "ready", title: "NOVA Conflict D24 933k AA", result: "unknown" })).toBe("");
+  });
+
+  it("goes by the title of clips without a saved result", () => {
+    const outcome = (title: string) => clipOutcome({ status: "ready", title });
+    // Fail screens show no score.
+    expect(outcome("NOVA Conflict D24")).toBe("failed");
+    expect(outcome("NOVA NEMONEMO CO-OP")).toBe("failed");
+    expect(outcome("NOVA Gargoyle S21 946k AA+ RG")).toBe("passed");
+    expect(outcome("NOVA Gargoyle S21 971k S")).toBe("passed");
+    expect(outcome("NOVA Gargoyle S21 PG")).toBe("passed");
+    expect(outcome("Song D20 (Failed)")).toBe("failed");
+    expect(outcome("failed attempt")).toBe("failed");
+    expect(outcome("Unfailed song")).toBe("");
+    expect(outcome("Saturday set")).toBe("");
+    expect(clipOutcome({ status: "failed", title: "Clean run" })).toBe("failed");
   });
 
   it("returns all clips when filter is default without aliasing input", () => {
@@ -127,12 +143,13 @@ describe("clip filters", () => {
     ]);
   });
 
-  it("filters by outcome (passed vs failed via title or status)", () => {
-    expect(filterClips(clips, { ...DEFAULT_CLIP_FILTER, outcome: "failed" }).map((c) => c.id)).toEqual([
+  it("filters by outcome, leaving out clips without one", () => {
+    const withUnknown = [...clips, makeClip({ id: "unknown", title: "Saturday set" })];
+    expect(filterClips(withUnknown, { ...DEFAULT_CLIP_FILTER, outcome: "failed" }).map((c) => c.id)).toEqual([
       "auto-fail-title",
       "manual-fail-status",
     ]);
-    expect(filterClips(clips, { ...DEFAULT_CLIP_FILTER, outcome: "passed" }).map((c) => c.id)).toEqual([
+    expect(filterClips(withUnknown, { ...DEFAULT_CLIP_FILTER, outcome: "passed" }).map((c) => c.id)).toEqual([
       "auto-pass-1",
       "manual-pass",
     ]);
@@ -268,6 +285,15 @@ describe("timeline song filters", () => {
       "Conflict",
       "Vacuum",
     ]);
+  });
+
+  it("counts a song as passed only with a plate", () => {
+    expect(songOutcome({}, { result: "passed" })).toBe("passed");
+    expect(songOutcome({}, { result: "failed" })).toBe("failed");
+    expect(songOutcome({}, {})).toBe("");
+    expect(songOutcome({}, undefined)).toBe("");
+    expect(songOutcome({ outcome: "failed" }, { result: "passed" })).toBe("failed");
+    expect(songOutcome({ outcome: "ended_early" }, {})).toBe("ended_early");
   });
 
   it("filters by outcome (passed vs failed), excluding ended_early and unknown", () => {

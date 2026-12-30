@@ -9,7 +9,7 @@ import {
 import {
   type ClipFilterState,
   DEFAULT_CLIP_FILTER,
-  clipIsFailed,
+  clipOutcome,
   filterClips,
   hasActiveClipFilter,
 } from "../lib/filters";
@@ -144,7 +144,7 @@ export function PlayerView({
     [sortedClips],
   );
   const hasFailedClips = useMemo(
-    () => sortedClips.some((c) => clipIsFailed(c)),
+    () => sortedClips.some((c) => clipOutcome(c) === "failed"),
     [sortedClips],
   );
   const showSourceFilter = hasAutoSavedClips || clipFilter.source !== "all";

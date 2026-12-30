@@ -190,6 +190,27 @@ func TestManualClipAtLimitAsksBeforeReplacing(t *testing.T) {
 	}
 }
 
+func TestManualClipKeepsTheResultOfItsSong(t *testing.T) {
+	e := newAutoSaveTestEnv(t)
+	ctx := context.Background()
+	if err := e.store.UpsertArcadeProfile(ctx, cloudstore.ArcadeProfile{ArcadeSlug: "club-piu", UserSub: "sub-alice", DisplayName: "Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	setAccess(t, e.store, "club-piu", "sub-alice", fullAccess)
+	for sent, want := range map[string]string{"passed": "passed", "failed": "failed", "unknown": "unknown", "": "", "<b>": ""} {
+		now := time.Now().UTC()
+		var out struct {
+			Clip cloudstore.Clip `json:"clip"`
+		}
+		code := e.call(t, e.aliceCl, "POST", "/api/arcades/club-piu/cabs/piu-1/clips", map[string]any{
+			"start_time": now.Add(-time.Minute), "end_time": now, "title": "Song", "result": sent,
+		}, &out)
+		if code != http.StatusAccepted || out.Clip.Result != want {
+			t.Errorf("result %q = %d %+v", sent, code, out)
+		}
+	}
+}
+
 func TestAutoSaveReplacesOldestAutoSavedClip(t *testing.T) {
 	e := newAutoSaveTestEnv(t)
 	ctx := context.Background()

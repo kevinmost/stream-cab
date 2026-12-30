@@ -322,6 +322,8 @@ export interface CabTimelineResponse {
 
 export type ClipStatus = "queued" | "extracting" | "uploading" | "ready" | "failed";
 
+export type ClipResult = "passed" | "failed" | "unknown";
+
 export interface ClipItem {
   id: string;
   cab_id: string;
@@ -336,6 +338,8 @@ export interface ClipItem {
   status_detail: string;
   error_message?: string;
   auto_saved?: boolean;
+  /** How the song ended for the player. Absent for clips that are not of a song, and for older clips. */
+  result?: ClipResult;
   video_url?: string;
   download_url?: string;
   thumbnail_url?: string;
@@ -348,6 +352,8 @@ export interface ExtractClipRequest {
   start_time: string;
   end_time: string;
   title: string;
+  /** Set for a clip of a song from the timeline. */
+  result?: ClipResult;
   /** The clip that the player agreed to delete to make room. */
   replace_clip_id?: string;
 }

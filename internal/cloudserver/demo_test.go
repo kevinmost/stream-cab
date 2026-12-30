@@ -387,7 +387,7 @@ func TestDemoContractGolden(t *testing.T) {
 		},
 	}))
 	for _, c := range []cloudstore.Clip{
-		{ID: "clip-ready", Status: cloudstore.ClipStatusReady, AutoSaved: true},
+		{ID: "clip-ready", Status: cloudstore.ClipStatusReady, AutoSaved: true, Result: cloudstore.PlayerPassed},
 		{ID: "clip-failed", Status: cloudstore.ClipStatusFailed, ErrorMessage: "ffmpeg failed"},
 	} {
 		c.ArcadeSlug, c.CabID, c.CabName, c.UserSub, c.Title = slug, "full-cab", "Full", sub, "Title"
@@ -436,6 +436,7 @@ func TestDemoContractGolden(t *testing.T) {
 	call(owner, "getTimeline", "GET", arcade+"/cabs/bare-cab/dvr/timeline", "")
 	call(alice, "splitDVR", "POST", cab+"/dvr/split", "")
 	call(alice, "extractClip", "POST", cab+"/clips", fmt.Sprintf(`{"start_time":%q,"end_time":%q,"title":"Mine"}`, bare.StartTime.Format(time.RFC3339), bare.EndTime.Format(time.RFC3339)))
+	call(alice, "extractClip", "POST", cab+"/clips", fmt.Sprintf(`{"start_time":%q,"end_time":%q,"title":"Mine","result":"passed"}`, bare.StartTime.Format(time.RFC3339), bare.EndTime.Format(time.RFC3339)))
 	call(alice, "uploadClip", "POST", arcade+"/clips/clip-ready/upload", "{}")
 	call(alice, "deleteClip", "DELETE", arcade+"/clips/clip-failed", "")
 	call(alice, "retryJob", "POST", arcade+"/jobs/none/retry", "")
