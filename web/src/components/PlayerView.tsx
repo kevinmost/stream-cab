@@ -22,6 +22,7 @@ import { useConfirmDialog } from "./ConfirmDialog";
 import { LiveView } from "./LiveView";
 import { LowSpaceBanner } from "./LowSpaceBanner";
 import { ReportDialog } from "./ReportDialog";
+import { Segmented } from "./Segmented";
 
 export interface PlayerViewProps {
   api: ArcadeAPI;
@@ -371,69 +372,29 @@ export function PlayerView({
             {showSourceFilter || showOutcomeFilter || showCabFilter || clipFilterActive ? (
               <div className="flex flex-wrap items-center gap-2">
                 {showSourceFilter ? (
-                  <div
-                    role="group"
-                    aria-label="Filter clips by source"
-                    className="inline-flex rounded-md border border-border bg-bg p-0.5"
-                  >
-                    {(
-                      [
-                        ["all", "All"],
-                        ["auto", "Auto"],
-                        ["manual", "Manual"],
-                      ] as const
-                    ).map(([value, label]) => {
-                      const active = clipFilter.source === value;
-                      return (
-                        <button
-                          key={value}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => updateClipFilter((prev) => ({ ...prev, source: value }))}
-                          className={`min-h-11 rounded-sm px-3 text-xs font-medium transition sm:min-h-8 ${
-                            active
-                              ? "bg-elevated text-ink"
-                              : "text-muted hover:text-ink"
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <Segmented
+                    label="Filter clips by source"
+                    value={clipFilter.source}
+                    onChange={(source) => updateClipFilter((prev) => ({ ...prev, source }))}
+                    options={[
+                      { value: "all", label: "All" },
+                      { value: "auto", label: "Auto" },
+                      { value: "manual", label: "Manual" },
+                    ]}
+                  />
                 ) : null}
 
                 {showOutcomeFilter ? (
-                  <div
-                    role="group"
-                    aria-label="Filter clips by outcome"
-                    className="inline-flex rounded-md border border-border bg-bg p-0.5"
-                  >
-                    {(
-                      [
-                        ["all", "Any result"],
-                        ["passed", "Passed"],
-                        ["failed", "Failed"],
-                      ] as const
-                    ).map(([value, label]) => {
-                      const active = clipFilter.outcome === value;
-                      return (
-                        <button
-                          key={value}
-                          type="button"
-                          aria-pressed={active}
-                          onClick={() => updateClipFilter((prev) => ({ ...prev, outcome: value }))}
-                          className={`min-h-11 rounded-sm px-3 text-xs font-medium transition sm:min-h-8 ${
-                            active
-                              ? "bg-elevated text-ink"
-                              : "text-muted hover:text-ink"
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <Segmented
+                    label="Filter clips by outcome"
+                    value={clipFilter.outcome}
+                    onChange={(outcome) => updateClipFilter((prev) => ({ ...prev, outcome }))}
+                    options={[
+                      { value: "all", label: "Any", title: "Any result" },
+                      { value: "passed", label: "Passed" },
+                      { value: "failed", label: "Failed" },
+                    ]}
+                  />
                 ) : null}
 
                 {showCabFilter ? (

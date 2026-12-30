@@ -8,6 +8,7 @@ import {
 } from "../lib/filters";
 import { formatClockTime, formatSpanDuration } from "../lib/hub";
 import type { DvrSessionEntry } from "./dvrTimelineMath";
+import { Segmented } from "./Segmented";
 import { getPlayerColor } from "./timelinePlayerStyle";
 
 export interface PickableSong {
@@ -41,35 +42,6 @@ const ROW =
 
 function rowTone(picked: boolean): string {
   return picked ? "bg-accent/15" : "hover:bg-elevated";
-}
-
-function FilterButton({
-  active,
-  label,
-  title,
-  onClick,
-}: {
-  active: boolean;
-  label: string;
-  title?: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      aria-pressed={active}
-      aria-label={title}
-      title={title}
-      onClick={onClick}
-      className={`min-h-8 min-w-8 rounded-sm border px-2.5 text-xs font-medium transition pointer-coarse:min-h-11 pointer-coarse:min-w-11 ${
-        active
-          ? "border-accent/60 bg-accent/15 text-ink"
-          : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
-      }`}
-    >
-      {label}
-    </button>
-  );
 }
 
 /** Everything on the timeline that can be saved with one tap: single songs, or a player's whole set. */
@@ -113,30 +85,15 @@ export function DvrPickList<S extends PickableSong>({
     >
       <div className="flex flex-wrap items-center gap-2 border-b border-border p-2">
         {songs.length > 0 && sets.length > 0 ? (
-          <div
-            role="group"
-            aria-label="Pick a song or a whole set"
-            className="inline-flex rounded-md border border-border bg-bg p-0.5"
-          >
-            {(
-              [
-                ["songs", `Songs (${songs.length})`],
-                ["sets", `Sets (${sets.length})`],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                aria-pressed={view === value}
-                onClick={() => setWantedView(value)}
-                className={`min-h-7 rounded-sm px-3 text-xs font-medium tabular-nums transition pointer-coarse:min-h-10 ${
-                  view === value ? "bg-elevated text-ink" : "text-muted hover:text-ink"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          <Segmented
+            label="Pick a song or a whole set"
+            value={view}
+            onChange={setWantedView}
+            options={[
+              { value: "songs", label: `Songs (${songs.length})` },
+              { value: "sets", label: `Sets (${sets.length})` },
+            ]}
+          />
         ) : (
           <h4 className="px-1 text-xs font-medium tabular-nums text-muted">
             {view === "songs" ? `Songs (${songs.length})` : `Sets (${sets.length})`}
@@ -144,53 +101,43 @@ export function DvrPickList<S extends PickableSong>({
         )}
 
         {canFilter.mine || filter.onlyMine ? (
-          <FilterButton
-            active={filter.onlyMine}
-            label="Mine"
+          <button
+            type="button"
+            aria-pressed={filter.onlyMine}
             onClick={() => setFilter((prev) => ({ ...prev, onlyMine: !prev.onlyMine }))}
+            className={`min-h-8 rounded-md border px-2.5 text-xs font-medium transition pointer-coarse:min-h-11 pointer-coarse:min-w-11 ${
+              filter.onlyMine
+                ? "border-accent/60 bg-accent/15 text-ink"
+                : "border-border bg-bg text-muted hover:border-border-strong hover:text-ink"
+            }`}
+          >
+            Mine
+          </button>
+        ) : null}
+        {view === "songs" && (canFilter.mode || filter.chartMode !== "all") ? (
+          <Segmented
+            label="Filter songs by singles or doubles"
+            value={filter.chartMode}
+            onChange={(chartMode) => setFilter((prev) => ({ ...prev, chartMode }))}
+            options={[
+              { value: "all", label: "All" },
+              { value: "singles", label: "S", title: "Singles" },
+              { value: "doubles", label: "D", title: "Doubles" },
+            ]}
           />
         ) : null}
-        {view === "songs" && (canFilter.mode || filter.chartMode !== "all")
-          ? (
-              [
-                ["singles", "S", "Singles"],
-                ["doubles", "D", "Doubles"],
-              ] as const
-            ).map(([mode, label, title]) => (
-              <FilterButton
-                key={mode}
-                active={filter.chartMode === mode}
-                label={label}
-                title={title}
-                onClick={() =>
-                  setFilter((prev) => ({
-                    ...prev,
-                    chartMode: prev.chartMode === mode ? "all" : mode,
-                  }))
-                }
-              />
-            ))
-          : null}
-        {view === "songs" && (canFilter.outcome || filter.outcome !== "all")
-          ? (
-              [
-                ["passed", "Passed"],
-                ["failed", "Failed"],
-              ] as const
-            ).map(([outcome, label]) => (
-              <FilterButton
-                key={outcome}
-                active={filter.outcome === outcome}
-                label={label}
-                onClick={() =>
-                  setFilter((prev) => ({
-                    ...prev,
-                    outcome: prev.outcome === outcome ? "all" : outcome,
-                  }))
-                }
-              />
-            ))
-          : null}
+        {view === "songs" && (canFilter.outcome || filter.outcome !== "all") ? (
+          <Segmented
+            label="Filter songs by result"
+            value={filter.outcome}
+            onChange={(outcome) => setFilter((prev) => ({ ...prev, outcome }))}
+            options={[
+              { value: "all", label: "Any", title: "Any result" },
+              { value: "passed", label: "Passed" },
+              { value: "failed", label: "Failed" },
+            ]}
+          />
+        ) : null}
 
         {showSearch ? (
           <input
@@ -199,7 +146,7 @@ export function DvrPickList<S extends PickableSong>({
             placeholder="Search songs"
             value={filter.query}
             onChange={(e) => setFilter((prev) => ({ ...prev, query: e.target.value }))}
-            className="min-h-8 w-full min-w-0 rounded-md border border-control bg-bg px-3 text-base text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:ml-auto sm:w-56 sm:text-sm pointer-coarse:min-h-11"
+            className="min-h-8 w-full min-w-0 rounded-md border border-control bg-bg px-3 text-base text-ink placeholder:text-subtle focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:ml-auto sm:w-auto sm:min-w-40 sm:max-w-56 sm:flex-1 sm:text-sm pointer-coarse:min-h-11"
           />
         ) : null}
       </div>
@@ -247,7 +194,7 @@ export function DvrPickList<S extends PickableSong>({
                     >
                       {song.result}
                     </span>
-                    <span className="flex min-w-0 items-center gap-1.5 sm:w-32">
+                    <span className="flex min-w-0 items-center gap-1.5 sm:w-36">
                       {song.playerLabel ? (
                         <>
                           <span
