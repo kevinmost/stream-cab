@@ -825,7 +825,7 @@ func (d *Daemon) executeJob(ctx context.Context, job cloudstore.Job) {
 		"bytes_total":      info.Size(),
 		"duration_sec":     durSec,
 		"youtube_video_id": video.ID,
-		"youtube_privacy":  video.Privacy,
+		"youtube_privacy":  privacy, // Always set. Without it, the website takes this for an older cab.
 	})
 	if shouldRemoveInflight(reportErr) {
 		d.removeInflightJob(jobID)

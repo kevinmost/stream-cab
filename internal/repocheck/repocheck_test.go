@@ -275,6 +275,23 @@ func TestLogsDoNotIdentifyPlayers(t *testing.T) {
 }
 
 // The checks are only useful if they still catch the mistakes they were written for.
+// The upload dialog shows the description that the server and cabs use if the player changes nothing.
+func TestDefaultVideoDescriptionsMatch(t *testing.T) {
+	files := repoFiles(t)
+	find := func(name, pattern string) string {
+		m := regexp.MustCompile(pattern).FindSubmatch(files[name])
+		if m == nil {
+			t.Fatalf("%s has no default video description", name)
+		}
+		return string(m[1])
+	}
+	server := find("internal/cloudstore/types.go", `const DefaultVideoDescription = "(.*)"`)
+	web := find("web/src/lib/youtube.ts", `export const DEFAULT_VIDEO_DESCRIPTION = "(.*)";`)
+	if server != web {
+		t.Errorf("the server's default is %q, but the website's is %q", server, web)
+	}
+}
+
 func TestTheChecksCatchMistakes(t *testing.T) {
 	number := "80" + "31" // Split, so that this file passes its own check.
 	for _, tag := range []string{"SOMEONE#", "someone #", "NOVA#", "8BALL#", "X#", "NO-VA#", "issue#"} {

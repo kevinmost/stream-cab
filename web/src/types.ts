@@ -384,7 +384,7 @@ export interface JobItem {
   youtube_video_id?: string;
   /** What the player chose. Not set for uploads from before they could. */
   privacy?: VideoPrivacy;
-  /** What YouTube set, once the upload is done. */
+  /** What the video ended up with, once the upload is done. Not set by older cabs. */
   youtube_privacy?: VideoPrivacy;
   error_code?: string;
   error_message?: string;

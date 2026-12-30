@@ -471,8 +471,8 @@ const (
 	VideoPrivate  VideoPrivacy = "private"
 )
 
-// DefaultVideoDescription describes videos whose player did not write anything else. Keep it in
-// sync with DEFAULT_VIDEO_DESCRIPTION in web/src/lib/youtube.ts.
+// DefaultVideoDescription describes videos whose player did not write anything else. DEFAULT_VIDEO_DESCRIPTION
+// in web/src/lib/youtube.ts is the same. A test compares them.
 const DefaultVideoDescription = "Exported from Stream Cab DVR."
 
 // ParseVideoPrivacy parses a VideoPrivacy string.
@@ -511,8 +511,8 @@ type Job struct {
 	// Description and Privacy are what the player chose. Read them through VideoSettings.
 	Description string       `json:"description,omitempty" firestore:"description"`
 	Privacy     VideoPrivacy `json:"privacy,omitempty" firestore:"privacy"`
-	// YouTubePrivacy is what YouTube set, which can be stricter than Privacy. It is empty until the
-	// upload is done, and for cabs that do not report it.
+	// YouTubePrivacy is what the video ended up with, which can be stricter than Privacy. It is empty
+	// until the upload is done, and for older cabs, which upload everything as unlisted.
 	YouTubePrivacy VideoPrivacy `json:"youtube_privacy,omitempty" firestore:"youtube_privacy"`
 }
 

@@ -1,13 +1,12 @@
-import { type FormEvent, useId, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { type FormEvent, useId, useState } from "react";
 import {
   DEFAULT_VIDEO_DESCRIPTION,
   PRIVACY_OPTIONS,
   type VideoSettings,
-  videoSettingsProblem,
 } from "../lib/youtube";
 import type { ClipItem, VideoPrivacy } from "../types";
 import { Field, inputClass, Notice, plainButton, primaryButton } from "./admin/ui";
+import { Modal } from "./Modal";
 
 /** Lets a player check a clip's title, description and visibility before it goes to YouTube. Mount it to open it. */
 export function UploadDialog({
@@ -20,7 +19,6 @@ export function UploadDialog({
   onUpload: (settings: VideoSettings) => Promise<void>;
   onClose: () => void;
 }) {
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
   const privacyHintId = useId();
   const [title, setTitle] = useState(clip.title);
@@ -29,23 +27,14 @@ export function UploadDialog({
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
 
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current;
-    dialog?.showModal();
-    // Close it while it is still on the page, so that the browser returns the focus.
-    return () => dialog?.close();
-  }, []);
-
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (starting) return;
-    const settings = { title: title.trim(), description: description.trim(), privacy };
-    const problem = videoSettingsProblem(settings);
-    setError(problem);
-    if (problem) return;
     setStarting(true);
+    setError("");
     try {
-      await onUpload(settings);
+      // The server checks the title and description, and its errors show up here.
+      await onUpload({ title, description, privacy });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to start YouTube upload.");
@@ -53,21 +42,9 @@ export function UploadDialog({
     }
   };
 
-  // On <body>, so that it does not count as the last child of a `space-y-*` container.
-  return createPortal(
-    <dialog
-      ref={dialogRef}
-      aria-labelledby={titleId}
-      // Closing it now would hide an error.
-      onCancel={(e) => {
-        if (starting) e.preventDefault();
-      }}
-      // React's development mode closes and reopens the dialog once.
-      onClose={() => {
-        if (!dialogRef.current?.open) onClose();
-      }}
-      className="confirm-dialog m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md overflow-y-auto rounded-lg border border-border-strong bg-surface p-0 text-ink shadow-float"
-    >
+  return (
+    // Closing it while the upload starts would hide an error.
+    <Modal labelledBy={titleId} busy={starting} onClose={onClose}>
       <form onSubmit={(e) => void submit(e)} className="space-y-4 p-5 sm:p-6">
         <h2 id={titleId} className="text-base font-semibold text-ink">
           Upload to YouTube
@@ -127,7 +104,6 @@ export function UploadDialog({
           </button>
         </div>
       </form>
-    </dialog>,
-    document.body,
+    </Modal>
   );
 }
