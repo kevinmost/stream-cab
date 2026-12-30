@@ -345,6 +345,7 @@ export function DvrTimeline({
     setSelectedPlayerKey(null);
     setPlayerCursor(0);
     setSessionsOnlyMine(false);
+    setVideoMuted(true);
   }, [cab.id]);
 
   const [startMs, setStartMs] = useState(0);
@@ -361,6 +362,7 @@ export function DvrTimeline({
   const [scrollLeft, setScrollLeft] = useState(0);
   const [playheadMs, setPlayheadMs] = useState(0);
   const [videoPlaying, setVideoPlaying] = useState(false);
+  const [videoMuted, setVideoMuted] = useState(true);
   const [hlsError, setHlsError] = useState("");
   const [hlsReloadNonce, setHlsReloadNonce] = useState(0);
 
@@ -1586,8 +1588,12 @@ export function DvrTimeline({
                 <video
                   ref={videoRef}
                   controls
+                  muted={videoMuted}
                   playsInline
                   preload="metadata"
+                  onVolumeChange={(e) => {
+                    setVideoMuted(e.currentTarget.muted);
+                  }}
                   onPlay={() => {
                     setVideoPlaying(true);
                     if (document.visibilityState === "visible") {

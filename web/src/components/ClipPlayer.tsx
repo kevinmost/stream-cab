@@ -65,7 +65,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
   const [duration, setDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [volume, setVolume] = useState(1);
-  const [muted, setMuted] = useState(false);
+  const [muted, setMuted] = useState(true);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -138,9 +138,11 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
   useEffect(() => {
     setMediaError("");
     setStalled(false);
-    if (!autoPlay) return;
     const video = videoRef.current;
     if (!video) return;
+    video.muted = true;
+    setMuted(true);
+    if (!autoPlay) return;
     void video.play().catch(() => {
       // Browser may block autoplay in edge cases; play button overlay stays ready.
     });
@@ -495,6 +497,7 @@ export function ClipPlayer({ src, title, poster, autoPlay = false, cabOnline = t
         src={src}
         poster={poster}
         autoPlay={autoPlay}
+        muted={muted}
         playsInline
         preload="metadata"
         onClick={(e) => {
