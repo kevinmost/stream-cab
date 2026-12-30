@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -37,6 +38,14 @@ func (e *autoSaveTestEnv) logText(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return out.String()
+}
+
+var randomID = regexp.MustCompile(`\b(p_)?[0-9a-f]{16}\b|\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b`)
+
+// withoutRandomIDs takes the random IDs out of a log. An ID can contain a short
+// word such as "1234" by chance, and a search for that word then fails.
+func withoutRandomIDs(log string) string {
+	return randomID.ReplaceAllString(log, "[id]")
 }
 
 func (e *autoSaveTestEnv) cabEvents(t *testing.T) []events.Event {
@@ -312,6 +321,7 @@ func TestServerKeepsPlayersOutOfLogs(t *testing.T) {
 			t.Errorf("the log lacks %s", want)
 		}
 	}
+	got = withoutRandomIDs(got)
 	lower := strings.ToLower(got)
 	for _, secret := range []string{"quokka", "narwhal", "wanderlust", "1234", "9999", "8536", "sub-alice", "secret-name", "aaaa", "other-", "127.0.0.1", "said hi"} {
 		if strings.Contains(lower, secret) {
@@ -536,6 +546,7 @@ func TestProblemReport(t *testing.T) {
 			t.Errorf("the report lacks %q:\n%s", want, text)
 		}
 	}
+	text = withoutRandomIDs(text)
 	for _, secret := range []string{"ALICE", "Alice", "1234", "853600", "sub-alice", clips[0].Title} {
 		if strings.Contains(text, secret) {
 			t.Errorf("the report contains %q", secret)
@@ -638,7 +649,7 @@ func TestHTTPErrorsAreLoggedByRoute(t *testing.T) {
 	typed.Pattern = "GET /a/{slug}"
 	typed.SetPathValue("slug", "quokka")
 	e.srv.RecordHTTPError(typed, 500, time.Millisecond, "internal/cloudserver/server.go:12")
-	got := e.logText(t)
+	got := withoutRandomIDs(e.logText(t))
 	if !strings.Contains(got, `"route":"GET /api/arcades/{slug}/clips/{clipId}/video"`) || !strings.Contains(got, `"panic":true`) {
 		t.Errorf("log = %s", got)
 	}
