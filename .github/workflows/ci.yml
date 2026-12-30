@@ -43,7 +43,7 @@ jobs:
       - name: Validate scripts & configs
         run: |
           set -euo pipefail
-          bash -n deploy/*.sh deploy/vps/*.sh
+          bash -n deploy/*.sh deploy/vps/*.sh scripts/*.sh
           bash deploy/vps/test-deploy.sh
           python3 -c 'import tomllib; tomllib.load(open("mise.toml","rb")); tomllib.load(open("fnox.toml","rb"))'
 
@@ -62,6 +62,14 @@ jobs:
         env:
           STREAM_CAB_REQUIRE_FFMPEG: "1"
         run: go test -race -v ./...
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Test the database code on Firestore
+        run: bash scripts/test-firestore.sh
 
       - name: Check Go vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

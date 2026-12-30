@@ -107,6 +107,6 @@ func testLogsAndReports(t *testing.T, st Store, id string) {
 	}
 }
 
-func TestSQLiteLogsAndReports(t *testing.T) {
-	testLogsAndReports(t, NewCachedStore(openTestSQLite(t), CacheConfig{}), "x")
+func TestLogsAndReports(t *testing.T) {
+	onEachStore(t, func(t *testing.T, st Store) { testLogsAndReports(t, NewCachedStore(st, CacheConfig{}), "x") })
 }

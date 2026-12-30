@@ -61,12 +61,17 @@ description = "Run the Go test suite with the race detector, and the web UI test
 depends = ["web:build", "web:test"]
 run = "go test -race ./..."
 
+[tasks."test:firestore"]
+description = "Run the database tests on Google's Firestore emulator as well as on SQLite (downloads it once, 140 MB)"
+tools = { java = "temurin-25" }
+run = "bash scripts/test-firestore.sh"
+
 [tasks.lint]
 description = "Run vet, web typecheck, shell syntax checks, and TOML checks"
 depends = ["vet", "web:typecheck"]
 run = """
 set -euo pipefail
-for f in deploy/*.sh deploy/vps/*.sh; do bash -n "$f"; done
+for f in deploy/*.sh deploy/vps/*.sh scripts/*.sh; do bash -n "$f"; done
 bash deploy/vps/test-deploy.sh
 python3 -c 'import tomllib; tomllib.load(open("mise.toml","rb")); tomllib.load(open("fnox.toml","rb"))'
 """

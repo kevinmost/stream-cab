@@ -186,5 +186,6 @@ Verify checks, tests, and static builds:
 ```bash
 mise run lint
 mise run test
+mise run test:firestore   # after a change to internal/cloudstore
 mise run build
 ```

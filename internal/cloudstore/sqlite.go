@@ -1785,6 +1785,7 @@ FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &ch
 			for i := range songs {
 				songs[i].StartTime = songs[i].StartTime.UTC()
 				songs[i].EndTime = songs[i].EndTime.UTC()
+				songs[i].ResultAt = songs[i].ResultAt.UTC()
 			}
 			tl.Songs = songs
 		}

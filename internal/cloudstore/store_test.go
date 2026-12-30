@@ -16,7 +16,7 @@ import (
 	"github.com/kevinmost/stream-cab/internal/crypto"
 )
 
-func openTestSQLite(t *testing.T) *SQLiteStore {
+func testBox(t *testing.T) *crypto.Box {
 	t.Helper()
 	key := make([]byte, 32)
 	for i := range key {
@@ -26,7 +26,12 @@ func openTestSQLite(t *testing.T) *SQLiteStore {
 	if err != nil {
 		t.Fatalf("NewBox: %v", err)
 	}
-	st, err := OpenSQLite(filepath.Join(t.TempDir(), "test.db"), box)
+	return box
+}
+
+func openTestSQLite(t *testing.T) *SQLiteStore {
+	t.Helper()
+	st, err := OpenSQLite(filepath.Join(t.TempDir(), "test.db"), testBox(t))
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
@@ -47,9 +52,10 @@ func TestNormalizeIDs(t *testing.T) {
 	}
 }
 
-func TestSQLiteInviteCodes(t *testing.T) {
+func TestInviteCodes(t *testing.T) { onEachStore(t, testInviteCodes) }
+
+func testInviteCodes(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 
 	now := time.Now().UTC()
 	invCreate := InviteCode{
@@ -156,9 +162,10 @@ func TestSQLiteInviteCodes(t *testing.T) {
 	}
 }
 
-func TestSQLiteSuperAdmins(t *testing.T) {
+func TestSuperAdmins(t *testing.T) { onEachStore(t, testSuperAdmins) }
+
+func testSuperAdmins(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 
 	subs, err := st.ListSuperAdminSubs(ctx)
 	if err != nil || subs == nil || len(subs) != 0 {
@@ -222,9 +229,10 @@ func TestSQLiteSuperAdmins(t *testing.T) {
 	}
 }
 
-func TestSQLiteArcadesUsersAndSessions(t *testing.T) {
+func TestArcadesUsersAndSessions(t *testing.T) { onEachStore(t, testArcadesUsersAndSessions) }
+
+func testArcadesUsersAndSessions(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 
 	a := Arcade{
 		Slug:        "Round1-Burbank",
@@ -291,11 +299,8 @@ func TestSQLiteArcadesUsersAndSessions(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertUser: %v", err)
 	}
-	var rawRefresh, rawAccess string
-	if err := st.db.QueryRowContext(ctx, `SELECT refresh_token_enc, access_token_enc FROM users WHERE google_sub='sub-1'`).Scan(&rawRefresh, &rawAccess); err != nil {
-		t.Fatalf("query raw tokens: %v", err)
-	}
-	if strings.Contains(rawRefresh, "refresh-secret") || strings.Contains(rawAccess, "access-secret") {
+	rawRefresh, rawAccess := rawUserTokens(t, st, "sub-1")
+	if rawRefresh == "" || rawAccess == "" || strings.Contains(rawRefresh, "refresh-secret") || strings.Contains(rawAccess, "access-secret") {
 		t.Fatalf("tokens stored in plaintext")
 	}
 
@@ -322,11 +327,13 @@ func TestSQLiteArcadesUsersAndSessions(t *testing.T) {
 	if _, err := st.GetUserBySession(ctx, tok, time.Hour); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetUserBySession after delete = %v, want ErrNotFound", err)
 	}
+}
 
-	// Confirm legacy tables do not exist in fresh schema.
+func TestSQLiteHasNoLegacyTables(t *testing.T) {
+	st := openTestSQLite(t)
 	for _, legacy := range []string{"platform_config", "user_oauth_tokens", "replays"} {
 		var name string
-		err := st.db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, legacy).Scan(&name)
+		err := st.db.QueryRowContext(context.Background(), `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, legacy).Scan(&name)
 		if err == nil {
 			t.Fatalf("legacy table %q unexpectedly exists", legacy)
 		}
@@ -334,7 +341,7 @@ func TestSQLiteArcadesUsersAndSessions(t *testing.T) {
 }
 
 // seedFullCab stores a cab with every settable and heartbeat field non-zero, so clobbering shows.
-func seedFullCab(t *testing.T, st *SQLiteStore) Cab {
+func seedFullCab(t *testing.T, st Store) Cab {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -368,7 +375,7 @@ func seedFullCab(t *testing.T, st *SQLiteStore) Cab {
 }
 
 // assertCabChanged checks that the stored cab equals want apart from a newer updated_at.
-func assertCabChanged(t *testing.T, st *SQLiteStore, want Cab) {
+func assertCabChanged(t *testing.T, st Store, want Cab) {
 	t.Helper()
 	got, err := st.GetCab(context.Background(), want.ID)
 	if err != nil {
@@ -383,7 +390,9 @@ func assertCabChanged(t *testing.T, st *SQLiteStore, want Cab) {
 	}
 }
 
-func TestSQLiteUpdateCabSettings(t *testing.T) {
+func TestUpdateCabSettings(t *testing.T) { onEachStore(t, testUpdateCabSettings) }
+
+func testUpdateCabSettings(t *testing.T, st Store) {
 	tests := []struct {
 		name     string
 		settings CabSettings
@@ -402,7 +411,6 @@ func TestSQLiteUpdateCabSettings(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st := openTestSQLite(t)
 			want := seedFullCab(t, st)
 			time.Sleep(5 * time.Millisecond)
 			if err := st.UpdateCabSettings(context.Background(), want.ID, tt.settings); err != nil {
@@ -414,9 +422,10 @@ func TestSQLiteUpdateCabSettings(t *testing.T) {
 	}
 }
 
-func TestSQLiteCabDiagnosticsAndPairingInvite(t *testing.T) {
+func TestCabDiagnosticsAndPairingInvite(t *testing.T) { onEachStore(t, testCabDiagnosticsAndPairingInvite) }
+
+func testCabDiagnosticsAndPairingInvite(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 	cab := seedFullCab(t, st)
 	now := time.Now().UTC()
 	report := &CabReport{
@@ -472,9 +481,10 @@ func TestSQLiteCabDiagnosticsAndPairingInvite(t *testing.T) {
 	}
 }
 
-func TestSQLiteSetCabTokenHash(t *testing.T) {
+func TestSetCabTokenHash(t *testing.T) { onEachStore(t, testSetCabTokenHash) }
+
+func testSetCabTokenHash(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 	want := seedFullCab(t, st)
 	time.Sleep(5 * time.Millisecond)
 
@@ -492,9 +502,10 @@ func TestSQLiteSetCabTokenHash(t *testing.T) {
 	assertCabChanged(t, st, want)
 }
 
-func TestSQLiteCabFieldWritesMissingCab(t *testing.T) {
+func TestCabFieldWritesMissingCab(t *testing.T) { onEachStore(t, testCabFieldWritesMissingCab) }
+
+func testCabFieldWritesMissingCab(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 
 	if err := st.UpdateCabSettings(ctx, "missing", CabSettings{Name: new("Ghost")}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("UpdateCabSettings = %v, want ErrNotFound", err)
@@ -504,9 +515,10 @@ func TestSQLiteCabFieldWritesMissingCab(t *testing.T) {
 	}
 }
 
-func TestSQLiteCabsMembersAndTimeline(t *testing.T) {
+func TestCabsMembersAndTimeline(t *testing.T) { onEachStore(t, testCabsMembersAndTimeline) }
+
+func testCabsMembersAndTimeline(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 
 	c1 := Cab{ID: "cab-1", ArcadeSlug: "arcade-a", Name: "Cab A1", DaemonTokenHash: "hash-1"}
 	c2 := Cab{ID: "cab-2", ArcadeSlug: "arcade-b", Name: "Cab B1", DaemonTokenHash: "hash-2"}
@@ -623,9 +635,10 @@ func TestSQLiteCabsMembersAndTimeline(t *testing.T) {
 	}
 }
 
-func TestSQLiteClipsJobsAndCommands(t *testing.T) {
+func TestClipsJobsAndCommands(t *testing.T) { onEachStore(t, testClipsJobsAndCommands) }
+
+func testClipsJobsAndCommands(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 
 	base := time.Now().UTC().Add(-time.Hour)
 	for _, c := range []Clip{
@@ -717,9 +730,10 @@ func TestSQLiteClipsJobsAndCommands(t *testing.T) {
 	}
 }
 
-func TestSQLiteArcadeProfiles(t *testing.T) {
+func TestArcadeProfiles(t *testing.T) { onEachStore(t, testArcadeProfiles) }
+
+func testArcadeProfiles(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 
 	if _, err := st.GetArcadeProfile(ctx, "goog", "sub-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing GetArcadeProfile = %v, want ErrNotFound", err)
@@ -805,9 +819,10 @@ func TestSQLiteArcadeProfiles(t *testing.T) {
 	}
 }
 
-func TestSQLiteLiveTimelineAndHLSGenerations(t *testing.T) {
+func TestLiveTimelineAndHLSGenerations(t *testing.T) { onEachStore(t, testLiveTimelineAndHLSGenerations) }
+
+func testLiveTimelineAndHLSGenerations(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 
 	if err := st.UpsertCab(ctx, Cab{ID: "cab1", ArcadeSlug: "arc", Name: "Cab 1", DaemonTokenHash: "h1"}); err != nil {
 		t.Fatalf("UpsertCab: %v", err)
@@ -894,9 +909,10 @@ func TestSQLiteLiveTimelineAndHLSGenerations(t *testing.T) {
 	}
 }
 
-func TestSQLiteGameTagsAndTimelineAnnotations(t *testing.T) {
+func TestGameTagsAndTimelineAnnotations(t *testing.T) { onEachStore(t, testGameTagsAndTimelineAnnotations) }
+
+func testGameTagsAndTimelineAnnotations(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 
 	now := time.Now().UTC().Truncate(time.Second)
 	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{
@@ -984,9 +1000,10 @@ func TestSQLiteGameTagsAndTimelineAnnotations(t *testing.T) {
 	}
 }
 
-func TestSQLiteAutoSaveStorage(t *testing.T) {
+func TestAutoSaveStorage(t *testing.T) { onEachStore(t, testAutoSaveStorage) }
+
+func testAutoSaveStorage(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
 
 	// SetArcadeProfileGameTag sets GameTagLinkedAt on create, preserves on re-save,
@@ -1078,16 +1095,12 @@ func TestSQLiteAutoSaveStorage(t *testing.T) {
 		t.Fatalf("second EnsureArcadeProfileGameTagLinkedAt = (%v, %v), want existing %v", gotB, err, stampA)
 	}
 
-	// Legacy auto_save_sessions / auto_save_enabled_at columns remain readable.
+	// Legacy auto_save_sessions / auto_save_enabled_at values remain readable.
 	legacyAt := now.Add(-2 * time.Hour)
-	if _, err := st.db.ExecContext(ctx, `
-UPDATE arcade_profiles SET auto_save_sessions = 1, auto_save_enabled_at = ? WHERE arcade_slug = 'piu-arc' AND user_sub = 'sub-1'`,
-		unixNanoOrZero(legacyAt)); err != nil {
-		t.Fatalf("seed legacy columns: %v", err)
-	}
+	setLegacyAutoSave(t, st, "piu-arc", "sub-1", legacyAt)
 	prof, err = st.GetArcadeProfile(ctx, "piu-arc", "sub-1")
 	if err != nil || !prof.AutoSaveSessions || !prof.AutoSaveEnabledAt.Equal(legacyAt) {
-		t.Fatalf("legacy auto-save columns unreadable: (%+v, %v)", prof, err)
+		t.Fatalf("legacy auto-save fields unreadable: (%+v, %v)", prof, err)
 	}
 
 	// Cab.AutoSaveDisabled and LowBitratePreview round-trip and preservation across heartbeats.
@@ -1128,7 +1141,7 @@ UPDATE arcade_profiles SET auto_save_sessions = 1, auto_save_enabled_at = ? WHER
 		t.Fatalf("unexpected pending clip priority order: %+v", pending)
 	}
 
-	testAutoSavedClips(t, st, "")
+	testAutoSavedClips(t, st)
 
 	// auto_saved is serialized in JSON output.
 	gotClip, err := st.GetClip(ctx, "auto-1")
@@ -1141,8 +1154,9 @@ UPDATE arcade_profiles SET auto_save_sessions = 1, auto_save_enabled_at = ? WHER
 	}
 }
 
-func TestSQLiteArcadeProfileAccess(t *testing.T) {
-	st := openTestSQLite(t)
+func TestArcadeProfileAccess(t *testing.T) { onEachStore(t, testArcadeProfileAccess) }
+
+func testArcadeProfileAccess(t *testing.T, st Store) {
 	ctx := context.Background()
 	approve := func(a *PlayerAccess) error {
 		a.Status, a.AutoSave, a.LiveView = AccessApproved, true, false
@@ -1201,9 +1215,10 @@ func TestSQLiteArcadeProfileAccess(t *testing.T) {
 	}
 }
 
-func TestSQLiteCascadeDeletesDeleteUserAndPurgeExpired(t *testing.T) {
+func TestCascadeDeletesDeleteUserAndPurgeExpired(t *testing.T) { onEachStore(t, testCascadeDeletesDeleteUserAndPurgeExpired) }
+
+func testCascadeDeletesDeleteUserAndPurgeExpired(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 	now := time.Now().UTC().Truncate(time.Second)
 
 	if err := st.UpsertUser(ctx, User{GoogleSub: "owner-1"}); err != nil {
@@ -1373,9 +1388,10 @@ func TestSQLiteCascadeDeletesDeleteUserAndPurgeExpired(t *testing.T) {
 	}
 }
 
-func TestSQLiteUpdateArcadeListActiveJobsAndRequeueStale(t *testing.T) {
+func TestUpdateArcadeListActiveJobsAndRequeueStale(t *testing.T) { onEachStore(t, testUpdateArcadeListActiveJobsAndRequeueStale) }
+
+func testUpdateArcadeListActiveJobsAndRequeueStale(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 	now := time.Now().UTC().Truncate(time.Second)
 
 	if _, err := st.UpdateArcade(ctx, "missing", func(a *Arcade) error {
@@ -1427,12 +1443,8 @@ func TestSQLiteUpdateArcadeListActiveJobsAndRequeueStale(t *testing.T) {
 	if err := st.CreateClip(ctx, Clip{ID: "c-fresh", ArcadeSlug: "arc", CabID: "cab-1", UserSub: "u1", Status: ClipStatusExtracting, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.db.ExecContext(ctx, `UPDATE clips SET updated_at = ? WHERE id = ?`, unixNanoOrZero(now.Add(-30*time.Minute)), "c-stale"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.db.ExecContext(ctx, `UPDATE clips SET updated_at = ? WHERE id = ?`, unixNanoOrZero(now.Add(-time.Minute)), "c-fresh"); err != nil {
-		t.Fatal(err)
-	}
+	setClipUpdatedAt(t, st, "c-stale", now.Add(-30*time.Minute))
+	setClipUpdatedAt(t, st, "c-fresh", now.Add(-time.Minute))
 	n, err := st.RequeueStaleExtractingClips(ctx, "cab-1", now.Add(-15*time.Minute), now)
 	if err != nil || n != 1 {
 		t.Fatalf("RequeueStaleExtractingClips = (%d, %v), want (1, nil)", n, err)
@@ -1444,7 +1456,9 @@ func TestSQLiteUpdateArcadeListActiveJobsAndRequeueStale(t *testing.T) {
 	}
 }
 
-func TestPlayerAccessLiveViewLevelsAndSQLiteRoundTrip(t *testing.T) {
+func TestPlayerAccessLiveViewLevelsAndRoundTrip(t *testing.T) { onEachStore(t, testPlayerAccessLiveViewLevelsAndRoundTrip) }
+
+func testPlayerAccessLiveViewLevelsAndRoundTrip(t *testing.T, st Store) {
 	cases := []struct {
 		name   string
 		access PlayerAccess
@@ -1467,7 +1481,6 @@ func TestPlayerAccessLiveViewLevelsAndSQLiteRoundTrip(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	st := openTestSQLite(t)
 	if err := st.UpsertArcadeProfile(ctx, ArcadeProfile{ArcadeSlug: "arc", UserSub: "u1", DisplayName: "Alice"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1494,9 +1507,10 @@ func TestPlayerAccessLiveViewLevelsAndSQLiteRoundTrip(t *testing.T) {
 	}
 }
 
-func TestSQLitePurgeExpiredJobs(t *testing.T) {
+func TestPurgeExpiredJobs(t *testing.T) { onEachStore(t, testPurgeExpiredJobs) }
+
+func testPurgeExpiredJobs(t *testing.T, st Store) {
 	ctx := context.Background()
-	st := openTestSQLite(t)
 	now := time.Now().UTC().Truncate(time.Second)
 
 	seed := []Job{
@@ -1535,34 +1549,31 @@ func TestSQLitePurgeExpiredJobs(t *testing.T) {
 }
 
 // testAutoSavedClips checks that a clip and its claim are saved together or not at all.
-func testAutoSavedClips(t *testing.T, st Store, suffix string) {
+func testAutoSavedClips(t *testing.T, st Store) {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	hour := now.Add(time.Hour)
 	clip := func(id string) Clip {
-		return Clip{ID: id + suffix, ArcadeSlug: "arc-claims" + suffix, CabID: "cab-claims" + suffix, UserSub: "sub-claims" + suffix, Title: id, AutoSaved: true, ExpiresAt: hour}
-	}
-	for _, id := range []string{"claimed-1", "claimed-2", "claimed-3", "claimed-4"} {
-		defer func() { _ = st.DeleteClip(context.Background(), id+suffix) }()
+		return Clip{ID: id, ArcadeSlug: "arc-claims", CabID: "cab-claims", UserSub: "sub-claims", Title: id, AutoSaved: true, ExpiresAt: hour}
 	}
 	create := func(id, claim string, exp time.Time, want bool) {
 		t.Helper()
-		if got, err := st.CreateAutoSavedClip(ctx, clip(id), claim+suffix, exp); err != nil || got != want {
+		if got, err := st.CreateAutoSavedClip(ctx, clip(id), claim, exp); err != nil || got != want {
 			t.Fatalf("CreateAutoSavedClip(%s, %s) = (%v, %v), want (%v, nil)", id, claim, got, err, want)
 		}
-		if _, err := st.GetClip(ctx, id+suffix); (err == nil) != want {
+		if _, err := st.GetClip(ctx, id); (err == nil) != want {
 			t.Fatalf("GetClip(%s) = %v, want a clip: %v", id, err, want)
 		}
 	}
 	claims := func(want ...string) {
 		t.Helper()
-		got, err := st.ListAutoSaveClaims(ctx, []string{"claim-1" + suffix, "claim-2" + suffix, "claim-old" + suffix, "claim-none" + suffix})
+		got, err := st.ListAutoSaveClaims(ctx, []string{"claim-1", "claim-2", "claim-old", "claim-none"})
 		if err != nil || len(got) != len(want) {
 			t.Fatalf("ListAutoSaveClaims = (%v, %v), want %v", got, err, want)
 		}
 		for _, id := range want {
-			if !got[id+suffix] {
+			if !got[id] {
 				t.Fatalf("ListAutoSaveClaims = %v, want %v", got, want)
 			}
 		}
@@ -1574,7 +1585,7 @@ func testAutoSavedClips(t *testing.T, st Store, suffix string) {
 	claims("claim-1")
 
 	// The clip cannot be created, so the song is not marked as saved either.
-	if got, err := st.CreateAutoSavedClip(ctx, clip("claimed-1"), "claim-2"+suffix, hour); err == nil || got {
+	if got, err := st.CreateAutoSavedClip(ctx, clip("claimed-1"), "claim-2", hour); err == nil || got {
 		t.Fatalf("CreateAutoSavedClip with a clip that exists = (%v, %v)", got, err)
 	}
 	claims("claim-1")
@@ -1588,11 +1599,58 @@ func testAutoSavedClips(t *testing.T, st Store, suffix string) {
 	if got, err := st.ListAutoSaveClaims(ctx, nil); err != nil || len(got) != 0 {
 		t.Fatalf("ListAutoSaveClaims of nothing = (%v, %v)", got, err)
 	}
-	many := []string{"claim-1" + suffix}
+	many := []string{"claim-1"}
 	for i := range 1200 {
-		many = append(many, fmt.Sprintf("claim-many-%d%s", i, suffix))
+		many = append(many, fmt.Sprintf("claim-many-%d", i))
 	}
-	if got, err := st.ListAutoSaveClaims(ctx, append(many, "claim-2"+suffix)); err != nil || len(got) != 2 {
+	if got, err := st.ListAutoSaveClaims(ctx, append(many, "claim-2")); err != nil || len(got) != 2 {
 		t.Fatalf("ListAutoSaveClaims of many = (%v, %v)", got, err)
 	}
+}
+
+func TestUpdatesDoNotCreateMissingRecords(t *testing.T) {
+	onEachStore(t, func(t *testing.T, st Store) {
+		ctx := context.Background()
+		if err := st.UpdateClip(ctx, Clip{ID: "missing"}); !errors.Is(err, ErrNotFound) {
+			t.Errorf("UpdateClip = %v, want ErrNotFound", err)
+		}
+		if err := st.UpdateJob(ctx, Job{ID: "missing"}); !errors.Is(err, ErrNotFound) {
+			t.Errorf("UpdateJob = %v, want ErrNotFound", err)
+		}
+		if err := st.UpdateCommand(ctx, Command{ID: "missing"}); !errors.Is(err, ErrNotFound) {
+			t.Errorf("UpdateCommand = %v, want ErrNotFound", err)
+		}
+	})
+}
+
+func TestTimelineTimesAreUTC(t *testing.T) {
+	onEachStore(t, func(t *testing.T, st Store) {
+		ctx := context.Background()
+		now := time.Now().In(time.FixedZone("UTC-8", -8*60*60)).Truncate(time.Millisecond)
+		if err := st.UpsertCab(ctx, Cab{ID: "cab-1", ArcadeSlug: "arc", Name: "Cab", DaemonTokenHash: "h"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertCabTimeline(ctx, CabTimeline{
+			CabID:          "cab-1",
+			ArcadeSlug:     "arc",
+			HLSGenerations: []HLSGeneration{{ID: "g1", StartTime: now, FirstSeq: 1, DurationsMs: []int{4000}}},
+			Annotations:    []DVRAnnotation{{StartTime: now, EndTime: now.Add(time.Minute), BasicMode: true}},
+			Songs:          []DVRSongAnnotation{{StartTime: now, EndTime: now.Add(time.Minute), ResultAt: now.Add(55 * time.Second)}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tl, err := st.GetCabTimeline(ctx, "cab-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, got := range map[string]time.Time{
+			"live view start":  tl.HLSGenerations[0].StartTime,
+			"annotation start": tl.Annotations[0].StartTime,
+			"result time":      tl.Songs[0].ResultAt,
+		} {
+			if got.Location() != time.UTC {
+				t.Errorf("%s = %v, want UTC", name, got)
+			}
+		}
+	})
 }

@@ -48,8 +48,8 @@ There are three logs:
 
 - There are three layers to keep in step: `firestore.go` (production), `sqlite.go` (local runs and most tests),
   and `cached.go` in front of them. A new write must also update or clear the cache, or revoked access keeps working.
-- CI does not test `firestore.go`. If you change it, run `TestFirestoreEmulatorConformance` with
-  `FIRESTORE_EMULATOR_HOST` set.
+- Write store tests with `onEachStore`, so that they run on both databases. `mise run test` only covers SQLite.
+  After a change to `internal/cloudstore`, run `mise run test:firestore`, as CI does.
 - No query may need a composite index: do not filter on several fields, or filter on one and sort by another.
   Store a combined field instead, like `cab_status_key`. The emulator does not warn about this.
 - Save records that belong together in one transaction, not as a write and a later undo.
