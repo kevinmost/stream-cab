@@ -566,6 +566,17 @@
     },
     "status": 200
   },
+  "getWaveforms": {
+    "body": {
+      "waveforms": [
+        {
+          "chunk_id": "string",
+          "peaks": "string"
+        }
+      ]
+    },
+    "status": 200
+  },
   "installFFmpeg": {
     "body": {
       "command": {

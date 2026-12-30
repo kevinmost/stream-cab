@@ -130,6 +130,7 @@ describe("replies match the real server", () => {
     join: ({ player }) => player.join("Me"),
     getTimeline: ({ player }) => player.getTimeline("demo-cab-1"),
     getTimelineIfChanged: ({ player }) => player.getTimelineIfChanged("demo-cab-1"),
+    getWaveforms: ({ player }) => player.getWaveforms("demo-cab-1"),
     splitDVR: ({ player }) => player.splitDVR("demo-cab-1"),
     getCommand: async ({ admin }) => {
       const { command } = await admin.testCabDetection("demo-cab-1");

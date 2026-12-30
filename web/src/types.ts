@@ -300,8 +300,14 @@ export interface DVRChunkItem {
   sprite_tile_h: number;
   sprite_interval_sec: number;
   sprite_frames: number;
+  /** Left out of finished chunks. If waveform_interval_ms is set, getWaveforms has theirs. */
   waveform_peaks?: string;
   waveform_interval_ms?: number;
+}
+
+export interface WaveformItem {
+  chunk_id: string;
+  peaks: string;
 }
 
 export interface HLSGenerationItem {

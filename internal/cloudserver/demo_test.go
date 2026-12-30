@@ -372,9 +372,10 @@ func TestDemoContractGolden(t *testing.T) {
 		WaveformPeaks: "AAAA", WaveformIntervalMs: 500,
 	}
 	bare := cloudstore.DVRChunkMeta{ID: "c0", Filename: "c0.mkv", StartTime: now.Add(-3 * time.Minute), EndTime: chunk.StartTime}
+	heard := cloudstore.DVRChunkMeta{ID: "c-heard", Filename: "c-heard.mkv", StartTime: bare.StartTime, EndTime: bare.EndTime, WaveformPeaks: "AAAA", WaveformIntervalMs: 500}
 	me := cloudstore.DVRSongPlayer{RawTag: "NOVA#7410", Side: 1, Chart: "S21", Score: 946_000, Result: "passed", Plate: "ROUGH"}
 	must(h.store.UpsertCabTimeline(ctx, cloudstore.CabTimeline{
-		CabID: "full-cab", ArcadeSlug: slug, UpdatedAt: now, Chunks: []cloudstore.DVRChunkMeta{bare, chunk},
+		CabID: "full-cab", ArcadeSlug: slug, UpdatedAt: now, Chunks: []cloudstore.DVRChunkMeta{heard, bare, chunk},
 		HLSGenerations: []cloudstore.HLSGeneration{{ID: "g", StartTime: bare.StartTime, DurationsMs: []int{4000}}},
 		Annotations: []cloudstore.DVRAnnotation{
 			{StartTime: bare.StartTime, EndTime: bare.EndTime, Side: 1, RawTags: []string{"NOVA#7410"}},
@@ -434,6 +435,7 @@ func TestDemoContractGolden(t *testing.T) {
 	call(owner, "getMe as admin", "GET", arcade+"/me", "")
 	call(alice, "getTimeline", "GET", cab+"/dvr/timeline", "")
 	call(owner, "getTimeline", "GET", arcade+"/cabs/bare-cab/dvr/timeline", "")
+	call(alice, "getWaveforms", "GET", cab+"/dvr/waveforms", "")
 	call(alice, "splitDVR", "POST", cab+"/dvr/split", "")
 	call(alice, "extractClip", "POST", cab+"/clips", fmt.Sprintf(`{"start_time":%q,"end_time":%q,"title":"Mine"}`, bare.StartTime.Format(time.RFC3339), bare.EndTime.Format(time.RFC3339)))
 	call(alice, "extractClip", "POST", cab+"/clips", fmt.Sprintf(`{"start_time":%q,"end_time":%q,"title":"Mine","result":"passed"}`, bare.StartTime.Format(time.RFC3339), bare.EndTime.Format(time.RFC3339)))

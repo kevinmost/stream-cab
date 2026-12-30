@@ -20,6 +20,7 @@ import type {
   DVRChunkItem,
   DVRSongItem,
   HLSGenerationItem,
+  WaveformItem,
 } from "../types";
 import {
   type ParsedHLSGen,
@@ -32,6 +33,8 @@ import {
   findChunkMatch,
   getHlsFragments,
   getHlsLiveEdgeWallMs,
+  indexWaveforms,
+  needsWaveforms,
   parseChunks,
   parseHLSGenerations,
   pickTickIntervalMs,
@@ -72,6 +75,8 @@ export interface DvrTimelineProps {
     title: string;
     result?: ClipResult;
   }) => Promise<boolean>;
+  /** Gets the sound waves of the finished chunks. */
+  loadWaveforms: () => Promise<WaveformItem[]>;
 }
 
 const MIN_CLIP_MS = 5_000;
@@ -118,6 +123,7 @@ export function DvrTimeline({
   loading,
   extracting,
   onExtract,
+  loadWaveforms,
 }: DvrTimelineProps) {
   const parsedChunks = useMemo(() => parseChunks(chunks), [chunks]);
   const hlsTimeline = useMemo(() => parseHLSGenerations(hlsGenerations), [hlsGenerations]);
@@ -972,12 +978,27 @@ export function DvrTimeline({
   const selectedSec = Math.max(0, (effectiveEndMs - effectiveStartMs) / 1000);
   const exceedsUnverifiedLimit = selectedSec > YOUTUBE_UNVERIFIED_LIMIT_SEC;
 
+  const [waveforms, setWaveforms] = useState<ReadonlyMap<string, string>>(new Map());
+  const loadingWaveformsRef = useRef(false);
+  // A finished chunk's sound never changes, so it is loaded once. If that fails, the next timeline
+  // update tries again.
+  useEffect(() => {
+    if (!fineTune || loadingWaveformsRef.current || !needsWaveforms(chunks, waveforms)) return;
+    loadingWaveformsRef.current = true;
+    loadWaveforms()
+      .then((items) => setWaveforms(indexWaveforms(chunks, items)))
+      .catch(() => {})
+      .finally(() => {
+        loadingWaveformsRef.current = false;
+      });
+  }, [chunks, fineTune, loadWaveforms, waveforms]);
+
   // Decode base64 waveform peaks per chunk once per manifest update.
   const waveformData = useMemo(() => {
     const list: WaveformChunk[] = [];
     let maxPeak = 0;
     for (const item of parsedChunks) {
-      const peaks = decodeWaveformBase64(item.chunk.waveform_peaks);
+      const peaks = decodeWaveformBase64(item.chunk.waveform_peaks || waveforms.get(item.chunk.id));
       if (!peaks || peaks.length === 0) continue;
       for (let i = 0; i < peaks.length; i += 1) {
         if (peaks[i] > maxPeak) maxPeak = peaks[i];
@@ -997,7 +1018,7 @@ export function DvrTimeline({
       hasAny: list.length > 0,
       normCeiling: Math.max(maxPeak, 64),
     };
-  }, [parsedChunks]);
+  }, [parsedChunks, waveforms]);
 
   // Draw mirrored YouTube-style audio waveform onto a viewport-sized canvas (zero stretching at any zoom).
   useEffect(() => {
@@ -2272,7 +2293,7 @@ export function DvrTimeline({
             </div>
             </div>
 
-            {fineTune && !waveformData.hasAny ? (
+            {fineTune && !chunks.some((c) => c.waveform_interval_ms) ? (
               <p className="text-[11px] text-subtle">
                 The sound wave fills in as footage finishes recording.
               </p>

@@ -218,6 +218,8 @@ function CabLivePanel({
     [api, cabID, onAlert, onCabsUpdated],
   );
 
+  const loadWaveforms = useCallback(async () => (await api.getWaveforms(cabID)).waveforms, [api, cabID]);
+
   // Fetch timeline on open, poll silently every 15s while visible, and refresh on returning to the tab.
   useEffect(() => {
     void loadTimeline();
@@ -332,6 +334,7 @@ function CabLivePanel({
           loading={loadingTimeline}
           extracting={extracting}
           onExtract={handleExtractClip}
+          loadWaveforms={loadWaveforms}
         />
       </Suspense>
     </>

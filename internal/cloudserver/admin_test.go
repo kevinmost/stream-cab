@@ -1069,7 +1069,7 @@ func TestPlayerPermissions(t *testing.T) {
 		for _, cab := range []string{"cab-1", "cab-2"} {
 			for route, method := range map[string]string{
 				"/dvr/timeline": "GET", "/dvr/hls/playlist.m3u8": "GET", "/dvr/hls/files/g-init.mp4": "GET",
-				"/dvr/chunks/c1/sprite": "GET", "/dvr/split": "POST", "/clips": "POST",
+				"/dvr/chunks/c1/sprite": "GET", "/dvr/waveforms": "GET", "/dvr/split": "POST", "/clips": "POST",
 			} {
 				if code := do(player, method, "/cabs/"+cab+route, "{}"); (code != http.StatusForbidden) != allowed {
 					t.Fatalf("%s: %s %s%s = %d, allowed should be %v", step, method, cab, route, code, allowed)
@@ -1363,6 +1363,7 @@ func TestPlayTimelineAndLiveViewLevels(t *testing.T) {
 	}
 	for _, route := range []struct{ m, p, b string }{
 		{"GET", "/cabs/piu-1/dvr/timeline", ""},
+		{"GET", "/cabs/piu-1/dvr/waveforms", ""},
 		{"GET", "/cabs/piu-1/dvr/hls/playlist.m3u8", ""},
 		{"POST", "/cabs/piu-1/dvr/split", ""},
 		{"POST", "/cabs/piu-1/clips", fmt.Sprintf(`{"start_time":%q,"end_time":%q,"title":"No"}`, now.Add(-10*time.Minute).Format(time.RFC3339), now.Add(-9*time.Minute).Format(time.RFC3339))},

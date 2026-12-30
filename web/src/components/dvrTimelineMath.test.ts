@@ -5,6 +5,8 @@ import {
   buildDvrSessionList,
   clamp,
   findActiveTimelineContext,
+  indexWaveforms,
+  needsWaveforms,
   parseHLSGenerations,
   spriteStyle,
   summarizeDvrPlayers,
@@ -12,6 +14,25 @@ import {
 } from "./dvrTimelineMath";
 
 describe("dvrTimelineMath", () => {
+  it("asks once for the sound of each finished chunk", () => {
+    const chunk = (id: string, extra: Partial<DVRChunkItem>) => ({ id, ...extra }) as DVRChunkItem;
+    const chunks = [
+      chunk("a", { waveform_interval_ms: 500 }),
+      chunk("silent", {}),
+      chunk("live", { live: true, waveform_interval_ms: 500, waveform_peaks: "AAAA" }),
+    ];
+    expect(needsWaveforms(chunks, new Map())).toBe(true);
+    const loaded = indexWaveforms(chunks, [{ chunk_id: "a", peaks: "BBBB" }]);
+    expect(loaded.get("a")).toBe("BBBB");
+    expect(needsWaveforms(chunks, loaded)).toBe(false);
+
+    // The live chunk finishes, so the timeline no longer brings its sound.
+    const later = [chunks[0], chunks[1], chunk("live", { waveform_interval_ms: 500 })];
+    expect(needsWaveforms(later, loaded)).toBe(true);
+    // The server does not have it. Asking again would not help.
+    expect(needsWaveforms(later, indexWaveforms(later, []))).toBe(false);
+  });
+
   it("clamp bounds values within [min, max]", () => {
     expect(clamp(-5, 0, 10)).toBe(0);
     expect(clamp(5, 0, 10)).toBe(5);

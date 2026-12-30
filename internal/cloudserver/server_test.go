@@ -2526,6 +2526,49 @@ func (s *phase4SpyStore) ListJobsByUserAndArcade(ctx context.Context, userSub, a
 	return s.Store.ListJobsByUserAndArcade(ctx, userSub, arcadeSlug, limit)
 }
 
+// The timeline is asked for every 15 seconds, so it must not carry the sound of the whole recording.
+func TestTimelineLeavesOutSoundOfFinishedChunks(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	env.approvePlayer(t, "sub-alice", "Alice", "", false, time.Time{})
+	setAccess(t, env.store, env.arcade.Slug, "sub-alice", cloudstore.PlayerAccess{Status: cloudstore.AccessApproved, LiveView: true})
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := env.store.UpsertCabTimeline(t.Context(), cloudstore.CabTimeline{
+		CabID: env.cab.ID, ArcadeSlug: env.arcade.Slug, UpdatedAt: now,
+		Chunks: []cloudstore.DVRChunkMeta{
+			{ID: "done", Filename: "done.mkv", StartTime: now.Add(-10 * time.Minute), EndTime: now.Add(-5 * time.Minute), WaveformPeaks: "DONE", WaveformIntervalMs: 500},
+			{ID: "silent", Filename: "silent.mkv", StartTime: now.Add(-5 * time.Minute), EndTime: now.Add(-time.Minute)},
+			{ID: "live", Filename: "live.mkv", StartTime: now.Add(-time.Minute), EndTime: now, Live: true, WaveformPeaks: "LIVE", WaveformIntervalMs: 500},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertCabTimeline: %v", err)
+	}
+	get := func(path string, out any) {
+		t.Helper()
+		resp, err := env.aliceCl.Get(env.ts.URL + "/api/arcades/" + env.arcade.Slug + "/cabs/" + env.cab.ID + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d", path, resp.StatusCode)
+		}
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+	}
+
+	var tl struct{ Chunks []cloudstore.DVRChunkMeta }
+	get("/dvr/timeline", &tl)
+	if len(tl.Chunks) != 3 || tl.Chunks[0].WaveformPeaks != "" || tl.Chunks[0].WaveformIntervalMs != 500 || tl.Chunks[2].WaveformPeaks != "LIVE" {
+		t.Fatalf("timeline chunks = %+v, want sound only for the live one", tl.Chunks)
+	}
+	var sound struct{ Waveforms []dvrWaveformView }
+	get("/dvr/waveforms", &sound)
+	if want := []dvrWaveformView{{ChunkID: "done", Peaks: "DONE"}}; !slices.Equal(sound.Waveforms, want) {
+		t.Fatalf("waveforms = %+v, want %+v", sound.Waveforms, want)
+	}
+}
+
 func TestTimelineETagCachingAndSingleProfileRead(t *testing.T) {
 	env := newAutoSaveTestEnv(t)
 	env.approvePlayer(t, "sub-alice", "Alice", "", false, time.Time{})
