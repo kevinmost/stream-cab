@@ -15,6 +15,7 @@ import {
 } from "../lib/filters";
 import { arcadeLoginURL, scrollBehavior, upsertByID } from "../lib/hub";
 import { clipRetentionText, clipsFullMessage } from "../lib/storage";
+import type { VideoSettings } from "../lib/youtube";
 import type { CabView, ClipItem, JobItem, PlayerAccess } from "../types";
 import { AccessGate } from "./AccessGate";
 import { ClipRow, clipRowID } from "./ClipRow";
@@ -22,6 +23,7 @@ import { useConfirmDialog } from "./ConfirmDialog";
 import { LiveView } from "./LiveView";
 import { LowSpaceBanner } from "./LowSpaceBanner";
 import { ReportDialog } from "./ReportDialog";
+import { UploadDialog } from "./UploadDialog";
 
 export interface PlayerViewProps {
   api: ArcadeAPI;
@@ -85,6 +87,9 @@ export function PlayerView({
   const [deletingClipIDs, setDeletingClipIDs] = useState<Set<string>>(() => new Set());
   /** Set while a problem report is open. Without a clip, it is about a cab. */
   const [report, setReport] = useState<{ clip?: ClipItem } | null>(null);
+
+  /** The clip that the upload dialog is open for. */
+  const [uploadClip, setUploadClip] = useState<ClipItem | null>(null);
 
   const updateClipFilter = useCallback(
     (updater: ClipFilterState | ((prev: ClipFilterState) => ClipFilterState)) => {
@@ -226,11 +231,11 @@ export function PlayerView({
   );
 
   const handleUploadClip = useCallback(
-    async (clip: ClipItem) => {
+    async (clip: ClipItem, settings: VideoSettings) => {
       onAlert("");
       setUploadingClipIDs((prev) => new Set(prev).add(clip.id));
       try {
-        const { job } = await api.uploadClip(clip.id, clip.title || undefined);
+        const { job } = await api.uploadClip(clip.id, settings);
         if (!mountedRef.current) return;
         if (job) {
           onJobsUpdated((prev) => upsertByID(prev, job));
@@ -241,9 +246,12 @@ export function PlayerView({
           err instanceof APIError &&
           (err.code === "reauth_required" || err.code === "youtube_not_connected")
         ) {
+          // The way to reconnect is on the page behind the dialog.
           onNeedsReconnect();
+          onAlert(err.message);
+          return;
         }
-        onAlert(err instanceof Error ? err.message : "Failed to start YouTube upload.");
+        throw err;
       } finally {
         if (mountedRef.current) {
           setUploadingClipIDs((prev) => {
@@ -525,7 +533,7 @@ export function PlayerView({
                       isDeleting={deletingClipIDs.has(clip.id)}
                       isRetryingJob={Boolean(latestJob && retryingJobIDs.has(latestJob.id))}
                       onToggle={(id) => setActiveClipID((prev) => (prev === id ? null : id))}
-                      onUpload={(c) => void handleUploadClip(c)}
+                      onUpload={setUploadClip}
                       onDelete={(c) => void handleDeleteClip(c)}
                       onReport={approved ? (c) => setReport({ clip: c }) : undefined}
                       onRetryJob={onRetryJob}
@@ -590,6 +598,13 @@ export function PlayerView({
       {clipsSection}
 
       {confirmDialog}
+      {uploadClip ? (
+        <UploadDialog
+          clip={uploadClip}
+          onUpload={(settings) => handleUploadClip(uploadClip, settings)}
+          onClose={() => setUploadClip(null)}
+        />
+      ) : null}
       {report ? (
         <ReportDialog
           api={api}

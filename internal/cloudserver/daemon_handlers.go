@@ -700,6 +700,27 @@ func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "Job is not queued."})
 		return
 	}
+	// Daemons that do not know about video settings send no body. They upload everything as
+	// unlisted, which would show a private video to anyone with its link.
+	var req struct {
+		VideoSettings bool `json:"video_settings"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
+		return
+	}
+	if !req.VideoSettings && !job.HasDefaultVideoSettings() {
+		job.Status = cloudstore.JobStatusFailed
+		job.ExpiresAt = time.Now().UTC().Add(cloudstore.JobRetention)
+		job.ErrorCode = "cab_outdated"
+		job.ErrorMessage = "This cab needs an update before it can use the visibility and description you chose. Cabs update by themselves, so tap Retry in a few minutes."
+		if err := s.store.UpdateJob(r.Context(), job); err != nil {
+			s.cfg.Logger.Error("UpdateJob failed for an outdated cab", "cab_id", cab.ID, "job_id", job.ID, "err", err)
+		}
+		s.logUploadStatus(job)
+		writeJSON(w, http.StatusConflict, map[string]any{"error": job.ErrorMessage})
+		return
+	}
 	if !s.oauthConfigured() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Google OAuth is not configured on this server yet."})
 		return
@@ -735,10 +756,13 @@ func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
 	}
 	s.logUploadStatus(job)
 
+	description, privacy := job.VideoSettings()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"job_id":       job.ID,
 		"clip_id":      job.ClipID,
 		"title":        job.Title,
+		"description":  description,
+		"privacy":      privacy,
 		"access_token": accessToken,
 	})
 }
@@ -777,6 +801,7 @@ func (s *Server) updateDaemonJob(w http.ResponseWriter, r *http.Request, forcedS
 		BytesTotal     int64                `json:"bytes_total"`
 		DurationSec    float64              `json:"duration_sec"`
 		YouTubeVideoID string               `json:"youtube_video_id"`
+		YouTubePrivacy string               `json:"youtube_privacy"`
 		ErrorCode      string               `json:"error_code"`
 		ErrorMessage   string               `json:"error_message"`
 	}
@@ -814,6 +839,9 @@ func (s *Server) updateDaemonJob(w http.ResponseWriter, r *http.Request, forcedS
 	}
 	if req.YouTubeVideoID != "" {
 		job.YouTubeVideoID = req.YouTubeVideoID
+	}
+	if privacy, ok := cloudstore.ParseVideoPrivacy(req.YouTubePrivacy); ok {
+		job.YouTubePrivacy = privacy
 	}
 	if req.ErrorCode != "" || forcedStatus == "" {
 		job.ErrorCode = req.ErrorCode

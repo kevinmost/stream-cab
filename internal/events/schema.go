@@ -319,7 +319,7 @@ var reasons = []string{
 	"no_footage", "footage_starts_late", "footage_ends_early", "footage_gap", "extract_failed", "output_too_short", "output_too_long",
 	"too_long", "by_player", "replaced",
 	// Uploads.
-	"missing_file", "youtube_error", "upload_failed", "youtube_not_connected", "daemon_restarted",
+	"missing_file", "youtube_error", "upload_failed", "youtube_not_connected", "daemon_restarted", "cab_outdated",
 	// Reasons that YouTube gives.
 	"videoTooLong", "quotaExceeded", "uploadLimitExceeded", "youtubeSignupRequired", "forbidden",
 	"insufficientPermissions", "authError", "rateLimitExceeded", "backendError",

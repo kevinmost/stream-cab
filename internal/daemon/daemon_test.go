@@ -1123,6 +1123,7 @@ func TestExecuteJobUploadsExtractedClipToYouTube(t *testing.T) {
 			mu             sync.Mutex
 			initMeta       map[string]any
 			uploadedBytes  []byte
+			claimBody      map[string]any
 			progressEvents []map[string]any
 		)
 		var ytSrv *httptest.Server
@@ -1141,7 +1142,7 @@ func TestExecuteJobUploadsExtractedClipToYouTube(t *testing.T) {
 				uploadedBytes = body
 				mu.Unlock()
 				w.WriteHeader(http.StatusCreated)
-				_ = json.NewEncoder(w).Encode(map[string]string{"id": "yt-vid-999"})
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "yt-vid-999", "status": map[string]string{"privacyStatus": "private"}})
 			default:
 				http.NotFound(w, r)
 			}
@@ -1151,10 +1152,13 @@ func TestExecuteJobUploadsExtractedClipToYouTube(t *testing.T) {
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/daemon/v1/jobs/job-1/claim":
+				_ = json.NewDecoder(r.Body).Decode(&claimBody)
 				_ = json.NewEncoder(w).Encode(claimResponse{
 					JobID:       "job-1",
 					ClipID:      "clip-yt-1",
 					Title:       "Arcade Set",
+					Description: "My best run",
+					Privacy:     "public",
 					AccessToken: "yt-access-tok",
 				})
 			case "/daemon/v1/jobs/job-1/progress":
@@ -1189,12 +1193,21 @@ func TestExecuteJobUploadsExtractedClipToYouTube(t *testing.T) {
 			t.Fatalf("youtube uploaded bytes = %q, want %q", uploadedBytes, clipBytes)
 		}
 		snippet := initMeta["snippet"].(map[string]any)
-		if snippet["title"] != "Arcade Set" || snippet["description"] != "Exported from Stream Cab DVR." {
+		if snippet["title"] != "Arcade Set" || snippet["description"] != "My best run" {
 			t.Fatalf("unexpected YouTube snippet: %+v", snippet)
+		}
+		if got := initMeta["status"].(map[string]any)["privacyStatus"]; got != "public" {
+			t.Fatalf("privacyStatus = %v, want public", got)
+		}
+		if claimBody["video_settings"] != true {
+			t.Fatalf("claim body = %+v, want video_settings", claimBody)
 		}
 		last := progressEvents[len(progressEvents)-1]
 		if last["status"] != "done" || last["youtube_video_id"] != "yt-vid-999" {
 			t.Fatalf("final job progress = %+v", last)
+		}
+		if last["youtube_privacy"] != "private" || last["status_detail"] != "Uploaded as private" {
+			t.Fatalf("final job progress = %+v, want the privacy that YouTube set", last)
 		}
 		if int64(last["duration_sec"].(float64)) != 1200 {
 			t.Fatalf("duration_sec = %v, want 1200 (no forced trim)", last["duration_sec"])

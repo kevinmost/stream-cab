@@ -1,5 +1,6 @@
 import { useId, useMemo, useState } from "react";
 import { formatBytes, formatDuration } from "../lib/hub";
+import { privacyChangedNote, privacyLabel, uploadedPrivacy } from "../lib/youtube";
 import type { JobItem } from "../types";
 
 export interface PastUploadsProps {
@@ -28,7 +29,7 @@ function jobBadge(job: JobItem): { label: string; className: string } {
       };
     }
     case "done":
-      return { label: "Unlisted", className: "border-ok/35 bg-ok/15 text-ok-ink" };
+      return { label: privacyLabel(uploadedPrivacy(job)), className: "border-ok/35 bg-ok/15 text-ok-ink" };
     case "failed":
       return { label: "Failed", className: "border-danger/35 bg-danger/15 text-danger-ink" };
     default:
@@ -61,6 +62,7 @@ export function PastUploads({
 
   const renderJobRow = (job: JobItem, muted = false) => {
     const badge = jobBadge(job);
+    const privacyNote = privacyChangedNote(job);
     const isActive = job.status === "queued" || job.status === "uploading";
     const pct =
       job.bytes_total > 0
@@ -111,6 +113,8 @@ export function PastUploads({
             )}
           </div>
         ) : null}
+
+        {privacyNote ? <p className="mt-2 text-xs text-warn-ink">{privacyNote}</p> : null}
 
         {job.status === "done" && job.youtube_video_id ? (
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
