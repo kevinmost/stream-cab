@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -14,116 +15,60 @@ import (
 	"time"
 )
 
-func TestSelectChunksForRange(t *testing.T) {
+func TestPlanChunksForRange(t *testing.T) {
 	base := time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC)
+	at := func(minutes int) time.Time { return base.Add(time.Duration(minutes) * time.Minute) }
 	chunks := []DVRChunk{
-		{
-			ID:          "c1",
-			Filename:    "chunk1.mkv",
-			DurationSec: 300,
-			StartTime:   base,
-			EndTime:     base.Add(5 * time.Minute),
-		},
-		{
-			ID:          "c2",
-			Filename:    "chunk2.mkv",
-			DurationSec: 300,
-			StartTime:   base.Add(5 * time.Minute),
-			EndTime:     base.Add(10 * time.Minute),
-		},
-		{
-			ID:          "c3",
-			Filename:    "chunk3.mkv",
-			DurationSec: 300,
-			StartTime:   base.Add(10 * time.Minute),
-			EndTime:     base.Add(15 * time.Minute),
-		},
+		{ID: "c2", Filename: "chunk2.mkv", DurationSec: 300, StartTime: at(5), EndTime: at(10)},
+		{ID: "c1", Filename: "chunk1.mkv", DurationSec: 300, StartTime: at(0), EndTime: at(5)},
+		{ID: "c3", Filename: "chunk3.mkv", DurationSec: 300, StartTime: at(10), EndTime: at(15)},
 	}
-
-	mgr := NewDVRManager("", 6*time.Hour, "", "", "", "", "nonexistent-ffmpeg", "nonexistent-ffprobe", nil)
-
-	t.Run("single chunk", func(t *testing.T) {
-		sel, trimStart, dur, err := mgr.SelectChunksForRange(chunks, base.Add(1*time.Minute), base.Add(3*time.Minute))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(sel) != 1 || sel[0].ID != "c1" {
-			t.Fatalf("selected = %+v, want [c1]", sel)
-		}
-		if trimStart != 60 || dur != 120 {
-			t.Fatalf("trimStart=%.1f dur=%.1f, want 60 120", trimStart, dur)
-		}
-	})
-
-	t.Run("multi-chunk crossing boundary", func(t *testing.T) {
-		sel, trimStart, dur, err := mgr.SelectChunksForRange(chunks, base.Add(4*time.Minute), base.Add(7*time.Minute))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(sel) != 2 || sel[0].ID != "c1" || sel[1].ID != "c2" {
-			t.Fatalf("selected = %+v, want [c1 c2]", sel)
-		}
-		if trimStart != 240 || dur != 180 {
-			t.Fatalf("trimStart=%.1f dur=%.1f, want 240 180", trimStart, dur)
-		}
-	})
-
-	t.Run("clamping to covered span", func(t *testing.T) {
-		sel, trimStart, dur, err := mgr.SelectChunksForRange(chunks, base.Add(-2*time.Minute), base.Add(20*time.Minute))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(sel) != 3 {
-			t.Fatalf("selected %d chunks, want 3", len(sel))
-		}
-		if trimStart != 0 || dur != 900 {
-			t.Fatalf("trimStart=%.1f dur=%.1f, want 0 900", trimStart, dur)
-		}
-	})
-
-	t.Run("zero duration chunk fallback", func(t *testing.T) {
-		zeroChunks := []DVRChunk{
-			{ID: "z1", Filename: "z1.mkv", EndTime: base.Add(5 * time.Minute)},
-			{ID: "z2", Filename: "z2.mkv", EndTime: base.Add(11 * time.Minute)},
-		}
-		sel, trimStart, dur, err := mgr.SelectChunksForRange(zeroChunks, base.Add(6*time.Minute), base.Add(8*time.Minute))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(sel) != 1 || sel[0].ID != "z2" {
-			t.Fatalf("selected = %+v, want [z2]", sel)
-		}
-		if trimStart != 60 || dur != 120 {
-			t.Fatalf("trimStart=%.1f dur=%.1f, want 60 120", trimStart, dur)
-		}
-	})
-
-	t.Run("no overlap error", func(t *testing.T) {
-		if _, _, _, err := mgr.SelectChunksForRange(chunks, base.Add(20*time.Minute), base.Add(25*time.Minute)); err == nil {
-			t.Fatal("expected error for non-overlapping range")
-		}
-	})
-
-	t.Run("invalid bounds and empty chunks", func(t *testing.T) {
-		if _, _, _, err := mgr.SelectChunksForRange(chunks, base.Add(5*time.Minute), base.Add(5*time.Minute)); err == nil {
-			t.Fatal("expected error when endTime == startTime")
-		}
-		if _, _, _, err := mgr.SelectChunksForRange(nil, base, base.Add(time.Minute)); err == nil {
-			t.Fatal("expected error for empty chunks")
-		}
-	})
+	// Without a length, a chunk starts where the one before it ends.
+	noLength := []DVRChunk{
+		{ID: "z1", Filename: "z1.mkv", EndTime: at(5)},
+		{ID: "z2", Filename: "z2.mkv", EndTime: at(11)},
+	}
+	for _, tc := range []struct {
+		name       string
+		chunks     []DVRChunk
+		start, end time.Time
+		want       string // Empty for an error.
+	}{
+		{"one chunk", chunks, at(1), at(3), "c1[60..180]"},
+		{"across two chunks", chunks, at(4), at(7), "c1[240..300] c2[0..120]"},
+		{"everything", chunks, at(0), at(15), "c1[0..300] c2[0..300] c3[0..300]"},
+		{"no length", noLength, at(6), at(8), "z2[60..180]"},
+		{"starts too early", chunks, at(-2), at(3), ""},
+		{"not recorded", chunks, at(20), at(25), ""},
+		{"empty range", chunks, at(5), at(5), ""},
+		{"no chunks", nil, at(0), at(1), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slices, err := PlanChunksForRange(tc.chunks, tc.start, tc.end, defaultChunkPlanTolerance, defaultChunkPlanTolerance)
+			if (err != nil) != (tc.want == "") {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			var got []string
+			for _, s := range slices {
+				got = append(got, fmt.Sprintf("%s[%.0f..%.0f]", s.Chunk.ID, s.InSec, s.OutSec))
+			}
+			if err == nil && strings.Join(got, " ") != tc.want {
+				t.Fatalf("slices = %v, want %s", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestWriteConcatListQuoteEscaping(t *testing.T) {
 	dir := t.TempDir()
 	listPath := filepath.Join(dir, "concat-test.txt")
-	chunks := []DVRChunk{
-		{Path: filepath.Join(dir, "kevin's cab", "2026-12-22 18'00.mkv")},
-		{Path: filepath.Join(dir, "plain.mkv")},
+	slices := []ChunkSlice{
+		{Chunk: DVRChunk{Path: filepath.Join(dir, "kevin's cab", "2026-12-22 18'00.mkv")}},
+		{Chunk: DVRChunk{Path: filepath.Join(dir, "plain.mkv")}},
 	}
 
-	if err := writeConcatList(listPath, chunks); err != nil {
-		t.Fatalf("writeConcatList: %v", err)
+	if err := writeConcatSliceList(listPath, slices); err != nil {
+		t.Fatalf("writeConcatSliceList: %v", err)
 	}
 	raw, err := os.ReadFile(listPath)
 	if err != nil {

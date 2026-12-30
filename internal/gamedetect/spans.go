@@ -132,19 +132,6 @@ func (t *AnnotationTracker) saveLocked() {
 	_ = os.Rename(tmp, t.path)
 }
 
-// Record records a sighting of one or more raw tags at now. Returns true if the span
-// list changed (new span added or an existing span's end time extended).
-func (t *AnnotationTracker) Record(now time.Time, tags []string) bool {
-	now = now.UTC()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.recordTagsLocked(now, tags) {
-		t.saveLocked()
-		return true
-	}
-	return false
-}
-
 // RecordFrame records what OCR read from the frame captured at now: player tag sightings and
 // optional Stage Result song details. It may be called after RecordScreen has moved past now.
 // When P1Tag/P2Tag are populated, P1 and P2 spans are tracked independently so one player

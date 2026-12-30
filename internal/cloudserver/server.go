@@ -40,11 +40,6 @@ import (
 	"github.com/kevinmost/stream-cab/internal/webui"
 )
 
-// StaticFS returns the embedded web UI filesystem (rooted at dist/).
-func StaticFS() fs.FS {
-	return webui.FS()
-}
-
 const (
 	sessionCookieName      = "stream_cab_session"
 	oauthStateCookieName   = "stream_cab_oauth"
@@ -1943,11 +1938,11 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 	if (len(tl.Annotations) > 0 || len(tl.Songs) > 0) && strings.TrimSpace(authRes.cab.GameType) != "" {
 		profiles, _ = s.store.ListArcadeProfiles(r.Context(), authRes.arcade.Slug)
 	}
-	annotations := resolveTimelineAnnotationsWithProfiles(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations)
+	annotations := resolveTimelineAnnotations(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations)
 	if strings.TrimSpace(authRes.cab.GameType) != "" {
 		annotations = append(annotations, anonymousSets(tl.Annotations, tl.Songs)...)
 	}
-	songs := resolveTimelineSongsWithProfiles(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations, tl.Songs)
+	songs := resolveTimelineSongs(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations, tl.Songs)
 
 	cv := toCabView(authRes.cab, now)
 	cvForETag := cv
@@ -2031,14 +2026,6 @@ func ifNoneMatchMatches(headerVal, etag string) bool {
 		}
 	}
 	return false
-}
-
-func resolveTimelineAnnotations(ctx context.Context, store cloudstore.Store, arcadeSlug, gameType, viewerSub string, raw []cloudstore.DVRAnnotation) []dvrAnnotationView {
-	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
-		return []dvrAnnotationView{}
-	}
-	profiles, _ := store.ListArcadeProfiles(ctx, arcadeSlug)
-	return resolveTimelineAnnotationsWithProfiles(profiles, gameType, viewerSub, raw)
 }
 
 func buildPlayTimeline(
@@ -2146,7 +2133,7 @@ func buildPlayTimeline(
 		}
 	}
 
-	resolved := resolveTimelineAnnotationsWithProfiles(profiles, cab.GameType, viewerSub, tl.Annotations)
+	resolved := resolveTimelineAnnotations(profiles, cab.GameType, viewerSub, tl.Annotations)
 	resolved = append(resolved, anonymousSets(tl.Annotations, tl.Songs)...)
 	for _, ann := range resolved {
 		start, end, ok := clampSpan(ann.StartTime, ann.EndTime)
@@ -2204,7 +2191,7 @@ func buildPlayTimeline(
 	}
 }
 
-func resolveTimelineAnnotationsWithProfiles(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, raw []cloudstore.DVRAnnotation) []dvrAnnotationView {
+func resolveTimelineAnnotations(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, raw []cloudstore.DVRAnnotation) []dvrAnnotationView {
 	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
 		return []dvrAnnotationView{}
 	}
@@ -2259,15 +2246,7 @@ func resolveTimelineAnnotationsWithProfiles(profiles []cloudstore.ArcadeProfile,
 	return out
 }
 
-func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlug, gameType, viewerSub string, annotations []cloudstore.DVRAnnotation, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
-	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
-		return []dvrSongView{}
-	}
-	profiles, _ := store.ListArcadeProfiles(ctx, arcadeSlug)
-	return resolveTimelineSongsWithProfiles(profiles, gameType, viewerSub, annotations, raw)
-}
-
-func resolveTimelineSongsWithProfiles(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, annotations []cloudstore.DVRAnnotation, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
+func resolveTimelineSongs(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, annotations []cloudstore.DVRAnnotation, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
 	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
 		return []dvrSongView{}
 	}

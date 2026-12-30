@@ -273,20 +273,20 @@ func TestAnnotationTrackerBridgeAndPrune(t *testing.T) {
 	tr := NewAnnotationTracker(path)
 
 	t0 := time.Date(2026, 12, 23, 18, 0, 0, 0, time.UTC)
-	if !tr.Record(t0, []string{"nova #7410"}) {
-		t.Fatal("expected first Record to return true")
+	if !tr.RecordFrame(t0, DetectionResult{Tags: []string{"nova #7410"}}) {
+		t.Fatal("expected first RecordFrame to return true")
 	}
 	// 6m30s later (Gargoyle Full Song!) -> bridges into same span.
 	t1 := t0.Add(6*time.Minute + 30*time.Second)
-	if !tr.Record(t1, []string{"NOVA#7410"}) {
+	if !tr.RecordFrame(t1, DetectionResult{Tags: []string{"NOVA#7410"}}) {
 		t.Fatal("expected bridge extend to return true")
 	}
 	// Different player immediately starts a new span.
 	t2 := t1.Add(30 * time.Second)
-	tr.Record(t2, []string{"SPARK#5258"})
+	tr.RecordFrame(t2, DetectionResult{Tags: []string{"SPARK#5258"}})
 	// Same player after > 8 minutes starts a new span.
 	t3 := t2.Add(9 * time.Minute)
-	tr.Record(t3, []string{"SPARK#5258"})
+	tr.RecordFrame(t3, DetectionResult{Tags: []string{"SPARK#5258"}})
 
 	spans := tr.Snapshot()
 	if len(spans) != 3 {

@@ -128,18 +128,6 @@ type githubRelease struct {
 	} `json:"assets"`
 }
 
-// FetchLatestTag returns the tag_name of the repository's latest GitHub Release.
-func (u *Updater) FetchLatestTag(ctx context.Context) (string, error) {
-	if !IsValidRepo(u.Repo) {
-		return "", fmt.Errorf("invalid github repo %q", u.Repo)
-	}
-	rel, err := u.fetchLatestRelease(ctx)
-	if err != nil {
-		return "", err
-	}
-	return rel.TagName, nil
-}
-
 // CheckAndUpdate fetches the latest GitHub Release and replaces ExecutablePath if a newer tag exists.
 func (u *Updater) CheckAndUpdate(ctx context.Context) (Result, error) {
 	if !IsValidRepo(u.Repo) {
@@ -454,15 +442,6 @@ func IsRolledBackVersion(exePath, targetTag string, now time.Time) bool {
 		return false
 	}
 	return rb.BadVersion != "" && rb.BadVersion == targetTag && now.Sub(rb.RolledBackAt) < rollbackBlockTTL
-}
-
-// CleanupOldBinary removes any leftover .old executable left behind when no update confirmation is pending.
-func CleanupOldBinary() {
-	exe, err := os.Executable()
-	if err != nil || HasPendingUpdate(exe) {
-		return
-	}
-	_ = os.Remove(oldBinaryPath(exe))
 }
 
 func swapExecutable(exePath, newPath, fromVersion, toVersion string) error {

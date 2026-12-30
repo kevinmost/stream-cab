@@ -21,15 +21,6 @@ const (
 	clipThumbnailTimeout   = 15 * time.Second
 )
 
-// ClipThumbnailPath returns the safe absolute path for a clip's JPEG thumbnail inside clipsDir.
-func (m *DVRManager) ClipThumbnailPath(clipID string) string {
-	safeID := safeClipID(clipID)
-	if safeID == "" || m.clipsDir == "" {
-		return ""
-	}
-	return filepath.Join(m.clipsDir, safeID+".jpg")
-}
-
 // EnsureClipThumbnail extracts a 640px-wide JPEG thumbnail at <ClipsDir>/<clipID>.jpg from mp4Path.
 // It uses the frame at atSec. If atSec is 0 or has no frame, it seeks ~6s before the clip end (or
 // mid-clip for shorter clips), and falls back to mid-clip.
