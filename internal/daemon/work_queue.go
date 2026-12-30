@@ -840,13 +840,11 @@ func (d *Daemon) executeJob(ctx context.Context, job cloudstore.Job) {
 }
 
 func (d *Daemon) claimJob(ctx context.Context, jobID string) (claimResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/jobs/"+jobID+"/claim",
-		strings.NewReader(`{"video_settings":true}`)) // This daemon uses the description and privacy in the reply.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.ServerURL+"/daemon/v1/jobs/"+jobID+"/claim", nil)
 	if err != nil {
 		return claimResponse{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+d.cfg.CabToken)
-	req.Header.Set("Content-Type", "application/json")
 	resp, err := d.http.Do(req)
 	if err != nil {
 		return claimResponse{}, err

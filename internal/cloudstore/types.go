@@ -525,13 +525,6 @@ func (j Job) VideoSettings() (description string, privacy VideoPrivacy) {
 	return j.Description, j.Privacy
 }
 
-// HasDefaultVideoSettings reports whether a cab that ignores VideoSettings still uploads the video
-// as the player wants.
-func (j Job) HasDefaultVideoSettings() bool {
-	description, privacy := j.VideoSettings()
-	return description == DefaultVideoDescription && privacy == VideoUnlisted
-}
-
 // IsTerminal reports whether the upload job has finished (done or failed).
 func (j Job) IsTerminal() bool {
 	return j.Status == JobStatusDone || j.Status == JobStatusFailed

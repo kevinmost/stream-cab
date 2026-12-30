@@ -700,27 +700,6 @@ func (s *Server) handleDaemonClaimJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "Job is not queued."})
 		return
 	}
-	// Daemons that do not know about video settings send no body. They upload everything as
-	// unlisted, which would show a private video to anyone with its link.
-	var req struct {
-		VideoSettings bool `json:"video_settings"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
-		return
-	}
-	if !req.VideoSettings && !job.HasDefaultVideoSettings() {
-		job.Status = cloudstore.JobStatusFailed
-		job.ExpiresAt = time.Now().UTC().Add(cloudstore.JobRetention)
-		job.ErrorCode = "cab_outdated"
-		job.ErrorMessage = "This cab needs an update before it can use the visibility and description you chose. Cabs update by themselves, so tap Retry in a few minutes."
-		if err := s.store.UpdateJob(r.Context(), job); err != nil {
-			s.cfg.Logger.Error("UpdateJob failed for an outdated cab", "cab_id", cab.ID, "job_id", job.ID, "err", err)
-		}
-		s.logUploadStatus(job)
-		writeJSON(w, http.StatusConflict, map[string]any{"error": job.ErrorMessage})
-		return
-	}
 	if !s.oauthConfigured() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "Google OAuth is not configured on this server yet."})
 		return

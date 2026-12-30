@@ -2400,7 +2400,6 @@ func TestUploadVideoSettings(t *testing.T) {
 		Description string `json:"description"`
 		Privacy     string `json:"privacy"`
 	}
-	const oldCab, newCab = "", `{"video_settings":true}`
 
 	for name, body := range map[string]string{
 		"unknown privacy":  `{"privacy":"secret"}`,
@@ -2413,45 +2412,42 @@ func TestUploadVideoSettings(t *testing.T) {
 		}
 	}
 
-	t.Run("a page that sends no settings gets the defaults, on any cab", func(t *testing.T) {
-		for _, claim := range []string{oldCab, newCab} {
-			job := upload(`{"title":"Clip"}`)
-			var got claimReply
-			if code := post("/daemon/v1/jobs/"+job.ID+"/claim", claim, true, &got); code != http.StatusOK {
-				t.Fatalf("claim = %d, want 200", code)
-			}
-			if want := (claimReply{cloudstore.DefaultVideoDescription, "unlisted"}); got != want {
-				t.Fatalf("claim = %+v, want %+v", got, want)
-			}
-		}
-	})
-
-	t.Run("an old cab cannot upload a private video", func(t *testing.T) {
-		job := upload(`{"description":"","privacy":"private"}`)
-		if code := post("/daemon/v1/jobs/"+job.ID+"/claim", oldCab, true, nil); code != http.StatusConflict {
-			t.Fatalf("old cab's claim = %d, want 409", code)
-		}
-		failed, err := st.GetJob(ctx, job.ID)
-		if err != nil || failed.Status != cloudstore.JobStatusFailed || failed.ErrorCode != "cab_outdated" {
-			t.Fatalf("job = (%+v, %v), want failed with cab_outdated", failed, err)
-		}
-
-		// A retry on the updated cab keeps what the player chose, including no description.
-		if code := post("/api/arcades/arc/jobs/"+job.ID+"/retry", "", false, nil); code != http.StatusAccepted {
-			t.Fatalf("retry = %d, want 202", code)
-		}
+	t.Run("a page that sends no settings gets the defaults", func(t *testing.T) {
+		job := upload(`{"title":"Clip"}`)
 		var got claimReply
-		if code := post("/daemon/v1/jobs/"+job.ID+"/claim", newCab, true, &got); code != http.StatusOK {
-			t.Fatalf("new cab's claim = %d, want 200", code)
+		if code := post("/daemon/v1/jobs/"+job.ID+"/claim", "", true, &got); code != http.StatusOK {
+			t.Fatalf("claim = %d, want 200", code)
 		}
-		if want := (claimReply{"", "private"}); got != want {
+		if want := (claimReply{cloudstore.DefaultVideoDescription, "unlisted"}); got != want {
 			t.Fatalf("claim = %+v, want %+v", got, want)
 		}
 	})
 
+	t.Run("a retry keeps what the player chose, including no description", func(t *testing.T) {
+		job := upload(`{"description":"","privacy":"private"}`)
+		claim := func() {
+			t.Helper()
+			var got claimReply
+			if code := post("/daemon/v1/jobs/"+job.ID+"/claim", "", true, &got); code != http.StatusOK {
+				t.Fatalf("claim = %d, want 200", code)
+			}
+			if want := (claimReply{"", "private"}); got != want {
+				t.Fatalf("claim = %+v, want %+v", got, want)
+			}
+		}
+		claim()
+		if code := post("/daemon/v1/jobs/"+job.ID+"/fail", `{"error_code":"upload_failed"}`, true, nil); code != http.StatusOK {
+			t.Fatalf("fail = %d, want 200", code)
+		}
+		if code := post("/api/arcades/arc/jobs/"+job.ID+"/retry", "", false, nil); code != http.StatusAccepted {
+			t.Fatalf("retry = %d, want 202", code)
+		}
+		claim()
+	})
+
 	t.Run("saves the privacy that YouTube set", func(t *testing.T) {
 		job := upload(`{"description":"Best run","privacy":"public"}`)
-		if code := post("/daemon/v1/jobs/"+job.ID+"/claim", newCab, true, nil); code != http.StatusOK {
+		if code := post("/daemon/v1/jobs/"+job.ID+"/claim", "", true, nil); code != http.StatusOK {
 			t.Fatalf("claim = %d, want 200", code)
 		}
 		if code := post("/daemon/v1/jobs/"+job.ID+"/complete", `{"youtube_video_id":"yt-1","youtube_privacy":"private"}`, true, nil); code != http.StatusOK {

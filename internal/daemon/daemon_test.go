@@ -1123,7 +1123,6 @@ func TestExecuteJobUploadsExtractedClipToYouTube(t *testing.T) {
 			mu             sync.Mutex
 			initMeta       map[string]any
 			uploadedBytes  []byte
-			claimBody      map[string]any
 			progressEvents []map[string]any
 		)
 		var ytSrv *httptest.Server
@@ -1152,7 +1151,6 @@ func TestExecuteJobUploadsExtractedClipToYouTube(t *testing.T) {
 		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/daemon/v1/jobs/job-1/claim":
-				_ = json.NewDecoder(r.Body).Decode(&claimBody)
 				_ = json.NewEncoder(w).Encode(claimResponse{
 					JobID:       "job-1",
 					ClipID:      "clip-yt-1",
@@ -1198,9 +1196,6 @@ func TestExecuteJobUploadsExtractedClipToYouTube(t *testing.T) {
 		}
 		if got := initMeta["status"].(map[string]any)["privacyStatus"]; got != "public" {
 			t.Fatalf("privacyStatus = %v, want public", got)
-		}
-		if claimBody["video_settings"] != true {
-			t.Fatalf("claim body = %+v, want video_settings", claimBody)
 		}
 		last := progressEvents[len(progressEvents)-1]
 		if last["status"] != "done" || last["youtube_video_id"] != "yt-vid-999" {
