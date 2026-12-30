@@ -11,6 +11,8 @@ func TestDaemonInstallerRedirect(t *testing.T) {
 	for version, want := range map[string]string{
 		"v1.2.3": releases + "download/v1.2.3/install-daemon.exe",
 		"dev":    releases + "latest/download/install-daemon.exe",
+		// A deploy by hand between two releases.
+		"v1.2.3-2-g51a12db": releases + "latest/download/install-daemon.exe",
 	} {
 		s := &Server{cfg: Config{ServerVersion: version, ReleaseRepo: defaultReleaseRepo}}
 		w := httptest.NewRecorder()

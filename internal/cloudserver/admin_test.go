@@ -579,15 +579,17 @@ func TestHeartbeatDesiredVersionPinnedAndCanary(t *testing.T) {
 		t.Fatalf("cab-1 after explicit canary verified got %v, want v0.7.0", hb["desired_version"])
 	}
 
-	// Dev server version returns empty desired_version.
-	hDev := newAdminTestHarness(t, func(cfg *Config) {
-		cfg.ServerVersion = "dev"
-	})
-	superDev := hDev.loginAs("super")
-	hDev.createArcade(superDev, `{"name":"Dev Arc","slug":"dev-arc"}`)
-	_, devTok := hDev.createCab(superDev, "dev-arc", `{"id":"cab-d","name":"Cab D"}`)
-	if _, hb := hDev.daemonHeartbeat(devTok, map[string]any{"daemon_version": "v0.6.0"}); hb["desired_version"] != "" {
-		t.Fatalf("dev server desired_version = %v, want empty", hb["desired_version"])
+	// Cabs must not try to update to a server version that is not a release, as after a deploy by hand.
+	for _, version := range []string{"dev", "v0.6.0-2-g51a12db"} {
+		hDev := newAdminTestHarness(t, func(cfg *Config) {
+			cfg.ServerVersion = version
+		})
+		superDev := hDev.loginAs("super")
+		hDev.createArcade(superDev, `{"name":"Dev Arc","slug":"dev-arc"}`)
+		_, devTok := hDev.createCab(superDev, "dev-arc", `{"id":"cab-d","name":"Cab D"}`)
+		if _, hb := hDev.daemonHeartbeat(devTok, map[string]any{"daemon_version": "v0.6.0"}); hb["desired_version"] != "" {
+			t.Fatalf("server %s: desired_version = %v, want empty", version, hb["desired_version"])
+		}
 	}
 }
 

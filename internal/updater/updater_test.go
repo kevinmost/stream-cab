@@ -128,13 +128,17 @@ func TestCheckAndUpdateRejectsBadChecksum(t *testing.T) {
 }
 
 func TestIsValidTag(t *testing.T) {
-	valid := []string{"v0.1.0", "v0.3.0", "v1.2.3-rc.1", "v2_beta"}
+	valid := []string{"v0.1.0", "v0.3.0", "v10.20.30"}
 	for _, tag := range valid {
 		if !IsValidTag(tag) {
 			t.Errorf("expected IsValidTag(%q) = true", tag)
 		}
 	}
-	invalid := []string{"", "dev", "0.1.0", "v1..2", "../v0.1.0", "v1/2", "v1.0.0 "}
+	invalid := []string{
+		"", "dev", "0.1.0", "v1..2", "../v0.1.0", "v1/2", "v1.0.0 ", "v1.0.0\n", "v1.2", "v1.2.3.4",
+		// Not releases: what `git describe` calls a commit after a tag, and what the release workflow refuses.
+		"v0.6.64-2-g51a12db", "v1.2.3-rc.1", "v2_beta",
+	}
 	for _, tag := range invalid {
 		if IsValidTag(tag) {
 			t.Errorf("expected IsValidTag(%q) = false", tag)
