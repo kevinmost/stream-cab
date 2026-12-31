@@ -128,13 +128,17 @@ func TestCheckAndUpdateRejectsBadChecksum(t *testing.T) {
 }
 
 func TestIsValidTag(t *testing.T) {
-	valid := []string{"v0.1.0", "v0.3.0", "v1.2.3-rc.1", "v2_beta"}
+	valid := []string{"v0.1.0", "v0.3.0", "v10.20.30"}
 	for _, tag := range valid {
 		if !IsValidTag(tag) {
 			t.Errorf("expected IsValidTag(%q) = true", tag)
 		}
 	}
-	invalid := []string{"", "dev", "0.1.0", "v1..2", "../v0.1.0", "v1/2", "v1.0.0 "}
+	invalid := []string{
+		"", "dev", "0.1.0", "v1..2", "../v0.1.0", "v1/2", "v1.0.0 ", "v1.0.0\n", "v1.2", "v1.2.3.4",
+		// Not releases: what `git describe` calls a commit after a tag, and what the release workflow refuses.
+		"v0.6.64-2-g51a12db", "v1.2.3-rc.1", "v2_beta",
+	}
 	for _, tag := range invalid {
 		if IsValidTag(tag) {
 			t.Errorf("expected IsValidTag(%q) = false", tag)
@@ -222,12 +226,6 @@ func TestUpdateToTagUpgradeRollbackNoopAndInvalid(t *testing.T) {
 	noop, err := u.UpdateToTag(context.Background(), "v0.2.0")
 	if err != nil || noop.Updated || hits != 0 {
 		t.Fatalf("expected no-op with 0 hits, got res=%+v err=%v hits=%d", noop, err, hits)
-	}
-
-	// FetchLatestTag
-	latest, err := u.FetchLatestTag(context.Background())
-	if err != nil || latest != "v0.3.0" {
-		t.Fatalf("FetchLatestTag = %q, %v; want v0.3.0", latest, err)
 	}
 
 	// Upgrade v0.2.0 -> v0.3.0
@@ -332,9 +330,6 @@ func TestInvalidRepoRejected(t *testing.T) {
 
 	for _, bad := range []string{"", "evil", "../a/b", "a/b/c", "owner/repo with space", "a/../b"} {
 		u := &Updater{Repo: bad, CurrentVersion: "v0.1.0", APIBaseURL: srv.URL, HTTPClient: srv.Client()}
-		if _, err := u.FetchLatestTag(context.Background()); err == nil {
-			t.Fatalf("FetchLatestTag accepted bad repo %q", bad)
-		}
 		if _, err := u.CheckAndUpdate(context.Background()); err == nil {
 			t.Fatalf("CheckAndUpdate accepted bad repo %q", bad)
 		}

@@ -64,10 +64,11 @@ type AnnotationTracker struct {
 	basicStageAt    time.Time
 	selection       *DetectedSongResult
 	selectionAt     time.Time
-	// noPlateSince is when each side's final score was first seen without a plate, for the
-	// song starting at noPlateSong.
-	noPlateSince [3]time.Time
-	noPlateSong  time.Time
+	// plateLogged is each side's last logged plate state, for the song starting at
+	// plateLoggedSong.
+	plateLoggedSong time.Time
+	// plateLogged is what the log already says about each side's plate in that song.
+	plateLogged [3]string
 }
 
 // NewAnnotationTracker creates a tracker optionally backed by path.
@@ -130,19 +131,6 @@ func (t *AnnotationTracker) saveLocked() {
 	_ = os.Rename(tmp, t.path)
 }
 
-// Record records a sighting of one or more raw tags at now. Returns true if the span
-// list changed (new span added or an existing span's end time extended).
-func (t *AnnotationTracker) Record(now time.Time, tags []string) bool {
-	now = now.UTC()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.recordTagsLocked(now, tags) {
-		t.saveLocked()
-		return true
-	}
-	return false
-}
-
 // RecordFrame records what OCR read from the frame captured at now: player tag sightings and
 // optional Stage Result song details. It may be called after RecordScreen has moved past now.
 // When P1Tag/P2Tag are populated, P1 and P2 spans are tracked independently so one player
@@ -172,7 +160,8 @@ func (t *AnnotationTracker) RecordFrame(now time.Time, res DetectionResult) bool
 	hasAnyTag := hasSideTags || len(res.Tags) > 0
 	if res.IsStageResult {
 		if t.recordOutcomeLocked(now, cloudstore.SongOutcomeFinished, res.Song) {
-			t.markPlayersWithoutPlateLocked(now, res.Song)
+			t.markPlayersWithoutPlateLocked(res.Song)
+			t.logPlatesLocked(res)
 			changed = true
 		}
 	} else if hasAnyTag {

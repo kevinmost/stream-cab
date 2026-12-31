@@ -12,16 +12,25 @@ import (
 
 // paintDigits draws white seven-segment digits inside area (fractions of spec).
 func paintDigits(img *image.RGBA, spec RegionSpec, area [4]float64, digits string) {
+	paintDigitsColor(img, spec, area, digits, color.RGBA{255, 255, 255, 255})
+}
+
+// paintScore draws a settled score as Stage Result shows it, after a gray 0.
+func paintScore(img *image.RGBA, spec RegionSpec, digits string) {
+	paintDigitsColor(img, spec, [4]float64{0.05, 0, 1, 1}, "0", color.RGBA{80, 80, 80, 255})
+	paintDigits(img, spec, [4]float64{0.2, 0, 1, 1}, digits)
+}
+
+func paintDigitsColor(img *image.RGBA, spec RegionSpec, area [4]float64, digits string, ink color.RGBA) {
 	b := cropNormalized(img, spec).Bounds()
 	x0 := int(spec.X*1920) + int(area[0]*float64(b.Dx())) + 2
 	y0 := int(spec.Y*1080) + int(area[1]*float64(b.Dy())) + 3
 	h := int((area[3] - area[1]) * float64(b.Dy()) * 0.8)
 	w := h * 4 / 5
 	t := max(3, h/5)
-	white := color.RGBA{255, 255, 255, 255}
 	for _, d := range digits {
 		if d == '1' {
-			fillRect(img, x0, y0, x0+h/3, y0+h, white)
+			fillRect(img, x0, y0, x0+h/3, y0+h, ink)
 			x0 += h/3 + 4
 			continue
 		}
@@ -41,7 +50,7 @@ func paintDigits(img *image.RGBA, spec RegionSpec, area [4]float64, digits strin
 			image.Rect(0, h/2-t/2, w, h/2-t/2+t),
 		} {
 			if mask&(1<<i) != 0 {
-				fillRect(img, x0+r.Min.X, y0+r.Min.Y, x0+r.Max.X, y0+r.Max.Y, white)
+				fillRect(img, x0+r.Min.X, y0+r.Min.Y, x0+r.Max.X, y0+r.Max.Y, ink)
 			}
 		}
 		x0 += w + 4
@@ -125,5 +134,25 @@ func TestPIUStageResultRealDigits(t *testing.T) {
 	}
 	if p := res.Song.Players[0]; p.Chart != "S24" || p.Score != 908485 {
 		t.Fatalf("got chart=%q score=%d, want S24 908485", p.Chart, p.Score)
+	}
+}
+
+// The millions place is revealed last, so without it the other digits may still change.
+func TestPIUScoreNeedsMillionsPlace(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+	spec := piuPhoenix2Regions.P1Score
+	box := func() int { return readPIUScore(cropNormalized(img, spec)) }
+	paintDigits(img, spec, [4]float64{0.2, 0, 1, 1}, "946612")
+	if got := box(); got != 0 {
+		t.Errorf("unsettled score read as %d", got)
+	}
+	paintScore(img, spec, "946612")
+	if got := box(); got != 946612 {
+		t.Errorf("settled score = %d, want 946612", got)
+	}
+	fillSpec(img, spec, color.RGBA{A: 255})
+	paintDigits(img, spec, [4]float64{0, 0, 1, 1}, "1000000")
+	if got := box(); got != 1_000_000 {
+		t.Errorf("perfect game = %d", got)
 	}
 }

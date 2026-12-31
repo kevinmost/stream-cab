@@ -2,6 +2,7 @@ import { useId, useMemo, useState } from "react";
 import { formatBytes, formatDuration } from "../lib/hub";
 import { privacyChangedNote, privacyLabel, uploadedPrivacy } from "../lib/youtube";
 import type { JobItem } from "../types";
+import { ScoreText } from "./ScoreText";
 
 export interface PastUploadsProps {
   jobs: JobItem[];
@@ -91,7 +92,7 @@ export function PastUploads({
       >
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
-            <div className="truncate text-sm font-medium text-ink">{job.title}</div>
+            <div className="truncate text-sm font-medium text-ink"><ScoreText>{job.title}</ScoreText></div>
             {meta ? <div className="mt-0.5 text-xs tabular-nums text-muted">{meta}</div> : null}
           </div>
           <span

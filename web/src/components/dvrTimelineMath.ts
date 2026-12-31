@@ -1,7 +1,7 @@
 import type Hls from "hls.js";
 import type { MediaFragment } from "hls.js";
 import type { CSSProperties } from "react";
-import type { DVRChunkItem, HLSGenerationItem } from "../types";
+import type { DVRChunkItem, HLSGenerationItem, WaveformItem } from "../types";
 import { formatShortPlayerLabel, playerColorKey } from "./timelinePlayerStyle";
 
 export interface ParsedChunk {
@@ -76,6 +76,18 @@ export function computeAutoZoom(spanMs: number, selectionMs: number, maxZoom: nu
   const effectiveSelMs = Math.max(1000, selectionMs);
   const raw = spanMs / (effectiveSelMs * 2);
   return Math.max(1, Math.min(maxZoom, Math.round(raw * 4) / 4));
+}
+
+/** Whether a finished chunk has a sound wave that is not in loaded yet. */
+export function needsWaveforms(chunks: DVRChunkItem[], loaded: ReadonlyMap<string, string>): boolean {
+  return chunks.some((c) => !c.live && c.waveform_interval_ms && !loaded.has(c.id));
+}
+
+/** Finished chunks that are missing from items get an empty wave, so that nobody asks for them again. */
+export function indexWaveforms(chunks: DVRChunkItem[], items: WaveformItem[]): ReadonlyMap<string, string> {
+  const loaded = new Map(chunks.filter((c) => !c.live).map((c) => [c.id, ""]));
+  for (const w of items) loaded.set(w.chunk_id, w.peaks);
+  return loaded;
 }
 
 export function decodeWaveformBase64(b64?: string): Uint8Array | null {

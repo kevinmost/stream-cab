@@ -287,10 +287,6 @@ func findCoveringSpan(spans []timeSpan, start, end time.Time, edgeTol time.Durat
 	return timeSpan{}, false
 }
 
-func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, tl cloudstore.CabTimeline, now time.Time) int {
-	return s.processAutoSaveSongsAt(ctx, cab, tl, now, now)
-}
-
 func (s *Server) processAutoSaveSongsAt(ctx context.Context, cab cloudstore.Cab, tl cloudstore.CabTimeline, serverNow, cabNow time.Time) int {
 	if cab.GameType == "" || cab.AutoSaveDisabled {
 		return 0

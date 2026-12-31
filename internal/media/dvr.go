@@ -208,11 +208,6 @@ func (m *DVRManager) HLSDir() string {
 	return m.hlsDir
 }
 
-// SetHLSDir overrides the local HLS segment directory.
-func (m *DVRManager) SetHLSDir(dir string) {
-	m.hlsDir = strings.TrimSpace(dir)
-}
-
 // ActiveChunk inspects the actively recording OBS file (if present and non-empty) and returns a
 // snapshot DVRChunk for live-edge filmstrip/waveform updates.
 func (m *DVRManager) ActiveChunk(activePath string, startTime time.Time) (DVRChunk, bool) {
@@ -580,78 +575,6 @@ func PlanChunksForRange(chunks []DVRChunk, startTime, endTime time.Time, edgeTol
 		return nil, errors.New("no overlapping DVR footage in requested range")
 	}
 	return slices, nil
-}
-
-// SelectChunksForRange finds chunks overlapping [startTime, endTime], clamps the requested
-// window to the covered span, and returns the planned chunks, trim offset from the start of
-// selected[0], and total planned duration.
-func (m *DVRManager) SelectChunksForRange(chunks []DVRChunk, startTime, endTime time.Time) (selected []DVRChunk, trimStartSec float64, durationSec float64, err error) {
-	if !endTime.After(startTime) {
-		return nil, 0, 0, errors.New("end time must be after start time")
-	}
-	if len(chunks) == 0 {
-		return nil, 0, 0, errors.New("no DVR chunks available")
-	}
-
-	sorted := make([]DVRChunk, len(chunks))
-	copy(sorted, chunks)
-	sort.Slice(sorted, func(i, j int) bool {
-		if !sorted[i].EndTime.Equal(sorted[j].EndTime) {
-			return sorted[i].EndTime.Before(sorted[j].EndTime)
-		}
-		return sorted[i].Filename < sorted[j].Filename
-	})
-
-	var (
-		coveredStart time.Time
-		coveredEnd   time.Time
-		hasOverlap   bool
-	)
-	for i, c := range sorted {
-		cs := effectiveChunkStart(sorted, i)
-		ce := c.EndTime
-		if !ce.After(startTime) || !cs.Before(endTime) {
-			continue
-		}
-		if !hasOverlap {
-			coveredStart = cs
-			coveredEnd = ce
-			hasOverlap = true
-		} else {
-			if cs.Before(coveredStart) {
-				coveredStart = cs
-			}
-			if ce.After(coveredEnd) {
-				coveredEnd = ce
-			}
-		}
-	}
-	if !hasOverlap {
-		return nil, 0, 0, errors.New("no DVR chunks overlap requested time range")
-	}
-
-	clampedStart := startTime
-	if clampedStart.Before(coveredStart) {
-		clampedStart = coveredStart
-	}
-	clampedEnd := endTime
-	if clampedEnd.After(coveredEnd) {
-		clampedEnd = coveredEnd
-	}
-	slices, err := PlanChunksForRange(sorted, clampedStart, clampedEnd, defaultChunkPlanTolerance, defaultChunkPlanTolerance)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	selected = make([]DVRChunk, len(slices))
-	for i, s := range slices {
-		selected[i] = s.Chunk
-		durationSec += s.OutSec - s.InSec
-	}
-	trimStartSec = slices[0].InSec
-	if durationSec <= 0 {
-		return nil, 0, 0, errors.New("requested clip duration must be positive")
-	}
-	return selected, trimStartSec, durationSec, nil
 }
 
 // ExtractRange losslessly extracts [startTime, endTime] across one or more DVR chunks into
@@ -1035,14 +958,6 @@ func writeConcatSliceList(listPath string, slices []ChunkSlice) error {
 		}
 	}
 	return os.WriteFile(listPath, []byte(b.String()), 0o644)
-}
-
-func writeConcatList(listPath string, chunks []DVRChunk) error {
-	slices := make([]ChunkSlice, len(chunks))
-	for i, c := range chunks {
-		slices[i] = ChunkSlice{Chunk: c}
-	}
-	return writeConcatSliceList(listPath, slices)
 }
 
 func chunkID(name string, size int64, modTime time.Time) string {

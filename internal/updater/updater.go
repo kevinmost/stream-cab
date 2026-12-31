@@ -40,7 +40,7 @@ func DefaultReleasePublicKey() ed25519.PublicKey {
 }
 
 var (
-	validTagRe  = regexp.MustCompile(`^v[0-9A-Za-z._-]+$`)
+	validTagRe  = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 	validRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 )
 
@@ -52,12 +52,11 @@ func IsValidRepo(repo string) bool {
 	return !strings.Contains(repo, "..")
 }
 
-// IsValidTag returns true when tag looks like a safe GitHub release tag (e.g. "v0.3.0").
+// IsValidTag returns true when tag can be a release, such as "v0.3.0". It is as strict as release.yml,
+// because a server deployed by hand has a version from git describe, such as "v0.3.0-2-g51a12db". There
+// is no such release for cabs to download.
 func IsValidTag(tag string) bool {
-	if !validTagRe.MatchString(tag) {
-		return false
-	}
-	return !strings.Contains(tag, "..")
+	return validTagRe.MatchString(tag)
 }
 
 // Updater checks GitHub Releases, verifies SHA-256 checksums, and swaps the running binary safely on Windows/Unix.
@@ -127,18 +126,6 @@ type githubRelease struct {
 		BrowserDownloadURL string `json:"browser_download_url"`
 		URL                string `json:"url"`
 	} `json:"assets"`
-}
-
-// FetchLatestTag returns the tag_name of the repository's latest GitHub Release.
-func (u *Updater) FetchLatestTag(ctx context.Context) (string, error) {
-	if !IsValidRepo(u.Repo) {
-		return "", fmt.Errorf("invalid github repo %q", u.Repo)
-	}
-	rel, err := u.fetchLatestRelease(ctx)
-	if err != nil {
-		return "", err
-	}
-	return rel.TagName, nil
 }
 
 // CheckAndUpdate fetches the latest GitHub Release and replaces ExecutablePath if a newer tag exists.
@@ -455,15 +442,6 @@ func IsRolledBackVersion(exePath, targetTag string, now time.Time) bool {
 		return false
 	}
 	return rb.BadVersion != "" && rb.BadVersion == targetTag && now.Sub(rb.RolledBackAt) < rollbackBlockTTL
-}
-
-// CleanupOldBinary removes any leftover .old executable left behind when no update confirmation is pending.
-func CleanupOldBinary() {
-	exe, err := os.Executable()
-	if err != nil || HasPendingUpdate(exe) {
-		return
-	}
-	_ = os.Remove(oldBinaryPath(exe))
 }
 
 func swapExecutable(exePath, newPath, fromVersion, toVersion string) error {

@@ -16,25 +16,24 @@ import (
 var _ Store = (*CachedStore)(nil)
 
 const (
-	defaultCacheTTL              = 5 * time.Minute
-	defaultNegativeCacheTTL      = 15 * time.Second
-	defaultSessionCacheTTL       = 2 * time.Minute
-	defaultHeartbeatFlushEvery   = 60 * time.Second
-	defaultActivityFlushEvery    = 60 * time.Second
-	defaultTimelineFlushEvery    = 30 * time.Second
-	defaultRequeueInterval       = 5 * time.Minute
-	defaultCacheMaxEntries       = 4096
-	minSessionCacheTTLThreshold  = 5 * time.Second
-	cabOnlineTransitionThreshold = 45 * time.Second
+	defaultCacheTTL             = 5 * time.Minute
+	defaultNegativeCacheTTL     = 15 * time.Second
+	defaultSessionCacheTTL      = 2 * time.Minute
+	defaultFlushInterval        = 5 * time.Minute
+	flushCheckInterval          = 30 * time.Second
+	defaultRequeueInterval      = 5 * time.Minute
+	defaultCacheMaxEntries      = 4096
+	minSessionCacheTTLThreshold = 5 * time.Second
 )
 
 // CacheConfig configures the single-process write-through cache wrapping a Store.
 type CacheConfig struct {
-	TTL                    time.Duration
-	SessionTTL             time.Duration
-	HeartbeatFlushInterval time.Duration
-	ActivityFlushInterval  time.Duration
-	TimelineFlushInterval  time.Duration
+	TTL        time.Duration
+	SessionTTL time.Duration
+	// FlushInterval is how often each cab's routine updates (heartbeat, viewer activity, and
+	// timeline) are saved. Reads always see the latest update. If the server dies without closing
+	// the store, it loses at most this much, and the cab sends its whole state again within a minute.
+	FlushInterval          time.Duration
 	MaxEntries             int
 	Now                    func() time.Time
 	Logger                 *slog.Logger
@@ -86,21 +85,8 @@ type dirtyTimeline struct {
 }
 
 type flushedHeartbeat struct {
-	hb       CabHeartbeat
-	at       time.Time
-	resetGen uint64
-}
-
-type flushedActivity struct {
-	activeUntil time.Time
-	at          time.Time
-	resetGen    uint64
-}
-
-type flushedTimeline struct {
-	tl       CabTimeline
-	at       time.Time
-	resetGen uint64
+	hb CabHeartbeat
+	at time.Time
 }
 
 // CachedStore wraps a Store with bounded in-memory TTL caches and throttled
@@ -136,22 +122,22 @@ type CachedStore struct {
 	arcadeProfiles map[string]cachedValue[[]ArcadeProfile]
 	arcadeProfGen  uint64
 
-	cabs          map[string]cachedValue[Cab]
-	cabByToken    map[string]string
-	cabsByArcade  map[string]cachedValue[[]Cab]
-	cabsGen       uint64
-	cabOverlays     map[string]cabOverlay
-	cabResetGen     map[string]uint64
-	globalResetGen  uint64
-	nextWriteSeq    uint64
-	lastFlushedHB   map[string]flushedHeartbeat
-	dirtyHB         map[string]dirtyHeartbeat
-	lastFlushedAc   map[string]flushedActivity
-	dirtyAc         map[string]dirtyActivity
+	cabs           map[string]cachedValue[Cab]
+	cabByToken     map[string]string
+	cabsByArcade   map[string]cachedValue[[]Cab]
+	cabsGen        uint64
+	cabOverlays    map[string]cabOverlay
+	cabResetGen    map[string]uint64
+	globalResetGen uint64
+	nextWriteSeq   uint64
+	lastFlushedHB  map[string]flushedHeartbeat
+	dirtyHB        map[string]dirtyHeartbeat
+	lastFlushedAc  map[string]time.Time
+	dirtyAc        map[string]dirtyActivity
 
 	timelines       map[string]cachedValue[CabTimeline]
 	timelinesGen    uint64
-	lastFlushedTL   map[string]flushedTimeline
+	lastFlushedTL   map[string]time.Time
 	dirtyTL         map[string]dirtyTimeline
 	timelineResetGn map[string]uint64
 	timelineSeq     map[string]uint64
@@ -179,14 +165,8 @@ func NewCachedStore(inner Store, cfg CacheConfig) *CachedStore {
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = defaultSessionCacheTTL
 	}
-	if cfg.HeartbeatFlushInterval <= 0 {
-		cfg.HeartbeatFlushInterval = defaultHeartbeatFlushEvery
-	}
-	if cfg.ActivityFlushInterval <= 0 {
-		cfg.ActivityFlushInterval = defaultActivityFlushEvery
-	}
-	if cfg.TimelineFlushInterval <= 0 {
-		cfg.TimelineFlushInterval = defaultTimelineFlushEvery
+	if cfg.FlushInterval <= 0 {
+		cfg.FlushInterval = defaultFlushInterval
 	}
 	if cfg.MaxEntries <= 0 {
 		cfg.MaxEntries = defaultCacheMaxEntries
@@ -217,10 +197,10 @@ func NewCachedStore(inner Store, cfg CacheConfig) *CachedStore {
 		cabResetGen:       make(map[string]uint64),
 		lastFlushedHB:     make(map[string]flushedHeartbeat),
 		dirtyHB:           make(map[string]dirtyHeartbeat),
-		lastFlushedAc:     make(map[string]flushedActivity),
+		lastFlushedAc:     make(map[string]time.Time),
 		dirtyAc:           make(map[string]dirtyActivity),
 		timelines:         make(map[string]cachedValue[CabTimeline]),
-		lastFlushedTL:     make(map[string]flushedTimeline),
+		lastFlushedTL:     make(map[string]time.Time),
 		dirtyTL:           make(map[string]dirtyTimeline),
 		timelineResetGn:   make(map[string]uint64),
 		timelineSeq:       make(map[string]uint64),
@@ -233,12 +213,8 @@ func NewCachedStore(inner Store, cfg CacheConfig) *CachedStore {
 	}
 
 	if !cfg.DisableBackgroundFlush {
-		interval := min(cfg.HeartbeatFlushInterval, cfg.ActivityFlushInterval, cfg.TimelineFlushInterval)
-		if interval < time.Second {
-			interval = time.Second
-		}
 		c.bgStarted = true
-		go c.backgroundFlushLoop(interval)
+		go c.backgroundFlushLoop(max(min(cfg.FlushInterval, flushCheckInterval), time.Second))
 	}
 	return c
 }
@@ -253,7 +229,7 @@ func (c *CachedStore) backgroundFlushLoop(interval time.Duration) {
 			return
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			if err := c.Flush(ctx); err != nil {
+			if err := c.flush(ctx, true); err != nil {
 				c.logger.Warn("CachedStore background flush failed", "err", err)
 			}
 			cancel()
@@ -263,17 +239,33 @@ func (c *CachedStore) backgroundFlushLoop(interval time.Duration) {
 
 // Flush writes all pending dirty heartbeats, viewer activity updates, and timelines to the backing store.
 func (c *CachedStore) Flush(ctx context.Context) error {
+	return c.flush(ctx, false)
+}
+
+// flush writes the pending updates. With onlyDue, it leaves out those that were saved less than
+// FlushInterval ago, so that it only writes for cabs that have gone quiet: the others save
+// themselves with their next update.
+func (c *CachedStore) flush(ctx context.Context, onlyDue bool) error {
 	now := c.now().UTC()
+	due := func(savedAt time.Time) bool { return !onlyDue || c.flushDue(savedAt, now) }
 	c.mu.Lock()
 	hbs := make(map[string]dirtyHeartbeat, len(c.dirtyHB))
 	for id, d := range c.dirtyHB {
-		hbs[id] = dirtyHeartbeat{hb: cloneCabHeartbeat(d.hb), seq: d.seq, resetGen: d.resetGen}
+		if due(c.lastFlushedHB[id].at) {
+			hbs[id] = dirtyHeartbeat{hb: cloneCabHeartbeat(d.hb), seq: d.seq, resetGen: d.resetGen}
+		}
 	}
 	acs := make(map[string]dirtyActivity, len(c.dirtyAc))
-	maps.Copy(acs, c.dirtyAc)
+	for id, d := range c.dirtyAc {
+		if due(c.lastFlushedAc[id]) {
+			acs[id] = d
+		}
+	}
 	tls := make(map[string]dirtyTimeline, len(c.dirtyTL))
 	for id, d := range c.dirtyTL {
-		tls[id] = dirtyTimeline{tl: cloneCabTimeline(d.tl), seq: d.seq, resetGen: d.resetGen}
+		if due(c.lastFlushedTL[id]) {
+			tls[id] = dirtyTimeline{tl: cloneCabTimeline(d.tl), seq: d.seq, resetGen: d.resetGen}
+		}
 	}
 	c.mu.Unlock()
 
@@ -293,7 +285,7 @@ func (c *CachedStore) Flush(ctx context.Context) error {
 		c.mu.Lock()
 		if c.cabResetGen[cabID] == d.resetGen {
 			if err == nil {
-				c.lastFlushedHB[cabID] = flushedHeartbeat{hb: cloneCabHeartbeat(d.hb), at: now, resetGen: d.resetGen}
+				c.lastFlushedHB[cabID] = flushedHeartbeat{hb: cloneCabHeartbeat(d.hb), at: now}
 			}
 			if cur, ok := c.dirtyHB[cabID]; ok && cur.seq == d.seq {
 				delete(c.dirtyHB, cabID)
@@ -311,12 +303,7 @@ func (c *CachedStore) Flush(ctx context.Context) error {
 		c.mu.Lock()
 		if c.cabResetGen[cabID] == d.resetGen {
 			if err == nil {
-				prev := c.lastFlushedAc[cabID]
-				until := d.activeUntil
-				if prev.activeUntil.After(until) {
-					until = prev.activeUntil
-				}
-				c.lastFlushedAc[cabID] = flushedActivity{activeUntil: until, at: now, resetGen: d.resetGen}
+				c.lastFlushedAc[cabID] = now
 			}
 			if cur, ok := c.dirtyAc[cabID]; ok && cur.seq == d.seq {
 				delete(c.dirtyAc, cabID)
@@ -332,9 +319,9 @@ func (c *CachedStore) Flush(ctx context.Context) error {
 			continue
 		}
 		c.mu.Lock()
-		if c.timelineResetGn[cabID] == d.resetGen {
+		if c.timelineResetGenLocked(cabID) == d.resetGen {
 			if err == nil {
-				c.lastFlushedTL[cabID] = flushedTimeline{tl: cloneCabTimeline(d.tl), at: now, resetGen: d.resetGen}
+				c.lastFlushedTL[cabID] = now
 			}
 			if cur, ok := c.dirtyTL[cabID]; ok && cur.seq == d.seq {
 				delete(c.dirtyTL, cabID)
@@ -344,6 +331,14 @@ func (c *CachedStore) Flush(ctx context.Context) error {
 	}
 
 	return firstErr
+}
+
+func (c *CachedStore) flushDue(savedAt, now time.Time) bool {
+	return now.Sub(savedAt) >= c.cfg.FlushInterval
+}
+
+func (c *CachedStore) timelineResetGenLocked(cabID string) uint64 {
+	return c.timelineResetGn[cabID] + c.globalResetGen
 }
 
 func (c *CachedStore) Close() error {
@@ -1135,9 +1130,7 @@ func (c *CachedStore) UpdateCabHeartbeat(ctx context.Context, cabID string, hb C
 	c.mu.Lock()
 	prev, hasPrev := c.lastFlushedHB[cabID]
 	resetGen := c.cabResetGen[cabID]
-	flushNow := !hasPrev ||
-		now.Sub(prev.at) >= c.cfg.HeartbeatFlushInterval ||
-		cabHeartbeatMeaningfullyChanged(prev.hb, hb, now)
+	flushNow := !hasPrev || c.flushDue(prev.at, now) || cabHeartbeatMeaningfullyChanged(prev.hb, hb)
 	if !flushNow {
 		c.nextWriteSeq++
 		ov := c.cabOverlays[cabID]
@@ -1162,7 +1155,7 @@ func (c *CachedStore) UpdateCabHeartbeat(ctx context.Context, cabID string, hb C
 			c.cabOverlays[cabID] = ov
 			delete(c.dirtyHB, cabID)
 		}
-		c.lastFlushedHB[cabID] = flushedHeartbeat{hb: cloneCabHeartbeat(hb), at: now, resetGen: resetGen}
+		c.lastFlushedHB[cabID] = flushedHeartbeat{hb: cloneCabHeartbeat(hb), at: now}
 	}
 	c.mu.Unlock()
 	return nil
@@ -1175,12 +1168,9 @@ func (c *CachedStore) TouchCabActivity(ctx context.Context, cabID string, active
 	c.mu.Lock()
 	_, knownCab := c.cabs[cabID]
 	_, knownOverlay := c.cabOverlays[cabID]
-	prev, hasPrev := c.lastFlushedAc[cabID]
+	savedAt, saved := c.lastFlushedAc[cabID]
 	resetGen := c.cabResetGen[cabID]
-	flushNow := (!knownCab && !knownOverlay) ||
-		!hasPrev ||
-		now.After(prev.activeUntil) ||
-		now.Sub(prev.at) >= c.cfg.ActivityFlushInterval
+	flushNow := (!knownCab && !knownOverlay) || !saved || c.flushDue(savedAt, now)
 	if !flushNow {
 		c.nextWriteSeq++
 		ov := c.cabOverlays[cabID]
@@ -1211,11 +1201,7 @@ func (c *CachedStore) TouchCabActivity(ctx context.Context, cabID string, active
 			ov.activeUntil = until
 			c.cabOverlays[cabID] = ov
 		}
-		flushedUntil := until
-		if prev.activeUntil.After(flushedUntil) {
-			flushedUntil = prev.activeUntil
-		}
-		c.lastFlushedAc[cabID] = flushedActivity{activeUntil: flushedUntil, at: now, resetGen: resetGen}
+		c.lastFlushedAc[cabID] = now
 		if cur, ok := c.dirtyAc[cabID]; ok && !cur.activeUntil.After(until) {
 			delete(c.dirtyAc, cabID)
 		}
@@ -1267,13 +1253,11 @@ func (c *CachedStore) UpsertCabTimeline(ctx context.Context, tl CabTimeline) err
 	}
 
 	c.mu.Lock()
-	prev, hasPrev := c.lastFlushedTL[tl.CabID]
-	resetGen := c.timelineResetGn[tl.CabID] + c.globalResetGen
+	savedAt, saved := c.lastFlushedTL[tl.CabID]
+	resetGen := c.timelineResetGenLocked(tl.CabID)
 	c.nextWriteSeq++
 	writeSeq := c.nextWriteSeq
-	flushNow := !hasPrev ||
-		now.Sub(prev.at) >= c.cfg.TimelineFlushInterval ||
-		timelineCoreChanged(prev.tl, tl)
+	flushNow := !saved || c.flushDue(savedAt, now)
 	if !flushNow {
 		c.timelines[tl.CabID] = cachedValue[CabTimeline]{
 			val:       cloneCabTimeline(tl),
@@ -1296,8 +1280,8 @@ func (c *CachedStore) UpsertCabTimeline(ctx context.Context, tl CabTimeline) err
 		return err
 	}
 	c.mu.Lock()
-	if c.timelineResetGn[tl.CabID]+c.globalResetGen == resetGen {
-		c.lastFlushedTL[tl.CabID] = flushedTimeline{tl: cloneCabTimeline(tl), at: now, resetGen: resetGen}
+	if c.timelineResetGenLocked(tl.CabID) == resetGen {
+		c.lastFlushedTL[tl.CabID] = now
 		if c.timelineSeq[tl.CabID] < writeSeq {
 			c.timelines[tl.CabID] = cachedValue[CabTimeline]{
 				val:       cloneCabTimeline(tl),
@@ -1322,6 +1306,12 @@ func (c *CachedStore) GetCabTimeline(ctx context.Context, cabID string) (CabTime
 	}
 	now := c.now()
 	c.mu.Lock()
+	// An unsaved timeline is newer than the database, even after its cache entry has expired.
+	if d, ok := c.dirtyTL[key]; ok {
+		tl := cloneCabTimeline(d.tl)
+		c.mu.Unlock()
+		return tl, nil
+	}
 	if ent, ok := c.timelines[key]; ok && now.Before(ent.expiresAt) {
 		found := ent.found
 		tl := cloneCabTimeline(ent.val)
@@ -1697,7 +1687,7 @@ func (c *CachedStore) ListPendingCommandsByCab(ctx context.Context, cabID string
 
 // --- Change detection helpers ---
 
-func cabHeartbeatMeaningfullyChanged(prev, next CabHeartbeat, now time.Time) bool {
+func cabHeartbeatMeaningfullyChanged(prev, next CabHeartbeat) bool {
 	if prev.OBSConnected != next.OBSConnected ||
 		prev.RecordingActive != next.RecordingActive ||
 		prev.SplitSupported != next.SplitSupported ||
@@ -1710,13 +1700,7 @@ func cabHeartbeatMeaningfullyChanged(prev, next CabHeartbeat, now time.Time) boo
 	if !slices.Equal(prev.OBSSources, next.OBSSources) {
 		return true
 	}
-	if cabReportMeaningfullyChanged(prev.Report, next.Report) {
-		return true
-	}
-	if !prev.SeenAt.IsZero() && now.Sub(prev.SeenAt) >= cabOnlineTransitionThreshold {
-		return true
-	}
-	return false
+	return cabReportMeaningfullyChanged(prev.Report, next.Report)
 }
 
 func cabReportMeaningfullyChanged(prev, next *CabReport) bool {
@@ -1744,80 +1728,6 @@ func cabReportMeaningfullyChanged(prev, next *CabReport) bool {
 	if prev.Storage != nil && next.Storage != nil {
 		if prev.Storage.LowSpace != next.Storage.LowSpace ||
 			prev.Storage.AutoSavePaused != next.Storage.AutoSavePaused {
-			return true
-		}
-	}
-	return false
-}
-
-func timelineCoreChanged(prev, next CabTimeline) bool {
-	if prev.HLSPlaylistEpoch != next.HLSPlaylistEpoch {
-		return true
-	}
-	if len(prev.Chunks) != len(next.Chunks) {
-		return true
-	}
-	for i := range prev.Chunks {
-		p, n := prev.Chunks[i], next.Chunks[i]
-		if p.Live && n.Live {
-			if p.ID != n.ID ||
-				p.Filename != n.Filename ||
-				!p.StartTime.Equal(n.StartTime) ||
-				p.SpriteFile != n.SpriteFile ||
-				p.SpriteRev != n.SpriteRev ||
-				p.SpriteCols != n.SpriteCols ||
-				p.SpriteRows != n.SpriteRows ||
-				p.SpriteTileW != n.SpriteTileW ||
-				p.SpriteTileH != n.SpriteTileH ||
-				p.SpriteIntervalSec != n.SpriteIntervalSec ||
-				p.SpriteFrames != n.SpriteFrames ||
-				p.WaveformPeaks != n.WaveformPeaks ||
-				p.WaveformIntervalMs != n.WaveformIntervalMs {
-				return true
-			}
-			continue
-		}
-		if p != n {
-			return true
-		}
-	}
-	if annotationsChanged(prev.Annotations, next.Annotations) {
-		return true
-	}
-	if songsChanged(prev.Songs, next.Songs) {
-		return true
-	}
-	return false
-}
-
-func annotationsChanged(a, b []DVRAnnotation) bool {
-	if len(a) != len(b) {
-		return true
-	}
-	for i := range a {
-		if !a[i].StartTime.Equal(b[i].StartTime) ||
-			!a[i].EndTime.Equal(b[i].EndTime) ||
-			a[i].Side != b[i].Side ||
-			a[i].BasicMode != b[i].BasicMode ||
-			!slices.Equal(a[i].RawTags, b[i].RawTags) {
-			return true
-		}
-	}
-	return false
-}
-
-func songsChanged(a, b []DVRSongAnnotation) bool {
-	if len(a) != len(b) {
-		return true
-	}
-	for i := range a {
-		if !a[i].StartTime.Equal(b[i].StartTime) ||
-			!a[i].EndTime.Equal(b[i].EndTime) ||
-			!a[i].ResultAt.Equal(b[i].ResultAt) ||
-			a[i].TailSec != b[i].TailSec ||
-			a[i].Outcome != b[i].Outcome ||
-			a[i].Title != b[i].Title ||
-			!slices.Equal(a[i].Players, b[i].Players) {
 			return true
 		}
 	}

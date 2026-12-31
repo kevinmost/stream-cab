@@ -363,7 +363,7 @@ func TestExtractFromHLSMultiGenerationAndDedup(t *testing.T) {
 	all := append(append(append([]HLSSegment(nil), g1...), g2...), g3...)
 
 	mgr := NewDVRManager("", 6*time.Hour, filepath.Join(dataDir, "clips"), filepath.Join(dataDir, "sprites"), filepath.Join(dataDir, "tmp"), "", ffmpegBin, ffprobeBin, nil)
-	mgr.SetHLSDir(hlsDir)
+	mgr.hlsDir = hlsDir
 
 	for _, tc := range []struct {
 		name       string

@@ -142,7 +142,7 @@ func TestAnonymousPlayerOnTimelines(t *testing.T) {
 		t.Errorf("anonymized: %+v, want %+v", got, want)
 	}
 
-	songs := resolveTimelineSongsWithProfiles(nil, cab.GameType, "", tl.Annotations, tl.Songs)
+	songs := resolveTimelineSongs(nil, cab.GameType, "", tl.Annotations, tl.Songs)
 	labels := []string{songs[0].Players[0].Label, songs[0].Players[1].Label, songs[1].Players[0].Label, songs[1].Players[1].Label}
 	for i, want := range []string{"ALICE#1234", anonymousPlayerLabel, "P1", anonymousPlayerLabel} {
 		if labels[i] != want {

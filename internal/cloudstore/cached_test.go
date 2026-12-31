@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -204,9 +205,7 @@ func newTestCachedStore(t *testing.T) (*CachedStore, *countingStore, *SQLiteStor
 	cs := NewCachedStore(spy, CacheConfig{
 		TTL:                    5 * time.Minute,
 		SessionTTL:             2 * time.Minute,
-		HeartbeatFlushInterval: 60 * time.Second,
-		ActivityFlushInterval:  60 * time.Second,
-		TimelineFlushInterval:  30 * time.Second,
+		FlushInterval:          5 * time.Minute,
 		Now:                    func() time.Time { return *nowPtr.Load() },
 		DisableBackgroundFlush: true,
 	})
@@ -344,7 +343,7 @@ func TestCachedStoreThrottledWritesAndCloseFlush(t *testing.T) {
 		t.Fatalf("hb1 writes = %d, want 1", spy.updateCabHeartbeat)
 	}
 
-	// Steady heartbeats within 60s coalesce, while GetCab/ListCabsByArcade see fresh LastSeenAt.
+	// Steady heartbeats within the interval coalesce, while GetCab/ListCabsByArcade see fresh LastSeenAt.
 	t1 := advanceTime(nowPtr, 15*time.Second)
 	if err := cs.UpdateCabHeartbeat(ctx, "cab-1", CabHeartbeat{OBSConnected: true, RecordingActive: true, DaemonVersion: "v1", DVRChunkCount: 3, SeenAt: t1}); err != nil {
 		t.Fatalf("hb2: %v", err)
@@ -377,7 +376,7 @@ func TestCachedStoreThrottledWritesAndCloseFlush(t *testing.T) {
 		t.Fatalf("meaningful hb3 should flush immediately, got %d", spy.updateCabHeartbeat)
 	}
 
-	// TouchCabActivity: first flushes immediately, next within 60s defers while overlay updates.
+	// TouchCabActivity: first flushes immediately, next within the interval defers while overlay updates.
 	if err := cs.TouchCabActivity(ctx, "cab-1", t2.Add(5*time.Minute)); err != nil {
 		t.Fatalf("touch1: %v", err)
 	}
@@ -397,16 +396,16 @@ func TestCachedStoreThrottledWritesAndCloseFlush(t *testing.T) {
 		t.Fatalf("overlay ActiveUntil = %v, want %v (err=%v)", cab.ActiveUntil, wantActive, err)
 	}
 
-	// Idle -> active transition flushes immediately.
+	// After the interval, the next update flushes.
 	t4 := advanceTime(nowPtr, 6*time.Minute)
 	if err := cs.TouchCabActivity(ctx, "cab-1", t4.Add(5*time.Minute)); err != nil {
 		t.Fatalf("touch3: %v", err)
 	}
 	if spy.touchCabActivity != 2 {
-		t.Fatalf("idle->active touch3 should flush immediately, got %d", spy.touchCabActivity)
+		t.Fatalf("touch3 should flush after the interval, got %d", spy.touchCabActivity)
 	}
 
-	// Timeline: first flushes immediately; live chunk EndTime/SizeBytes growth defers for 30s.
+	// Timeline: first flushes immediately, later ones defer, whatever changed.
 	baseTL := CabTimeline{
 		CabID:      "cab-1",
 		ArcadeSlug: "alpha",
@@ -440,14 +439,16 @@ func TestCachedStoreThrottledWritesAndCloseFlush(t *testing.T) {
 		t.Fatalf("GetCabTimeline should reflect deferred update, got %+v err=%v", gotTL, err)
 	}
 
-	// New song flushes immediately.
 	songTL := cloneCabTimeline(grownTL)
 	songTL.Songs = []DVRSongAnnotation{{StartTime: t4, EndTime: t5, Title: "Test Song"}}
 	if err := cs.UpsertCabTimeline(ctx, songTL); err != nil {
 		t.Fatalf("tl3: %v", err)
 	}
-	if spy.upsertCabTimeline != 2 {
-		t.Fatalf("new song tl3 should flush immediately, got %d", spy.upsertCabTimeline)
+	if spy.upsertCabTimeline != 1 {
+		t.Fatalf("new song tl3 should defer, got %d", spy.upsertCabTimeline)
+	}
+	if gotTL, err = cs.GetCabTimeline(ctx, "cab-1"); err != nil || len(gotTL.Songs) != 1 {
+		t.Fatalf("GetCabTimeline should show the deferred song, got %+v err=%v", gotTL, err)
 	}
 
 	// Queue dirty heartbeat + activity + timeline, then verify Close() flushes them to raw SQLite.
@@ -478,10 +479,139 @@ func TestCachedStoreThrottledWritesAndCloseFlush(t *testing.T) {
 	if spy.touchCabActivity != 3 {
 		t.Fatalf("Close should flush dirty activity, got %d", spy.touchCabActivity)
 	}
-	if spy.upsertCabTimeline != 3 {
+	if spy.upsertCabTimeline != 2 {
 		t.Fatalf("Close should flush dirty timeline, got %d", spy.upsertCabTimeline)
 	}
 	_ = raw
+}
+
+// Firestore's free plan allows 20,000 writes a day, for all cabs together.
+func TestCachedStoreSavesABusyCabRarely(t *testing.T) {
+	ctx := context.Background()
+	cs, spy, _, nowPtr := newTestCachedStore(t)
+	if err := cs.CreateArcade(ctx, Arcade{Slug: "alpha", Name: "Alpha", OwnerSub: "owner-1"}); err != nil {
+		t.Fatalf("CreateArcade: %v", err)
+	}
+	if err := cs.UpsertCab(ctx, Cab{ID: "cab-1", ArcadeSlug: "alpha", Name: "Cab 1", DaemonTokenHash: "h"}); err != nil {
+		t.Fatalf("UpsertCab: %v", err)
+	}
+
+	// Someone plays and someone watches, so everything changes all the time.
+	start := *nowPtr.Load()
+	for now := start; now.Sub(start) < time.Hour; now = advanceTime(nowPtr, 4*time.Second) {
+		played := int(now.Sub(start) / time.Minute)
+		if err := cs.UpdateCabHeartbeat(ctx, "cab-1", CabHeartbeat{OBSConnected: true, DVRChunkCount: played, SeenAt: now}); err != nil {
+			t.Fatalf("UpdateCabHeartbeat: %v", err)
+		}
+		if err := cs.TouchCabActivity(ctx, "cab-1", now.Add(5*time.Minute)); err != nil {
+			t.Fatalf("TouchCabActivity: %v", err)
+		}
+		if err := cs.UpsertCabTimeline(ctx, CabTimeline{
+			CabID:       "cab-1",
+			ArcadeSlug:  "alpha",
+			Chunks:      []DVRChunkMeta{{ID: strconv.Itoa(played / 5), Live: true, SpriteRev: now.String()}},
+			Annotations: []DVRAnnotation{{StartTime: start, EndTime: now, Side: 1, RawTags: []string{"ALICE#1234"}}},
+			Songs:       make([]DVRSongAnnotation, played/3),
+			UpdatedAt:   now,
+		}); err != nil {
+			t.Fatalf("UpsertCabTimeline: %v", err)
+		}
+		if err := cs.flush(ctx, true); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+	}
+	if spy.updateCabHeartbeat > 12 || spy.touchCabActivity > 12 || spy.upsertCabTimeline > 12 {
+		t.Fatalf("writes in an hour: %d heartbeats, %d activity, %d timelines; want at most 12 of each",
+			spy.updateCabHeartbeat, spy.touchCabActivity, spy.upsertCabTimeline)
+	}
+}
+
+func TestCachedStoreSavesTheLastUpdateOfAQuietCab(t *testing.T) {
+	ctx := context.Background()
+	cs, spy, raw, nowPtr := newTestCachedStore(t)
+	if err := cs.CreateArcade(ctx, Arcade{Slug: "alpha", Name: "Alpha", OwnerSub: "owner-1"}); err != nil {
+		t.Fatalf("CreateArcade: %v", err)
+	}
+	if err := cs.UpsertCab(ctx, Cab{ID: "cab-1", ArcadeSlug: "alpha", Name: "Cab 1", DaemonTokenHash: "h"}); err != nil {
+		t.Fatalf("UpsertCab: %v", err)
+	}
+	report := func(at time.Time, chunks int) {
+		t.Helper()
+		if err := cs.UpdateCabHeartbeat(ctx, "cab-1", CabHeartbeat{OBSConnected: true, DVRChunkCount: chunks, SeenAt: at}); err != nil {
+			t.Fatalf("UpdateCabHeartbeat: %v", err)
+		}
+		if err := cs.TouchCabActivity(ctx, "cab-1", at.Add(5*time.Minute)); err != nil {
+			t.Fatalf("TouchCabActivity: %v", err)
+		}
+		if err := cs.UpsertCabTimeline(ctx, CabTimeline{CabID: "cab-1", ArcadeSlug: "alpha", Chunks: make([]DVRChunkMeta, chunks), UpdatedAt: at}); err != nil {
+			t.Fatalf("UpsertCabTimeline: %v", err)
+		}
+	}
+	flushDue := func() {
+		t.Helper()
+		if err := cs.flush(ctx, true); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+	}
+	report(*nowPtr.Load(), 1)
+	last := advanceTime(nowPtr, 4*time.Minute)
+	report(last, 2) // The last thing this cab sends.
+
+	flushDue()
+	if spy.updateCabHeartbeat != 1 || spy.touchCabActivity != 1 || spy.upsertCabTimeline != 1 {
+		t.Fatalf("saved too early: %d heartbeats, %d activity, %d timelines", spy.updateCabHeartbeat, spy.touchCabActivity, spy.upsertCabTimeline)
+	}
+
+	// The cache entry expires before the update is saved. Readers must not get the old timeline.
+	advanceTime(nowPtr, 6*time.Minute)
+	if tl, err := cs.GetCabTimeline(ctx, "cab-1"); err != nil || len(tl.Chunks) != 2 {
+		t.Fatalf("GetCabTimeline = %d chunks (err=%v), want the unsaved 2", len(tl.Chunks), err)
+	}
+
+	flushDue()
+	flushDue()
+	if spy.updateCabHeartbeat != 2 || spy.touchCabActivity != 2 || spy.upsertCabTimeline != 2 {
+		t.Fatalf("want each saved once more: %d heartbeats, %d activity, %d timelines", spy.updateCabHeartbeat, spy.touchCabActivity, spy.upsertCabTimeline)
+	}
+	cab, err := raw.GetCab(ctx, "cab-1")
+	if err != nil || !cab.LastSeenAt.Equal(last) || cab.DVRChunkCount != 2 || !cab.ActiveUntil.Equal(last.Add(5*time.Minute)) {
+		t.Fatalf("saved cab = %+v (err=%v)", cab, err)
+	}
+	if tl, err := raw.GetCabTimeline(ctx, "cab-1"); err != nil || len(tl.Chunks) != 2 {
+		t.Fatalf("saved timeline has %d chunks (err=%v), want 2", len(tl.Chunks), err)
+	}
+}
+
+// After an arcade was deleted, a saved timeline used to stay marked as unsaved, so that it was
+// written again on every flush until the server restarted.
+func TestCachedStoreFlushesTimelinesOnceAfterDeletingAnArcade(t *testing.T) {
+	ctx := context.Background()
+	cs, spy, _, nowPtr := newTestCachedStore(t)
+	for _, slug := range []string{"alpha", "beta"} {
+		if err := cs.CreateArcade(ctx, Arcade{Slug: slug, Name: slug, OwnerSub: "owner-1"}); err != nil {
+			t.Fatalf("CreateArcade: %v", err)
+		}
+	}
+	if err := cs.UpsertCab(ctx, Cab{ID: "cab-1", ArcadeSlug: "alpha", Name: "Cab 1", DaemonTokenHash: "h"}); err != nil {
+		t.Fatalf("UpsertCab: %v", err)
+	}
+	if err := cs.DeleteArcade(ctx, "beta"); err != nil {
+		t.Fatalf("DeleteArcade: %v", err)
+	}
+	for range 2 {
+		at := advanceTime(nowPtr, time.Second)
+		if err := cs.UpsertCabTimeline(ctx, CabTimeline{CabID: "cab-1", ArcadeSlug: "alpha", UpdatedAt: at}); err != nil {
+			t.Fatalf("UpsertCabTimeline: %v", err)
+		}
+	}
+	for range 3 {
+		if err := cs.Flush(ctx); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+	}
+	if spy.upsertCabTimeline != 2 {
+		t.Fatalf("timeline writes = %d, want 2", spy.upsertCabTimeline)
+	}
 }
 
 func TestCachedStoreListsQueuesAndInvalidations(t *testing.T) {

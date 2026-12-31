@@ -173,14 +173,14 @@ func (d *Daemon) pruneDVRChunks() {
 }
 
 func (d *Daemon) gameDetectionLoop(ctx context.Context) {
-	ticker := time.NewTicker(gameDetectInterval)
+	ticker := time.NewTicker(gameResultInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			d.sampleGameDetection(ctx, time.Now().UTC())
+			d.sampleGameScreen(ctx, time.Now().UTC())
 		}
 	}
 }
@@ -279,7 +279,24 @@ func (d *Daemon) maybeSaveSongPreview(screen gamedetect.Screen, frame image.Imag
 	})
 }
 
-func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
+// sampleGameScreen is called every gameResultInterval. It samples at the normal interval, and
+// in between only looks for Stage Result when that is showing or about to.
+func (d *Daemon) sampleGameScreen(ctx context.Context, now time.Time) {
+	g := &d.gameSample
+	if now.Sub(g.sampledAt) >= gameDetectInterval-gameResultInterval/2 {
+		g.sampledAt = now
+		d.sampleGameDetection(ctx, now, false)
+		return
+	}
+	awaiting := g.lastScreen == gamedetect.ScreenUnknown && now.Sub(g.stageGoneAt) < resultAwaitTimeout
+	if g.lastScreen == gamedetect.ScreenResult || awaiting {
+		d.sampleGameDetection(ctx, now, true)
+	}
+}
+
+// sampleGameDetection checks the screen once. With resultOnly, anything but Stage Result is
+// ignored, so that the extra samples change nothing else.
+func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time, resultOnly bool) {
 	if d.obs == nil || d.ocr == nil || d.annotations == nil {
 		return
 	}
@@ -301,6 +318,7 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 	d.mu.Unlock()
 	if !obsSt.RecordingActive {
 		// OBS briefly reports no recording after a reconnect, so one sample is not enough.
+		d.readResult(ctx)
 		if notRecordingSamples >= notRecordingSamplesToEndSong && d.annotations.EndOpenSong() {
 			d.markAnnotationsDirty()
 		}
@@ -316,7 +334,7 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 	g := &d.gameSample
 
 	// Full size frames are only needed for reading text, so gameplay and unknown screens are checked with small ones.
-	full := false
+	full := resultOnly
 	switch g.lastScreen {
 	case gamedetect.ScreenSongSelect, gamedetect.ScreenResult, gamedetect.ScreenPlayResult,
 		// Play Result can follow Fail within ~2 seconds.
@@ -336,6 +354,15 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 		return
 	}
 	screen := det.Screen(frame)
+	if resultOnly && screen != gamedetect.ScreenResult {
+		return
+	}
+	if g.lastScreen == gamedetect.ScreenStage && screen != gamedetect.ScreenStage {
+		g.stageGoneAt = now
+	}
+	if screen != gamedetect.ScreenResult {
+		d.readResult(ctx)
+	}
 	if screen != g.lastScreen {
 		d.events.Record(events.ScreenChanged, events.F{"screen": screenName(screen), "was": screenName(g.lastScreen)})
 	}
@@ -379,11 +406,15 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 	}
 	g.lastScreen = screen
 
+	if full && screen == gamedetect.ScreenResult && !d.annotations.InBasicMode(now) {
+		d.collectResult(det, now, frame)
+	}
+
 	if !full || d.annotations.InBasicMode(now) || now.Sub(g.lastOCRAt) < gameOCRInterval {
 		return
 	}
 	switch screen {
-	case gamedetect.ScreenSongSelect, gamedetect.ScreenResult, gamedetect.ScreenPlayResult:
+	case gamedetect.ScreenSongSelect, gamedetect.ScreenPlayResult:
 	default:
 		return
 	}
@@ -402,7 +433,7 @@ func (d *Daemon) sampleGameDetection(ctx context.Context, now time.Time) {
 			return
 		}
 		if d.annotations.RecordFrame(now, res) {
-			if screen == gamedetect.ScreenResult || screen == gamedetect.ScreenPlayResult {
+			if screen == gamedetect.ScreenPlayResult {
 				d.markSongActivity(now)
 			} else {
 				d.markAnnotationsDirty()

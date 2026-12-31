@@ -273,20 +273,20 @@ func TestAnnotationTrackerBridgeAndPrune(t *testing.T) {
 	tr := NewAnnotationTracker(path)
 
 	t0 := time.Date(2026, 12, 23, 18, 0, 0, 0, time.UTC)
-	if !tr.Record(t0, []string{"nova #7410"}) {
-		t.Fatal("expected first Record to return true")
+	if !tr.RecordFrame(t0, DetectionResult{Tags: []string{"nova #7410"}}) {
+		t.Fatal("expected first RecordFrame to return true")
 	}
 	// 6m30s later (Gargoyle Full Song!) -> bridges into same span.
 	t1 := t0.Add(6*time.Minute + 30*time.Second)
-	if !tr.Record(t1, []string{"NOVA#7410"}) {
+	if !tr.RecordFrame(t1, DetectionResult{Tags: []string{"NOVA#7410"}}) {
 		t.Fatal("expected bridge extend to return true")
 	}
 	// Different player immediately starts a new span.
 	t2 := t1.Add(30 * time.Second)
-	tr.Record(t2, []string{"SPARK#5258"})
+	tr.RecordFrame(t2, DetectionResult{Tags: []string{"SPARK#5258"}})
 	// Same player after > 8 minutes starts a new span.
 	t3 := t2.Add(9 * time.Minute)
-	tr.Record(t3, []string{"SPARK#5258"})
+	tr.RecordFrame(t3, DetectionResult{Tags: []string{"SPARK#5258"}})
 
 	spans := tr.Snapshot()
 	if len(spans) != 3 {
@@ -320,8 +320,8 @@ func TestPIUPhoenix2StageResultAndSongTracking(t *testing.T) {
 	frame := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
 	paintChart(frame, piuPhoenix2Regions.P1Chart, color.RGBA{200, 25, 25, 255}, "21") // red = Single
 	paintChart(frame, piuPhoenix2Regions.P2Chart, color.RGBA{25, 190, 45, 255}, "21") // green = Double
-	paintDigits(frame, piuPhoenix2Regions.P1Score, [4]float64{0, 0, 1, 1}, "665429")
-	paintDigits(frame, piuPhoenix2Regions.P2Score, [4]float64{0, 0, 1, 1}, "853216")
+	paintScore(frame, piuPhoenix2Regions.P1Score, "665429")
+	paintScore(frame, piuPhoenix2Regions.P2Score, "853216")
 
 	res, err := det.Detect(context.Background(), frame, mockOCR{texts: map[string]string{
 		"p1_banner":     "[S] ADVANCED LV.5",
@@ -371,7 +371,7 @@ func TestPIUPhoenix2StageResultAndSongTracking(t *testing.T) {
 	tr := NewAnnotationTracker(path)
 	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
 	tr.RecordFrame(t0, DetectionResult{Tags: []string{"SPARK#5258"}}) // Song Select
-	t1 := t0.Add(2*time.Minute + 30*time.Second)                       // Stage Result frame 1 (score missed)
+	t1 := t0.Add(2*time.Minute + 30*time.Second)                      // Stage Result frame 1 (score missed)
 	tr.RecordFrame(t1, DetectionResult{
 		Tags:          []string{"SPARK#5258"},
 		IsStageResult: true,

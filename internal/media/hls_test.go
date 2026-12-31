@@ -137,7 +137,7 @@ func TestHLSPruneRemovesExpiredAndUnreferencedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	hls := NewHLSManager(dvr)
 
 	oldMod := time.Now().Add(-10 * time.Minute)
@@ -206,7 +206,7 @@ func TestHLSLoadStateDropsBackfilledChunksMissingInit(t *testing.T) {
 	}
 
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	hls := NewHLSManager(dvr)
 
 	segs := hls.Segments()
@@ -245,7 +245,7 @@ func TestHLSBackfillNewestFirstBatchedAndWritesInitInHLSDir(t *testing.T) {
 	dir := t.TempDir()
 	hlsDir := filepath.Join(dir, "hls")
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "ffmpeg", "ffprobe", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	hls := NewHLSManager(dvr)
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -303,7 +303,7 @@ func TestTailActiveFileWritesInitAndSegmentsInHLSDir(t *testing.T) {
 	makeTestMKV(t, mkvPath)
 
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "ffmpeg", "ffprobe", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	hls := NewHLSManager(dvr)
 
 	var notified atomic.Int32
@@ -349,7 +349,7 @@ func TestHLSBackfillSkipsZeroDurationAndLoadStateDeduplicatesOverlap(t *testing.
 
 	// 1. BackfillChunks must skip chunks with DurationSec <= 0 (unfinalized active recordings).
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "ffmpeg", "ffprobe", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	hls := NewHLSManager(dvr)
 	added, rem := hls.BackfillChunks(context.Background(), []DVRChunk{{
 		ID:          "growing1",
@@ -423,7 +423,7 @@ func TestParseOBSFilenameTimeAndLiveAnchorPersistence(t *testing.T) {
 	}
 
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	hls := NewHLSManager(dvr)
 
 	anchor := hls.resolveLiveStartAnchor(context.Background(), mkvPath, info)
@@ -464,7 +464,7 @@ func TestTailRestartRemovesPriorLiveSegmentsAndDedupesOverlap(t *testing.T) {
 	normB := normalizeTrackKey(srcB)
 
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	hls := NewHLSManager(dvr)
 
 	hls.mu.Lock()
@@ -525,7 +525,7 @@ func TestPlaylistSnapshotMonotonicSeqAndUnlockBackfillWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	beforeEpoch := time.Now().UTC().Unix()
 	hls := NewHLSManager(dvr)
 
@@ -630,7 +630,7 @@ func TestBackfillChunksCooldownSkipsBadChunksWithoutLooping(t *testing.T) {
 	fakeFFmpeg := writeFailingTool(t, "fake-ffmpeg")
 	fakeFFprobe := writeFailingTool(t, "fake-ffprobe")
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", fakeFFmpeg, fakeFFprobe, nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	hls := NewHLSManager(dvr)
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -699,7 +699,7 @@ func TestBackfillGenIDQualityAndUniqueness(t *testing.T) {
 		t.Fatal(err)
 	}
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	hls := NewHLSManager(dvr)
 	hls.mu.Lock()
 	gotGen := hls.backfilledGens["abcdef1234567890"]
@@ -851,7 +851,7 @@ func TestHLSReconcileTailRestartAndMidWindowInsert(t *testing.T) {
 		t.Fatal(err)
 	}
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	hls := NewHLSManager(dvr)
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -931,7 +931,7 @@ func TestBackfillChunksSkipsExpiredAndReplacesPartialLive(t *testing.T) {
 	dir := t.TempDir()
 	hlsDir := filepath.Join(dir, "hls")
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "ffmpeg", "ffprobe", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 	hls := NewHLSManager(dvr)
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -1028,7 +1028,7 @@ func TestHLSStateMissingAndCorruptUsesTimeEpochAndSavesDurably(t *testing.T) {
 		t.Fatal(err)
 	}
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 
 	before := time.Now().UTC().Unix()
 	hMissing := NewHLSManager(dvr)
@@ -1112,7 +1112,7 @@ func TestHLSStateSaveThrottledAndCrashBumpsEpoch(t *testing.T) {
 		t.Fatal(err)
 	}
 	dvr := NewDVRManager(dir, time.Hour, filepath.Join(dir, "clips"), filepath.Join(dir, "sprites"), filepath.Join(dir, "tmp"), "", "", "", nil)
-	dvr.SetHLSDir(hlsDir)
+	dvr.hlsDir = hlsDir
 
 	fakeNow := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	h := NewHLSManager(dvr)

@@ -127,6 +127,7 @@ const (
 	SongDropped     = "song_dropped"
 	SongUpdated     = "song_updated"
 	ResultRead      = "result_read"
+	PlateChecked    = "plate_checked"
 	ClipClaimed     = "clip_claimed"
 	ClipSource      = "clip_source"
 	ClipSlice       = "clip_slice"
@@ -192,6 +193,9 @@ var kinds = map[string]kindSpec{
 	SongUpdated:   {area: AreaSongs, cab: true, fields: songFields},
 	SongDropped:   {area: AreaSongs, cab: true, fields: []string{"reason", "stage_first", "stage_last"}},
 	ResultRead:    {area: AreaSongs, cab: true, fields: songFields},
+	// PlateChecked says whether the plate that makes a song a pass was found next to a player's score.
+	// It is logged again if that changes while the results are showing.
+	PlateChecked: {area: AreaSongs, cab: true, fields: []string{"side", "chart", "song_start", "plate", "plate_match"}},
 
 	ClipClaimed: {area: AreaClips, cab: true, fields: append([]string{"want_sec", "waited_ms"}, clipFields...)},
 	ClipSource: {area: AreaClips, cab: true, fields: []string{
@@ -291,13 +295,18 @@ var fieldSpecs = map[string]validator{
 	"screen": oneOf(screens...), "was": oneOf(screens...),
 	// The screen that ended the song, not how well anyone played.
 	"outcome": oneOf("result_screen", "fail_screen", "ended_early"),
-	"method":  oneOf("recording", "live_view", "none"),
-	"state":   oneOf("not_installed", "not_running", "websocket_disabled", "auth_failed", "connected", "other"),
-	"status":  oneOf("pending", "queued", "extracting", "uploading", "ready", "running", "done", "failed"),
-	"command": oneOf("split_now", "test_detection", "restart", "configure_obs", "launch_obs", "restart_obs", "install_ffmpeg", "send_logs"),
-	"setting": oneOf("live_retention", "split_length", "keep_recording", "low_bandwidth", "detection", "log_upload", "log_levels", "logging"),
-	"problem": oneOf(ReportProblems...),
-	"reason":  oneOf(reasons...),
+	// Whether a plate was there and its name could be read, not which plate it was. "blank" means text
+	// recognition found nothing in it, and "misread" that it found something else.
+	"plate": oneOf("read", "misread", "blank", "not_seen"),
+	// How much that spot looks like a plate, from 0 to 100. From 75 it counts as one.
+	"plate_match": number(0, 100),
+	"method":      oneOf("recording", "live_view", "none"),
+	"state":       oneOf("not_installed", "not_running", "websocket_disabled", "auth_failed", "connected", "other"),
+	"status":      oneOf("pending", "queued", "extracting", "uploading", "ready", "running", "done", "failed"),
+	"command":     oneOf("split_now", "test_detection", "restart", "configure_obs", "launch_obs", "restart_obs", "install_ffmpeg", "send_logs"),
+	"setting":     oneOf("live_retention", "split_length", "keep_recording", "low_bandwidth", "detection", "log_upload", "log_levels", "logging"),
+	"problem":     oneOf(ReportProblems...),
+	"reason":      oneOf(reasons...),
 }
 
 var screens = []string{"none", "song_select", "stage", "demo", "fail", "result", "play_result", "basic_select", "basic_result"}

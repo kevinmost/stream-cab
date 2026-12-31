@@ -373,6 +373,11 @@ export class DemoBackend {
       const action = `${method} ${parts.slice(2).join("/")}`;
       this.requireLiveView(ctx);
       if (action === "GET dvr/timeline") return { body: this.timeline(ctx, cab) };
+      if (action === "GET dvr/waveforms") {
+        const finished = (this.feed(ctx.footage, cab)?.chunks ?? []).filter((c) => !c.live);
+        const waveforms = finished.map((c) => ({ chunk_id: c.id, peaks: c.waveform_peaks ?? "" }));
+        return { body: { waveforms } };
+      }
       if (action === "POST dvr/split") return this.split(ctx, cab);
       if (action === "POST clips") return this.createClip(ctx, cab, body);
     }
@@ -1012,7 +1017,7 @@ export class DemoBackend {
     const detecting = feed && cab.gameType ? feed : undefined;
     return {
       cab: this.cabView(ctx, cab),
-      chunks: feed?.chunks ?? [],
+      chunks: (feed?.chunks ?? []).map(({ waveform_peaks, ...c }) => (c.live ? { ...c, waveform_peaks } : c)),
       hls_generations: feed?.hls_generations ?? [],
       hls_playlist_url: feed?.hls_playlist_url ?? "",
       annotations: (detecting?.annotations ?? []).map(({ raw_tags, ...rest }) => ({

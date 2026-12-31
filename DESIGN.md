@@ -67,7 +67,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - To stay well under Firestore's 1 MiB document limit, `CabTimeline.HLSGenerations` packs contiguous runs as `{id, start_time, first_seq, durations_ms}` (~25 KB for 6 hours of 4s segments). This is also why live view is capped at 24 hours and splits at no less than 3 minutes.
 
 5. **Live Playback, Filmstrips & Lossless Live-Edge Clip Extraction:**
-   - The web UI embeds a playable `<video>` (native HLS on iOS/Safari, `hls.js` elsewhere) synced bidirectionally with the zoomable waveform and compact `240×136` filmstrip (`EnsureStoryboard` + periodic live-edge refresh every ~25s).
+   - The web UI embeds a playable `<video>` (native HLS on iOS/Safari, `hls.js` elsewhere) synced bidirectionally with the zoomable waveform and compact `240×136` filmstrip (`EnsureStoryboard` + periodic live-edge refresh every ~25s). The page asks for the timeline every 15 seconds, so that reply leaves out the waveforms of finished chunks. The page gets those from `.../dvr/waveforms` when the player opens the controls for the start and end.
    - When a player requests a clip whose `end_time` reaches into the active `.mkv`, the daemon automatically splits OBS first so `ExtractRange` can remux lossless `.mkv` footage (`-c copy -avoid_negative_ts make_zero -movflags +faststart`), falling back to `ExtractFromHLS` if OBS splitting is unavailable.
    - Extracted MP4s remain on the cab PC under `clips/<clipID>.mp4` alongside a 640px-wide JPEG preview at `clips/<clipID>.jpg` (captured ~6s before clip end, falling back to mid-clip; non-fatal if ffmpeg fails) and transition immediately to `ready` with zero cloud upload step.
    - Approved players with the `auto_save` permission and a linked game tag matching a cab's `game_type` are auto-saved automatically for songs ending after `game_tag_linked_at` (players cannot change this themselves; admins can turn it off per player, or per cab via `auto_save_disabled`). Legacy links without a timestamp are lazily stamped on first timeline check (inheriting legacy `auto_save_enabled_at` when previously opted in, else `now`).
@@ -81,6 +81,7 @@ Windows OBS PC (cmd/daemon -> stream-cab-daemon.exe)
    - Pending `clips`, `jobs`, and `commands` use a single indexed `cab_status_key` field (`"<cabId>:<status>"`) so queries work out of the box on a fresh Firestore database.
    - Player access is a field on the arcade profile, so listing an arcade's players is a single collection read with no extra index.
    - Adaptive daemon polling (`15s` idle / `2s` active) minimizes server and Firestore usage.
+   - `CachedStore` answers reads from memory and saves each cab's routine updates (heartbeat, viewer activity, timeline) at most every 5 minutes. Changes in a cab's state, such as OBS disconnecting, are saved at once. Firestore's free plan allows 20,000 writes a day.
 
 8. **Security Boundaries & Key Management:**
    - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `ENCRYPTION_KEY_HEX` (AES-256-GCM) live exclusively in Secret Manager / server environment.

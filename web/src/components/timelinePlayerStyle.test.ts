@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   ANONYMOUS_PLAYER,
-  computeLaneLabelPlacements,
   formatShortPlayerLabel,
   getPlayerColor,
   playerBadge,
   playerColorKey,
+  segmentLabelPadding,
 } from "./timelinePlayerStyle";
 
 describe("timelinePlayerStyle", () => {
@@ -53,67 +53,14 @@ describe("timelinePlayerStyle", () => {
     expect(playerBadge({ label: "maple", mapped: true, isMe: true })).toBe("You");
   });
 
-  it("places wide labels inside, spills cramped labels into gaps, and avoids neighbor overlap", () => {
-    // Wide bar fits inside.
-    const wide = computeLaneLabelPlacements(
-      [{ leftPct: 10, widthPct: 20, displayLabel: "maple" }],
-      1000,
-    );
-    expect(wide[0].mode).toBe("inside");
-    expect(wide[0].peekAnchor).toBe("left");
-
-    // Cramped bar on the left spills right into open gap.
-    const spillRight = computeLaneLabelPlacements(
-      [{ leftPct: 5, widthPct: 1, displayLabel: "STARFISH" }],
-      1000,
-    );
-    expect(spillRight[0].mode).toBe("outside-right");
-    expect(spillRight[0].maxWidthPx).toBeGreaterThan(20);
-
-    // Cramped bar near right edge ("Now") spills left and anchors peek right.
-    const spillLeft = computeLaneLabelPlacements(
-      [{ leftPct: 96, widthPct: 1, displayLabel: "STARFISH" }],
-      1000,
-    );
-    expect(spillLeft[0].mode).toBe("outside-left");
-    expect(spillLeft[0].peekAnchor).toBe("right");
-
-    // Two cramped neighbors sharing a gap split it without exceeding raw gap width.
-    const shared = computeLaneLabelPlacements(
-      [
-        { leftPct: 10, widthPct: 1, displayLabel: "WALNUT" },
-        { leftPct: 20, widthPct: 1, displayLabel: "STARFISH" },
-      ],
-      1000,
-    );
-    // Gap between 110px and 200px is 90px; item 1 has huge right gap (790px), so item 0 gets right side.
-    expect(shared[0].mode).toBe("outside-right");
-    expect(shared[1].mode).toBe("outside-right");
-
-    // Right neighbor boxed in on its right forces shared gap split.
-    const boxedRight = computeLaneLabelPlacements(
-      [
-        { leftPct: 10, widthPct: 1, displayLabel: "WALNUT" },
-        { leftPct: 22, widthPct: 1, displayLabel: "STARFISH" },
-        { leftPct: 23.2, widthPct: 20, displayLabel: "maple" },
-      ],
-      1000,
-    );
-    expect(boxedRight[0].mode).toBe("outside-right");
-    expect(boxedRight[1].mode).toBe("outside-left");
-    // Combined spill width fits strictly inside the 110px gap (110px..220px).
-    expect(boxedRight[0].maxWidthPx + boxedRight[1].maxWidthPx).toBeLessThanOrEqual(110);
-
-    // Cramped bars with no gaps fall back to inside-tight (>=14px) or hidden (<14px).
-    const packed = computeLaneLabelPlacements(
-      [
-        { leftPct: 0, widthPct: 2, displayLabel: "LongName" }, // 20px
-        { leftPct: 2.1, widthPct: 1, displayLabel: "Tiny" }, // 10px
-        { leftPct: 3.2, widthPct: 15, displayLabel: "Blocker" },
-      ],
-      1000,
-    );
-    expect(packed[0].mode).toBe("inside-tight");
-    expect(packed[1].mode).toBe("hidden");
+  it("keeps labels inside their segments, and leaves them out where there is no room", () => {
+    expect(segmentLabelPadding("STARFISH", 200)).toBe("px-1.5");
+    // Cut short.
+    expect(segmentLabelPadding("STARFISH", 40)).toBe("px-1.5");
+    expect(segmentLabelPadding("STARFISH", 30)).toBe("px-0.5");
+    // Short enough to fit.
+    expect(segmentLabelPadding("Al", 30)).toBe("px-1.5");
+    expect(segmentLabelPadding("STARFISH", 20)).toBeNull();
+    expect(segmentLabelPadding("", 200)).toBeNull();
   });
 });

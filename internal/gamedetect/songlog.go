@@ -2,6 +2,7 @@ package gamedetect
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/kevinmost/stream-cab/internal/cloudstore"
 	"github.com/kevinmost/stream-cab/internal/events"
@@ -36,6 +37,30 @@ func (t *AnnotationTracker) logOpenSongLocked(kind string) {
 	f := t.songFieldsLocked(t.open.Title, t.open.Players)
 	f["stage_first"], f["stage_last"] = t.open.FirstStage, t.open.LastStage
 	t.Events.Record(kind, f)
+}
+
+// logPlatesLocked logs whether the plates of the latest song's players could be read. A plate comes
+// after the score, so nothing is logged before there is a score or a plate.
+func (t *AnnotationTracker) logPlatesLocked(res DetectionResult) {
+	if t.Events == nil || res.Song == nil || len(t.songs) == 0 {
+		return
+	}
+	if start := t.songs[len(t.songs)-1].StartTime; !t.plateLoggedSong.Equal(start) {
+		t.plateLoggedSong, t.plateLogged = start, [3]string{}
+	}
+	for _, p := range res.Song.Players {
+		if p.Side < 1 || p.Side > 2 || (p.Score <= 0 && !p.HasPlate) {
+			continue
+		}
+		plate := res.Plates[p.Side-1]
+		if plate.State == t.plateLogged[p.Side] {
+			continue
+		}
+		t.plateLogged[p.Side] = plate.State
+		t.Events.Record(events.PlateChecked, events.F{
+			"side": fmt.Sprintf("P%d", p.Side), "chart": p.Chart, "song_start": t.songs[len(t.songs)-1].StartTime,
+			"plate": plate.State, "plate_match": math.Round(plate.Match * 100)})
+	}
 }
 
 func (t *AnnotationTracker) logDroppedLocked(reason string) {

@@ -40,11 +40,6 @@ import (
 	"github.com/kevinmost/stream-cab/internal/webui"
 )
 
-// StaticFS returns the embedded web UI filesystem (rooted at dist/).
-func StaticFS() fs.FS {
-	return webui.FS()
-}
-
 const (
 	sessionCookieName      = "stream_cab_session"
 	oauthStateCookieName   = "stream_cab_oauth"
@@ -507,6 +502,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/arcades/{slug}/youtube", s.handleDisconnectArcadeYouTube)
 	s.mux.HandleFunc("POST /api/arcades/{slug}/join", s.handleArcadeJoin)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/timeline", s.handleDVRTimeline)
+	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/waveforms", s.handleDVRWaveforms)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/hls/playlist.m3u8", s.handleDVRHLSPlaylist)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/hls/files/{name}", s.handleDVRHLSFile)
 	s.mux.HandleFunc("GET /api/arcades/{slug}/cabs/{cabId}/dvr/chunks/{chunkId}/sprite", s.handleDVRChunkSprite)
@@ -1906,6 +1902,11 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 	chunks := make([]dvrChunkView, 0, len(tl.Chunks))
 	for _, ch := range tl.Chunks {
 		v := dvrChunkView{DVRChunkMeta: ch}
+		if !ch.Live {
+			// Players ask for the timeline every 15 seconds, and the sound of finished chunks would be
+			// most of the reply. waveform_interval_ms tells the page that handleDVRWaveforms has it.
+			v.WaveformPeaks = ""
+		}
 		if ch.SpriteFile != "" {
 			v.SpriteURL = fmt.Sprintf("/api/arcades/%s/cabs/%s/dvr/chunks/%s/sprite",
 				url.PathEscape(authRes.arcade.Slug),
@@ -1938,11 +1939,11 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 	if (len(tl.Annotations) > 0 || len(tl.Songs) > 0) && strings.TrimSpace(authRes.cab.GameType) != "" {
 		profiles, _ = s.store.ListArcadeProfiles(r.Context(), authRes.arcade.Slug)
 	}
-	annotations := resolveTimelineAnnotationsWithProfiles(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations)
+	annotations := resolveTimelineAnnotations(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations)
 	if strings.TrimSpace(authRes.cab.GameType) != "" {
 		annotations = append(annotations, anonymousSets(tl.Annotations, tl.Songs)...)
 	}
-	songs := resolveTimelineSongsWithProfiles(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations, tl.Songs)
+	songs := resolveTimelineSongs(profiles, authRes.cab.GameType, authRes.user.GoogleSub, tl.Annotations, tl.Songs)
 
 	cv := toCabView(authRes.cab, now)
 	cvForETag := cv
@@ -1975,6 +1976,40 @@ func (s *Server) handleDVRTimeline(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+type dvrWaveformView struct {
+	ChunkID string `json:"chunk_id"`
+	Peaks   string `json:"peaks"`
+}
+
+// handleDVRWaveforms returns the sound of the finished chunks, which handleDVRTimeline leaves out.
+func (s *Server) handleDVRWaveforms(w http.ResponseWriter, r *http.Request) {
+	authRes := s.authorizeLiveView(r)
+	if authRes.canceled {
+		return
+	}
+	if authRes.statusCode != http.StatusOK {
+		writeJSON(w, authRes.statusCode, map[string]any{"error": authRes.errMsg})
+		return
+	}
+	tl, err := s.getCabTimelineCached(r.Context(), authRes.cab.ID)
+	if err != nil && !errors.Is(err, cloudstore.ErrNotFound) {
+		if isRequestCanceled(r, err) {
+			return
+		}
+		s.cfg.Logger.Error("GetCabTimeline failed for waveforms", "arcade", authRes.arcade.Slug, "cab_id", authRes.cab.ID, "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to load the sound wave."})
+		return
+	}
+	waveforms := make([]dvrWaveformView, 0, len(tl.Chunks))
+	for _, ch := range tl.Chunks {
+		if !ch.Live && ch.WaveformPeaks != "" {
+			waveforms = append(waveforms, dvrWaveformView{ChunkID: ch.ID, Peaks: ch.WaveformPeaks})
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"waveforms": waveforms})
+}
+
 func ifNoneMatchMatches(headerVal, etag string) bool {
 	if headerVal == "" || etag == "" {
 		return false
@@ -1992,14 +2027,6 @@ func ifNoneMatchMatches(headerVal, etag string) bool {
 		}
 	}
 	return false
-}
-
-func resolveTimelineAnnotations(ctx context.Context, store cloudstore.Store, arcadeSlug, gameType, viewerSub string, raw []cloudstore.DVRAnnotation) []dvrAnnotationView {
-	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
-		return []dvrAnnotationView{}
-	}
-	profiles, _ := store.ListArcadeProfiles(ctx, arcadeSlug)
-	return resolveTimelineAnnotationsWithProfiles(profiles, gameType, viewerSub, raw)
 }
 
 func buildPlayTimeline(
@@ -2107,7 +2134,7 @@ func buildPlayTimeline(
 		}
 	}
 
-	resolved := resolveTimelineAnnotationsWithProfiles(profiles, cab.GameType, viewerSub, tl.Annotations)
+	resolved := resolveTimelineAnnotations(profiles, cab.GameType, viewerSub, tl.Annotations)
 	resolved = append(resolved, anonymousSets(tl.Annotations, tl.Songs)...)
 	for _, ann := range resolved {
 		start, end, ok := clampSpan(ann.StartTime, ann.EndTime)
@@ -2165,7 +2192,7 @@ func buildPlayTimeline(
 	}
 }
 
-func resolveTimelineAnnotationsWithProfiles(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, raw []cloudstore.DVRAnnotation) []dvrAnnotationView {
+func resolveTimelineAnnotations(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, raw []cloudstore.DVRAnnotation) []dvrAnnotationView {
 	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
 		return []dvrAnnotationView{}
 	}
@@ -2220,15 +2247,7 @@ func resolveTimelineAnnotationsWithProfiles(profiles []cloudstore.ArcadeProfile,
 	return out
 }
 
-func resolveTimelineSongs(ctx context.Context, store cloudstore.Store, arcadeSlug, gameType, viewerSub string, annotations []cloudstore.DVRAnnotation, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
-	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
-		return []dvrSongView{}
-	}
-	profiles, _ := store.ListArcadeProfiles(ctx, arcadeSlug)
-	return resolveTimelineSongsWithProfiles(profiles, gameType, viewerSub, annotations, raw)
-}
-
-func resolveTimelineSongsWithProfiles(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, annotations []cloudstore.DVRAnnotation, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
+func resolveTimelineSongs(profiles []cloudstore.ArcadeProfile, gameType, viewerSub string, annotations []cloudstore.DVRAnnotation, raw []cloudstore.DVRSongAnnotation) []dvrSongView {
 	if len(raw) == 0 || strings.TrimSpace(gameType) == "" {
 		return []dvrSongView{}
 	}

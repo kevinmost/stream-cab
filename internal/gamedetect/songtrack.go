@@ -515,24 +515,13 @@ func hasScore(players []cloudstore.DVRSongPlayer) bool {
 
 // markPlayersWithoutPlateLocked marks players of the latest song as failed once their final
 // score has been showing without a plate for a while.
-func (t *AnnotationTracker) markPlayersWithoutPlateLocked(now time.Time, song *DetectedSongResult) {
+func (t *AnnotationTracker) markPlayersWithoutPlateLocked(song *DetectedSongResult) {
 	if song == nil || len(t.songs) == 0 {
 		return
 	}
 	last := &t.songs[len(t.songs)-1]
-	if !t.noPlateSong.Equal(last.StartTime) {
-		t.noPlateSong = last.StartTime
-		t.noPlateSince = [3]time.Time{}
-	}
 	for _, p := range song.Players {
-		if p.Side < 1 || p.Side > 2 || p.HasPlate || p.Score <= 0 {
-			continue
-		}
-		since := &t.noPlateSince[p.Side]
-		if since.IsZero() {
-			*since = now
-		}
-		if now.Sub(*since) < noPlateWait {
+		if p.HasPlate || p.Score <= 0 || p.NoPlateFor < noPlateWait {
 			continue
 		}
 		for i := range last.Players {

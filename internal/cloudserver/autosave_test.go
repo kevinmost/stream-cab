@@ -41,6 +41,11 @@ type autoSaveTestEnv struct {
 	logDir   string
 }
 
+// processAutoSaveSongs is for a cab whose clock is right.
+func (s *Server) processAutoSaveSongs(ctx context.Context, cab cloudstore.Cab, tl cloudstore.CabTimeline, now time.Time) int {
+	return s.processAutoSaveSongsAt(ctx, cab, tl, now, now)
+}
+
 func newAutoSaveTestEnv(t *testing.T) *autoSaveTestEnv {
 	t.Helper()
 	dir := t.TempDir()

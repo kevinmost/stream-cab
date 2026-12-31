@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // GamePIUPhoenix2 is the canonical game profile ID for Pump It Up Phoenix 2.
@@ -60,6 +61,38 @@ type DetectedSongPlayer struct {
 	// appears shortly after the score. Plate is its name, or "" if unreadable.
 	HasPlate bool   `json:"has_plate,omitempty"`
 	Plate    string `json:"plate,omitempty"`
+	// NoPlateFor is how long the final score has been showing without a plate.
+	NoPlateFor time.Duration `json:"-"`
+}
+
+// ResultSide is what one side of a Stage Result frame shows, as far as it can be told
+// without OCR.
+type ResultSide struct {
+	// Score is 0 until the final score is showing.
+	Score    int
+	HasPlate bool
+}
+
+// PlateReading is how well one side's plate could be read, for the diagnostic log.
+type PlateReading struct {
+	// State is a value of the log's "plate" field: "read", "misread", "blank" or "not_seen".
+	State string
+	// Match is how much the frame looks like it has a plate there, from 0 to 1.
+	Match float64
+}
+
+func newPlateReading(match float64, seen bool, text string) PlateReading {
+	r := PlateReading{State: "not_seen", Match: max(0, match)}
+	switch {
+	case !seen:
+	case parsePlate(text) != "":
+		r.State = "read"
+	case strings.TrimSpace(text) != "":
+		r.State = "misread"
+	default:
+		r.State = "blank"
+	}
+	return r
 }
 
 // DetectedSongResult holds song metadata detected from a single Stage Result screen.
@@ -101,6 +134,7 @@ type DetectionResult struct {
 	IgnoredRivals []string            `json:"ignored_rivals,omitempty"`
 	IsStageResult bool                `json:"is_stage_result,omitempty"`
 	Song          *DetectedSongResult `json:"song,omitempty"`
+	Plates        [2]PlateReading     `json:"-"` // P1 and P2, on Stage Result.
 	Screen        Screen              `json:"screen,omitempty"`
 	Regions       []DebugRegion       `json:"regions,omitempty"`
 	FrameDataURL  string              `json:"frame_data_url,omitempty"`
@@ -133,6 +167,9 @@ type Detector interface {
 	// ReadPlayResult reads the charts P1 and P2 played, oldest first, from a full size
 	// ScreenPlayResult frame. A side is empty if it did not play or cannot be fully read.
 	ReadPlayResult(frame image.Image) [2][]string
+	// ReadResult reads a full size ScreenResult frame, cheaply enough to call several times
+	// a second.
+	ReadResult(frame image.Image) [2]ResultSide
 	// Detect reads player tags and Stage Result details with OCR.
 	Detect(ctx context.Context, frame image.Image, ocr OCREngine, includeDebug bool) (DetectionResult, error)
 }

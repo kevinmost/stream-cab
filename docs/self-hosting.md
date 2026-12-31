@@ -224,7 +224,7 @@ mise x -- gcloud projects add-iam-policy-binding PROJECT_ID --member=serviceAcco
 | `HUB_ENCRYPTION_KEY_HEX` | No | Secret Manager fallback | 64-hex encryption key stored in `fnox.toml` so routine deploys do not need `gcloud`. |
 | `HUB_VPS_VERIFY_GCP_KEY` | No | `0` | Set to `1` to verify the server's existing `/etc/stream-cab/gcp.json` key against IAM via `gcloud`. Default `0` skips the IAM lookup because `install.sh` verifies a live Firestore read before cutting over. |
 | `HUB_VPS_BINARY` | No | — | Prebuilt Linux amd64 `cmd/server` binary (used by GitHub Actions to skip rebuilding web + Go). |
-| `HUB_VPS_VERSION` | No | `git describe` | Overrides the release version passed to `install.sh`. |
+| `HUB_VPS_VERSION` | No | `git describe` | Overrides the release version passed to `install.sh`. Cabs only update to a version like `v1.2.3`. With any other, they stay on the version they have. |
 
 The TLS mode applies to every deploy, so save the one in use. Set each variable by **one** method: in the environment, or saved with `fnox set`. For every `HUB_VPS_*` variable, a value saved in `fnox.toml` wins over one given on the command line or exported in your shell. Change a saved value with `fnox set` and commit it. The inline examples below assume these variables are not saved. `fnox set` changes the tracked file `fnox.toml`: commit it before deploying.
 

@@ -33,6 +33,7 @@ import type {
   UpdateLogSettingsRequest,
   UpdatePlayerRequest,
   UpdatePlayerResponse,
+  WaveformItem,
 } from "../types";
 
 export class APIError extends Error {
@@ -235,6 +236,12 @@ export function createArcadeAPI(slug: string) {
       }
       const data = (await resp.json()) as CabTimelineResponse;
       return { modified: true, data, etag: resp.headers.get("ETag") ?? "" };
+    },
+
+    getWaveforms(cabID: string): Promise<{ waveforms: WaveformItem[] }> {
+      return fetchJSON<{ waveforms: WaveformItem[] }>(
+        `${base}/cabs/${encodeURIComponent(cabID)}/dvr/waveforms`,
+      );
     },
 
     splitDVR(cabID: string): Promise<{ command: CommandStatus }> {

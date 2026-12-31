@@ -25,8 +25,6 @@ const ROLE_LABEL: Record<PlayerRole, string> = {
   super_admin: "Site admin",
 };
 
-const UNLINKED_PREVIEW = 5;
-
 export interface PlayersSectionProps {
   api: ArcadeAPI;
   players: AdminPlayer[];
@@ -97,6 +95,7 @@ export function PlayersSection({ api, players, games, unlinkedTags, isOwner, act
                 api={api}
                 player={player}
                 games={games}
+                unlinkedTags={unlinkedTags}
                 isOwner={isOwner}
                 act={act}
                 confirm={confirm}
@@ -109,10 +108,6 @@ export function PlayersSection({ api, players, games, unlinkedTags, isOwner, act
             </p>
           ) : null}
         </div>
-
-        {unlinkedTags.length > 0 ? (
-          <UnlinkedTags api={api} tags={unlinkedTags} games={games} players={approved} act={act} />
-        ) : null}
 
         {blocked.length > 0 ? (
           <details className={`group ${cardClass}`}>
@@ -162,11 +157,13 @@ function PlayerRow({
   api,
   player,
   games,
+  unlinkedTags,
   isOwner,
   act,
   confirm,
 }: RowProps & {
   games: GameProfile[];
+  unlinkedTags: AdminUnmappedTag[];
   isOwner: boolean;
   confirm: (options: ConfirmDialogOptions) => Promise<boolean>;
 }) {
@@ -254,6 +251,7 @@ function PlayerRow({
               name={name}
               game={games.length > 1 ? game.name : ""}
               tag={player.game_tags?.[game.id] ?? ""}
+              suggestions={unlinkedTags.filter((t) => t.game_type === game.id)}
               onSave={(tag) => act(() => api.setMemberGameTag(sub, game.id, tag))}
             />
           ))}
@@ -310,16 +308,20 @@ function TagEditor({
   name,
   game,
   tag,
+  suggestions,
   onSave,
 }: {
   name: string;
   /** Shown only when the arcade can detect more than one game. */
   game: string;
   tag: string;
+  /** Unlinked tags of this game that the cabs have seen, newest first. */
+  suggestions: AdminUnmappedTag[];
   onSave: (tag: string) => Promise<boolean>;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const listId = useId();
 
   if (draft === null) {
     return (
@@ -353,6 +355,8 @@ function TagEditor({
         type="text"
         maxLength={32}
         value={draft}
+        list={listId}
+        autoComplete="off"
         aria-label={`Game tag of ${name}`}
         placeholder="NAME#1234"
         onChange={(e) => setDraft(e.target.value)}
@@ -361,6 +365,13 @@ function TagEditor({
         }}
         className={`${inputClass} max-w-44 font-mono uppercase placeholder:normal-case`}
       />
+      <datalist id={listId}>
+        {suggestions.map((s) => (
+          <option key={s.tag} value={s.tag}>
+            {`${s.cab_name} · ${formatRelativeTime(s.last_seen_at)}`}
+          </option>
+        ))}
+      </datalist>
       <button type="submit" disabled={saving || draft.trim() === tag} className={primaryButton}>
         {tag && !draft.trim() ? "Unlink" : "Save"}
       </button>
@@ -368,101 +379,5 @@ function TagEditor({
         Cancel
       </button>
     </form>
-  );
-}
-
-function UnlinkedTags({
-  api,
-  tags,
-  games,
-  players,
-  act,
-}: Omit<PlayersSectionProps, "unlinkedTags" | "isOwner"> & { tags: AdminUnmappedTag[] }) {
-  const [showAll, setShowAll] = useState(false);
-  const shown = showAll ? tags : tags.slice(0, UNLINKED_PREVIEW);
-  return (
-    <div className={cardClass}>
-      <div className="space-y-0.5 px-4 pt-3 sm:px-5">
-        <h3 className="text-sm font-semibold text-ink">Unlinked game tags</h3>
-        <p className="text-xs text-subtle">
-          Seen on your cabs. Link one to a player to save their songs.
-        </p>
-      </div>
-      <ul className="mt-1 divide-y divide-border/70">
-        {shown.map((tag) => (
-          <UnlinkedRow
-            key={`${tag.game_type}|${tag.tag}`}
-            api={api}
-            tag={tag}
-            game={games.length > 1 ? games.find((g) => g.id === tag.game_type)?.name : undefined}
-            players={players}
-            act={act}
-          />
-        ))}
-      </ul>
-      {tags.length > shown.length ? (
-        <button
-          type="button"
-          onClick={() => setShowAll(true)}
-          className="min-h-11 w-full border-t border-border/70 text-sm font-medium text-muted transition hover:text-ink"
-        >
-          Show {tags.length - shown.length} more
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
-function UnlinkedRow({
-  api,
-  tag,
-  game,
-  players,
-  act,
-}: {
-  api: ArcadeAPI;
-  tag: AdminUnmappedTag;
-  game?: string;
-  players: AdminPlayer[];
-  act: Act;
-}) {
-  const [sub, setSub] = useState("");
-  const [busy, run] = useBusy(act);
-  return (
-    <li className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 sm:px-5">
-      <div className="min-w-40 flex-1">
-        <div className="truncate font-mono text-sm text-ink">{tag.tag}</div>
-        <div className="text-xs text-subtle">
-          {[game, tag.cab_name, formatRelativeTime(tag.last_seen_at)].filter(Boolean).join(" · ")}
-        </div>
-      </div>
-      <div className="flex min-w-0 items-center gap-2">
-        <select
-          aria-label={`Player for ${tag.tag}`}
-          value={sub}
-          onChange={(e) => setSub(e.target.value)}
-          className={`${inputClass} max-w-52`}
-        >
-          <option value="">Choose player…</option>
-          {players.map((p) => {
-            const linked = p.game_tags?.[tag.game_type];
-            return (
-              <option key={p.user_sub} value={p.user_sub}>
-                {p.display_name}
-                {linked ? ` (replaces ${linked})` : ""}
-              </option>
-            );
-          })}
-        </select>
-        <button
-          type="button"
-          disabled={!sub || busy}
-          onClick={() => void run(() => api.setMemberGameTag(sub, tag.game_type, tag.tag))}
-          className={primaryButton}
-        >
-          Link
-        </button>
-      </div>
-    </li>
   );
 }

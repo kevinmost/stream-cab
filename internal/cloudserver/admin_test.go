@@ -579,15 +579,17 @@ func TestHeartbeatDesiredVersionPinnedAndCanary(t *testing.T) {
 		t.Fatalf("cab-1 after explicit canary verified got %v, want v0.7.0", hb["desired_version"])
 	}
 
-	// Dev server version returns empty desired_version.
-	hDev := newAdminTestHarness(t, func(cfg *Config) {
-		cfg.ServerVersion = "dev"
-	})
-	superDev := hDev.loginAs("super")
-	hDev.createArcade(superDev, `{"name":"Dev Arc","slug":"dev-arc"}`)
-	_, devTok := hDev.createCab(superDev, "dev-arc", `{"id":"cab-d","name":"Cab D"}`)
-	if _, hb := hDev.daemonHeartbeat(devTok, map[string]any{"daemon_version": "v0.6.0"}); hb["desired_version"] != "" {
-		t.Fatalf("dev server desired_version = %v, want empty", hb["desired_version"])
+	// Cabs must not try to update to a server version that is not a release, as after a deploy by hand.
+	for _, version := range []string{"dev", "v0.6.0-2-g51a12db"} {
+		hDev := newAdminTestHarness(t, func(cfg *Config) {
+			cfg.ServerVersion = version
+		})
+		superDev := hDev.loginAs("super")
+		hDev.createArcade(superDev, `{"name":"Dev Arc","slug":"dev-arc"}`)
+		_, devTok := hDev.createCab(superDev, "dev-arc", `{"id":"cab-d","name":"Cab D"}`)
+		if _, hb := hDev.daemonHeartbeat(devTok, map[string]any{"daemon_version": "v0.6.0"}); hb["desired_version"] != "" {
+			t.Fatalf("server %s: desired_version = %v, want empty", version, hb["desired_version"])
+		}
 	}
 }
 
@@ -1067,7 +1069,7 @@ func TestPlayerPermissions(t *testing.T) {
 		for _, cab := range []string{"cab-1", "cab-2"} {
 			for route, method := range map[string]string{
 				"/dvr/timeline": "GET", "/dvr/hls/playlist.m3u8": "GET", "/dvr/hls/files/g-init.mp4": "GET",
-				"/dvr/chunks/c1/sprite": "GET", "/dvr/split": "POST", "/clips": "POST",
+				"/dvr/chunks/c1/sprite": "GET", "/dvr/waveforms": "GET", "/dvr/split": "POST", "/clips": "POST",
 			} {
 				if code := do(player, method, "/cabs/"+cab+route, "{}"); (code != http.StatusForbidden) != allowed {
 					t.Fatalf("%s: %s %s%s = %d, allowed should be %v", step, method, cab, route, code, allowed)
@@ -1361,6 +1363,7 @@ func TestPlayTimelineAndLiveViewLevels(t *testing.T) {
 	}
 	for _, route := range []struct{ m, p, b string }{
 		{"GET", "/cabs/piu-1/dvr/timeline", ""},
+		{"GET", "/cabs/piu-1/dvr/waveforms", ""},
 		{"GET", "/cabs/piu-1/dvr/hls/playlist.m3u8", ""},
 		{"POST", "/cabs/piu-1/dvr/split", ""},
 		{"POST", "/cabs/piu-1/clips", fmt.Sprintf(`{"start_time":%q,"end_time":%q,"title":"No"}`, now.Add(-10*time.Minute).Format(time.RFC3339), now.Add(-9*time.Minute).Format(time.RFC3339))},
