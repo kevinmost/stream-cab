@@ -320,8 +320,8 @@ func TestPIUPhoenix2StageResultAndSongTracking(t *testing.T) {
 	frame := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
 	paintChart(frame, piuPhoenix2Regions.P1Chart, color.RGBA{200, 25, 25, 255}, "21") // red = Single
 	paintChart(frame, piuPhoenix2Regions.P2Chart, color.RGBA{25, 190, 45, 255}, "21") // green = Double
-	paintDigits(frame, piuPhoenix2Regions.P1Score, [4]float64{0, 0, 1, 1}, "665429")
-	paintDigits(frame, piuPhoenix2Regions.P2Score, [4]float64{0, 0, 1, 1}, "853216")
+	paintScore(frame, piuPhoenix2Regions.P1Score, "665429")
+	paintScore(frame, piuPhoenix2Regions.P2Score, "853216")
 
 	res, err := det.Detect(context.Background(), frame, mockOCR{texts: map[string]string{
 		"p1_banner":     "[S] ADVANCED LV.5",
@@ -371,7 +371,7 @@ func TestPIUPhoenix2StageResultAndSongTracking(t *testing.T) {
 	tr := NewAnnotationTracker(path)
 	t0 := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
 	tr.RecordFrame(t0, DetectionResult{Tags: []string{"SPARK#5258"}}) // Song Select
-	t1 := t0.Add(2*time.Minute + 30*time.Second)                       // Stage Result frame 1 (score missed)
+	t1 := t0.Add(2*time.Minute + 30*time.Second)                      // Stage Result frame 1 (score missed)
 	tr.RecordFrame(t1, DetectionResult{
 		Tags:          []string{"SPARK#5258"},
 		IsStageResult: true,

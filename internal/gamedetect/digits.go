@@ -2,6 +2,7 @@ package gamedetect
 
 import (
 	"image"
+	"image/draw"
 	"sort"
 	"strings"
 )
@@ -57,19 +58,78 @@ type glyph struct {
 	pixels []image.Point
 }
 
+// readPIUScore returns the score in a score box, or 0 until it has settled. The digits are
+// revealed one at a time and the millions place comes last: a gray 0, or a white 1 for a
+// perfect game.
+func readPIUScore(box image.Image) int {
+	digits := readPIUDigits(box)
+	score := parsePIUScore(digits)
+	if score == 0 || len(digits) == 7 || hasGrayZero(box) {
+		return score
+	}
+	return 0
+}
+
+// hasGrayZero reports whether there is a gray 0 to the left of the white digits in box.
+func hasGrayZero(box image.Image) bool {
+	glyphs, height := digitGlyphs(box, digitWhiteMin)
+	if len(glyphs) == 0 {
+		return false
+	}
+	// The slot stops just short of the first digit, whose soft edge is as bright as the 0.
+	b := box.Bounds()
+	right := b.Min.X + glyphs[0].bounds.Min.X - height/16 - 1
+	r := image.Rect(right-height*6/5, b.Min.Y, right, b.Max.Y).Intersect(b)
+	if r.Empty() {
+		return false
+	}
+	slot := image.NewRGBA(r)
+	draw.Draw(slot, r, box, r.Min, draw.Src)
+	// How bright the 0 and the background behind it are varies.
+	for _, inkMin := range []uint32{56, 48, 64, 40} {
+		if readDigits(slot, inkMin) == "0" {
+			return true
+		}
+	}
+	return false
+}
+
 // readPIUDigits returns the digits in img from left to right. It returns "" if any
 // digit-sized shape cannot be decoded, rather than returning a partial number.
 func readPIUDigits(img image.Image) string {
+	return readDigits(img, digitWhiteMin)
+}
+
+// readDigits is readPIUDigits for ink whose R, G and B are all at least inkMin.
+func readDigits(img image.Image, inkMin uint32) string {
+	glyphs, tallest := digitGlyphs(img, inkMin)
+	var out strings.Builder
+	for _, g := range glyphs {
+		if float64(g.bounds.Dy()) < 0.85*float64(tallest) {
+			return ""
+		}
+		d, ok := decodeGlyph(g)
+		if !ok {
+			return ""
+		}
+		out.WriteByte(d)
+	}
+	return out.String()
+}
+
+// digitGlyphs returns the digit-sized shapes in img from left to right, and the height of the
+// tallest.
+func digitGlyphs(img image.Image, inkMin uint32) ([]glyph, int) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
-		return ""
+		return nil, 0
 	}
 	ink := make([]bool, w*h)
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			r, g, bl, _ := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
-			ink[y*w+x] = min(r, g, bl)>>8 >= digitWhiteMin
+			ink[y*w+x] = min(r, g, bl)>>8 >= inkMin
 		}
 	}
 
@@ -105,18 +165,7 @@ func readPIUDigits(img image.Image) string {
 	}
 	sort.Slice(glyphs, func(i, j int) bool { return glyphs[i].bounds.Min.X < glyphs[j].bounds.Min.X })
 
-	var out strings.Builder
-	for _, g := range glyphs {
-		if float64(g.bounds.Dy()) < 0.85*float64(tallest) {
-			return ""
-		}
-		d, ok := decodeGlyph(g)
-		if !ok {
-			return ""
-		}
-		out.WriteByte(d)
-	}
-	return out.String()
+	return glyphs, tallest
 }
 
 func decodeGlyph(g glyph) (byte, bool) {

@@ -50,7 +50,12 @@ const (
 	// gameDetectInterval is how often the screen is checked, which sets song range precision.
 	gameDetectInterval = time.Second
 	// gameOCRInterval is how often player tags and results are read, which is much slower.
-	gameOCRInterval              = 3 * time.Second
+	gameOCRInterval = 3 * time.Second
+	// gameResultInterval is how often the screen is checked around Stage Result, which a
+	// player can leave soon after the scores settle.
+	gameResultInterval = 250 * time.Millisecond
+	// resultAwaitTimeout is how long after gameplay ends Stage Result is checked for that often.
+	resultAwaitTimeout           = 15 * time.Second
 	gameOCRTimeout               = 15 * time.Second
 	gameFrameWidth               = 1920
 	gameFrameHeight              = 1080
@@ -86,6 +91,12 @@ type gameSampleState struct {
 	selectedPlayers []gamedetect.DetectedSongPlayer
 	// selectedOnlyChart is set while the highlighted song has just one chart.
 	selectedOnlyChart string
+	// sampledAt is when the screen was last checked at the normal interval.
+	sampledAt time.Time
+	// stageGoneAt is when gameplay was last seen to end.
+	stageGoneAt time.Time
+	// result is what has been collected from the Stage Result that is showing.
+	result *resultFrames
 }
 
 type obsSourceCapturer interface {

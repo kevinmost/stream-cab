@@ -45,6 +45,9 @@ func (t *AnnotationTracker) logPlatesLocked(res DetectionResult) {
 	if t.Events == nil || res.Song == nil || len(t.songs) == 0 {
 		return
 	}
+	if start := t.songs[len(t.songs)-1].StartTime; !t.plateLoggedSong.Equal(start) {
+		t.plateLoggedSong, t.plateLogged = start, [3]string{}
+	}
 	for _, p := range res.Song.Players {
 		if p.Side < 1 || p.Side > 2 || (p.Score <= 0 && !p.HasPlate) {
 			continue

@@ -49,7 +49,7 @@ func TestGameDetectionLoopRecordsFailedSong(t *testing.T) {
 			show := func(file string, from, to int) {
 				cab.path = filepath.Join("..", "gamedetect", "testdata", file)
 				for s := from; s <= to; s++ {
-					d.sampleGameDetection(context.Background(), base.Add(time.Duration(s)*time.Second))
+					d.sampleGameDetection(context.Background(), base.Add(time.Duration(s)*time.Second), false)
 					d.gameReads.Wait()
 				}
 			}
@@ -94,7 +94,7 @@ func TestGameDetectionLoopWithDemoAndBasicMode(t *testing.T) {
 				cab.path = filepath.Join("..", "gamedetect", "testdata", "screens", screen+".jpg")
 				for range 60 {
 					now = now.Add(time.Second)
-					d.sampleGameDetection(context.Background(), now)
+					d.sampleGameDetection(context.Background(), now, false)
 					d.gameReads.Wait()
 				}
 			}
@@ -132,7 +132,7 @@ func TestGameDetectionSkipsOCRAndFullCaptureOnUnknownScreen(t *testing.T) {
 	for _, file := range []string{"screens/unknown_game_over.jpg", "screens/unknown_loading.jpg"} {
 		cab.path = filepath.Join("..", "gamedetect", "testdata", file)
 		for s := range 15 {
-			d.sampleGameDetection(context.Background(), base.Add(time.Duration(s)*time.Second))
+			d.sampleGameDetection(context.Background(), base.Add(time.Duration(s)*time.Second), false)
 			d.gameReads.Wait()
 			if cab.width != gamedetect.ScreenCaptureWidth || cab.height != gamedetect.ScreenCaptureHeight {
 				t.Fatalf("%s tick %d captured %dx%d, want %dx%d", file, s, cab.width, cab.height, gamedetect.ScreenCaptureWidth, gamedetect.ScreenCaptureHeight)

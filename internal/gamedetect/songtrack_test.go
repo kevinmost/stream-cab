@@ -246,24 +246,27 @@ func TestStageTrackingPassAndFailFromPlates(t *testing.T) {
 	tr := NewAnnotationTracker("")
 	feed(tr, 0, 30, ScreenStage)
 	feed(tr, 34, 50, ScreenResult)
-	results := func(sec, score int, p1Plate bool) {
+	results := func(sec, score int, p1Plate bool, noPlateFor time.Duration) {
 		p1 := DetectedSongPlayer{Side: 1, Chart: "S21", Score: score, HasPlate: p1Plate}
 		if p1Plate {
 			p1.Plate = "ROUGH"
 		}
+		if !p1Plate {
+			p1.NoPlateFor = noPlateFor
+		}
 		tr.RecordFrame(at(sec), DetectionResult{IsStageResult: true, Song: &DetectedSongResult{
 			Title:   "Song",
-			Players: []DetectedSongPlayer{p1, {Side: 2, Chart: "S18", Score: score}},
+			Players: []DetectedSongPlayer{p1, {Side: 2, Chart: "S18", Score: score, NoPlateFor: noPlateFor}},
 		}})
 	}
-	results(34, 0, false)      // Scores have not appeared yet.
-	results(37, 900000, false) // The plate has not appeared yet.
+	results(34, 0, false, 0)                // Scores have not appeared yet.
+	results(37, 900000, false, time.Second) // The plate has not appeared yet.
 	for _, p := range wantSongs(t, tr, 1)[0].Players {
 		if p.Result != "" {
 			t.Fatalf("decided too early: %+v", p)
 		}
 	}
-	results(40, 900000, true)
+	results(40, 900000, true, noPlateWait)
 	p := wantSongs(t, tr, 1)[0].Players
 	if got := wantSongs(t, tr, 1)[0].ResultAt; !got.Equal(at(40)) {
 		t.Fatalf("ResultAt = %v, want when the plate appeared (%v)", got, at(40))

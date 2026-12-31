@@ -265,6 +265,7 @@ func (det piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, oc
 		for i, plateSpec := range plateSpecs {
 			res.Plates[i] = newPlateReading(plateMatch[i], hasPlate[i], stageTexts[plateSpec.Key])
 		}
+		scores := make(map[string]int, 2)
 		readSide := func(isRival bool, chartSpec, scoreSpec RegionSpec) {
 			if isRival && !includeDebug {
 				return
@@ -272,7 +273,11 @@ func (det piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, oc
 			rawCrops[chartSpec.Key] = cropNormalized(frame, chartSpec)
 			rawCrops[scoreSpec.Key] = cropNormalized(frame, scoreSpec)
 			stageTexts[chartSpec.Key] = readPIUChart(rawCrops[chartSpec.Key])
-			stageTexts[scoreSpec.Key] = readPIUDigits(rawCrops[scoreSpec.Key])
+			scores[scoreSpec.Key] = readPIUScore(rawCrops[scoreSpec.Key])
+			stageTexts[scoreSpec.Key] = ""
+			if scores[scoreSpec.Key] > 0 {
+				stageTexts[scoreSpec.Key] = strconv.Itoa(scores[scoreSpec.Key])
+			}
 			stageDebugSpecs = append(stageDebugSpecs, chartSpec, scoreSpec)
 		}
 		readSide(p1Rival, piuPhoenix2Regions.P1Chart, piuPhoenix2Regions.P1Score)
@@ -285,7 +290,7 @@ func (det piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, oc
 				return
 			}
 			chart := stageTexts[chartSpec.Key]
-			score := parsePIUScore(stageTexts[scoreSpec.Key])
+			score := scores[scoreSpec.Key]
 			if rawTag != "" || (chart != "" && score > 0) {
 				songPlayers = append(songPlayers, DetectedSongPlayer{
 					RawTag: rawTag,
@@ -468,6 +473,17 @@ func CleanSongTitle(raw string) string {
 		title = string(runes[:120])
 	}
 	return title
+}
+
+func (piuPhoenix2Detector) ReadResult(frame image.Image) [2]ResultSide {
+	var sides [2]ResultSide
+	for i, spec := range []RegionSpec{piuPhoenix2Regions.P1Score, piuPhoenix2Regions.P2Score} {
+		sides[i] = ResultSide{
+			Score:    readPIUScore(cropNormalized(frame, spec)),
+			HasPlate: plateTemplates[i].matchContrast(frame, plateContrastMin) >= screenMatchMin,
+		}
+	}
+	return sides
 }
 
 // parsePIUScore validates the digits read from a score box.

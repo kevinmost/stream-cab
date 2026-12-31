@@ -64,10 +64,9 @@ type AnnotationTracker struct {
 	basicStageAt    time.Time
 	selection       *DetectedSongResult
 	selectionAt     time.Time
-	// noPlateSince is when each side's final score was first seen without a plate, for the
-	// song starting at noPlateSong.
-	noPlateSince [3]time.Time
-	noPlateSong  time.Time
+	// plateLogged is each side's last logged plate state, for the song starting at
+	// plateLoggedSong.
+	plateLoggedSong time.Time
 	// plateLogged is what the log already says about each side's plate in that song.
 	plateLogged [3]string
 }
@@ -161,7 +160,7 @@ func (t *AnnotationTracker) RecordFrame(now time.Time, res DetectionResult) bool
 	hasAnyTag := hasSideTags || len(res.Tags) > 0
 	if res.IsStageResult {
 		if t.recordOutcomeLocked(now, cloudstore.SongOutcomeFinished, res.Song) {
-			t.markPlayersWithoutPlateLocked(now, res.Song)
+			t.markPlayersWithoutPlateLocked(res.Song)
 			t.logPlatesLocked(res)
 			changed = true
 		}

@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // GamePIUPhoenix2 is the canonical game profile ID for Pump It Up Phoenix 2.
@@ -60,6 +61,16 @@ type DetectedSongPlayer struct {
 	// appears shortly after the score. Plate is its name, or "" if unreadable.
 	HasPlate bool   `json:"has_plate,omitempty"`
 	Plate    string `json:"plate,omitempty"`
+	// NoPlateFor is how long the final score has been showing without a plate.
+	NoPlateFor time.Duration `json:"-"`
+}
+
+// ResultSide is what one side of a Stage Result frame shows, as far as it can be told
+// without OCR.
+type ResultSide struct {
+	// Score is 0 until the final score is showing.
+	Score    int
+	HasPlate bool
 }
 
 // PlateReading is how well one side's plate could be read, for the diagnostic log.
@@ -156,6 +167,9 @@ type Detector interface {
 	// ReadPlayResult reads the charts P1 and P2 played, oldest first, from a full size
 	// ScreenPlayResult frame. A side is empty if it did not play or cannot be fully read.
 	ReadPlayResult(frame image.Image) [2][]string
+	// ReadResult reads a full size ScreenResult frame, cheaply enough to call several times
+	// a second.
+	ReadResult(frame image.Image) [2]ResultSide
 	// Detect reads player tags and Stage Result details with OCR.
 	Detect(ctx context.Context, frame image.Image, ocr OCREngine, includeDebug bool) (DetectionResult, error)
 }
