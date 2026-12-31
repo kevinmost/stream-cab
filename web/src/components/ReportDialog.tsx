@@ -5,6 +5,7 @@ import { formatRecordedAt } from "../lib/hub";
 import { fromWallTime, toWallTime } from "../lib/wallTime";
 import type { CabView, ClipItem, CreateReportResponse, ReportProblem } from "../types";
 import { CopyButton, Field, inputClass, Notice, plainButton, primaryButton } from "./admin/ui";
+import { ScoreText } from "./ScoreText";
 
 const NOTE_MAX = 500;
 /** Reports can only be about times that logs still cover. */
@@ -159,7 +160,7 @@ export function ReportDialog({
             </h2>
             {clip ? (
               <p className="text-xs break-words text-muted">
-                {[clip.title || "Untitled clip", recordedAt].filter(Boolean).join(" · ")}
+                <ScoreText>{[clip.title || "Untitled clip", recordedAt].filter(Boolean).join(" · ")}</ScoreText>
               </p>
             ) : null}
           </div>

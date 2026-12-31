@@ -27,6 +27,13 @@
   --color-warn-ink: #f0cb85;
   --color-danger: #ec5b60;
   --color-danger-ink: #f4a3a5;
+  /* The game's colors for charts and letter grades. */
+  --color-singles: #f87171;
+  --color-doubles: #60a5fa;
+  --color-grade-bronze: #d08a55;
+  --color-grade-silver: #b8c4d6;
+  --color-grade-gold: #f2c14e;
+  --color-grade-blue: #5cc8ff;
   --shadow-float: 0 12px 32px rgb(0 0 0 / 0.55);
   --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
