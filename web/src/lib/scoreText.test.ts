@@ -7,14 +7,33 @@ const toned = (text: string) =>
     .map((part) => [part.text, part.tone]);
 
 describe("splitScoreText", () => {
-  it("colors charts by singles or doubles", () => {
-    expect(toned("Gargoyle S21 / D24")).toEqual([
+  it("colors charts by singles, doubles, or co-op", () => {
+    expect(toned("Gargoyle S21 / D24 / CO-OP")).toEqual([
       ["S21", "singles"],
       ["D24", "doubles"],
+      ["CO-OP", "coop"],
     ]);
   });
 
-  it("colors a score with its grade, but not its plate", () => {
+  it("colors a plate, short or in full", () => {
+    for (const [name, tone] of [
+      ["ROUGH", "bronze"],
+      ["FAIR", "bronze"],
+      ["TALENTED", "silver"],
+      ["MARVELOUS", "silver"],
+      ["SUPERB", "gold"],
+      ["EXTREME", "gold"],
+      ["ULTIMATE", "blue"],
+      ["PERFECT", "blue"],
+    ]) {
+      expect(toned(`${name[0]}G · ${name} GAME`)).toEqual([
+        [`${name[0]}G`, tone],
+        [`${name} GAME`, tone],
+      ]);
+    }
+  });
+
+  it("colors a score with its grade", () => {
     for (const [text, tone] of [
       ["450k F", "bronze"],
       ["946k AA+", "bronze"],
@@ -26,12 +45,19 @@ describe("splitScoreText", () => {
       ["999,500 SSS+", "blue"],
       ["PG", "blue"],
     ]) {
-      expect(toned(`${text} RG`)).toEqual([[text, tone]]);
+      expect(toned(text)).toEqual([[text, tone]]);
     }
   });
 
+  it("colors a score and its plate separately", () => {
+    expect(toned("953k AAA FG")).toEqual([
+      ["953k AAA", "silver"],
+      ["FG", "bronze"],
+    ]);
+  });
+
   it("keeps all of the text, and leaves look-alikes plain", () => {
-    const text = "DUEL 2006 A Song CO-OP S2nd Failed";
+    const text = "DUEL 2006 A Song S2nd Failed";
     expect(splitScoreText(text)).toEqual([{ text }]);
   });
 });

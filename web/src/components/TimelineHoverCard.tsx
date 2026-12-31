@@ -42,7 +42,7 @@ export function TimelineHoverCard({
   const tone = picked ? "border-ink bg-ink text-bg" : "border-border-strong bg-elevated text-ink";
   // A picked card is light, so the game's colors need darker shades.
   const darkerColors = picked
-    ? "[--color-singles:#b91c1c] [--color-doubles:#1d4ed8] [--color-grade-bronze:#8a4b1f] [--color-grade-silver:#475569] [--color-grade-gold:#855300] [--color-grade-blue:#0369a1]"
+    ? "[--color-singles:#b91c1c] [--color-doubles:#166534] [--color-coop:#716300] [--color-grade-bronze:#8a4b1f] [--color-grade-silver:#475569] [--color-grade-gold:#855300] [--color-grade-blue:#0369a1]"
     : "";
   const quiet = picked ? "" : "text-muted";
 

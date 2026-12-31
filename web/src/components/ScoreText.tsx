@@ -3,6 +3,7 @@ import { splitScoreText, type ScoreTone } from "../lib/scoreText";
 const TONE_CLASS: Record<ScoreTone, string> = {
   singles: "text-singles",
   doubles: "text-doubles",
+  coop: "text-coop",
   bronze: "text-grade-bronze",
   silver: "text-grade-silver",
   gold: "text-grade-gold",
