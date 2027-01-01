@@ -295,6 +295,9 @@ func normalizeSongPlayers(in []DetectedSongPlayer) []cloudstore.DVRSongPlayer {
 			Score:  score,
 			Result: result,
 			Plate:  p.Plate,
+
+			Upscore:     p.Upscore,
+			PumbilityUp: p.PumbilityUp,
 		})
 	}
 	sort.Slice(players, func(i, j int) bool {
@@ -334,6 +337,11 @@ func mergeSongPlayers(dst *cloudstore.DVRSongAnnotation, incoming []cloudstore.D
 		}
 		if in.Plate != "" && cur.Plate != in.Plate {
 			cur.Plate = in.Plate
+			changed = true
+		}
+		if (in.Upscore && !cur.Upscore) || (in.PumbilityUp && !cur.PumbilityUp) {
+			cur.Upscore = cur.Upscore || in.Upscore
+			cur.PumbilityUp = cur.PumbilityUp || in.PumbilityUp
 			changed = true
 		}
 		// The score ticks up to its final value.

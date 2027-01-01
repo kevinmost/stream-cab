@@ -77,6 +77,10 @@ var (
 )
 
 func mustTemplate(name string, gridW, gridH int, search image.Rectangle) screenTemplate {
+	return newTemplate(mustTemplateImage(name), gridW, gridH, search)
+}
+
+func mustTemplateImage(name string) image.Image {
 	raw, err := templateFS.ReadFile("templates/" + name + ".png")
 	if err != nil {
 		panic(err)
@@ -85,7 +89,7 @@ func mustTemplate(name string, gridW, gridH int, search image.Rectangle) screenT
 	if err != nil {
 		panic(err)
 	}
-	return newTemplate(img, gridW, gridH, search)
+	return img
 }
 
 func newTemplate(img image.Image, gridW, gridH int, search image.Rectangle) screenTemplate {

@@ -63,6 +63,11 @@ type DetectedSongPlayer struct {
 	Plate    string `json:"plate,omitempty"`
 	// NoPlateFor is how long the final score has been showing without a plate.
 	NoPlateFor time.Duration `json:"-"`
+	// Upscore is set if the screen says how much the score beat the player's old best by.
+	Upscore bool `json:"upscore,omitempty"`
+	// PumbilityUp is set if the player's Pumbility went up while the results were showing. It
+	// takes more than one frame to tell.
+	PumbilityUp bool `json:"-"`
 }
 
 // ResultSide is what one side of a Stage Result frame shows, as far as it can be told
@@ -71,6 +76,10 @@ type ResultSide struct {
 	// Score is 0 until the final score is showing.
 	Score    int
 	HasPlate bool
+	// ScoreGain is how much the score beat the old best by, or 0 if the screen does not say so.
+	ScoreGain int
+	// Pumbility is the player's rating in hundredths, or -1 if it could not be read.
+	Pumbility int
 }
 
 // PlateReading is how well one side's plate could be read, for the diagnostic log.

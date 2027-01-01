@@ -183,6 +183,8 @@ CREATE TABLE IF NOT EXISTS clips (
 	error_message TEXT NOT NULL DEFAULT '',
 	auto_saved INTEGER NOT NULL DEFAULT 0,
 	result TEXT NOT NULL DEFAULT '',
+	upscore INTEGER NOT NULL DEFAULT 0,
+	pumbility_up INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
 	expires_at INTEGER NOT NULL DEFAULT 0
@@ -273,6 +275,8 @@ CREATE INDEX IF NOT EXISTS idx_commands_cab_status ON commands(cab_id, status, c
 		`ALTER TABLE cab_timelines ADD COLUMN songs_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE clips ADD COLUMN auto_saved INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE clips ADD COLUMN result TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE clips ADD COLUMN upscore INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE clips ADD COLUMN pumbility_up INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE commands ADD COLUMN result_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE jobs ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`,
@@ -1800,7 +1804,7 @@ FROM cab_timelines WHERE cab_id = ?`, cabID).Scan(&tl.CabID, &tl.ArcadeSlug, &ch
 
 const clipSelectCols = `id, arcade_slug, cab_id, cab_name, user_sub, title,
 	start_time, end_time, duration_sec, size_bytes, bytes_uploaded,
-	status, status_detail, error_message, auto_saved, result, created_at, updated_at, expires_at`
+	status, status_detail, error_message, auto_saved, result, upscore, pumbility_up, created_at, updated_at, expires_at`
 
 func (s *SQLiteStore) CreateClip(ctx context.Context, c Clip) error {
 	return insertClip(ctx, s.db, c)
@@ -1821,10 +1825,11 @@ func insertClip(ctx context.Context, db interface {
 	}
 	_, err := db.ExecContext(ctx, `
 INSERT INTO clips (`+clipSelectCols+`)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.ArcadeSlug, c.CabID, c.CabName, c.UserSub, c.Title,
 		unixNanoOrZero(c.StartTime), unixNanoOrZero(c.EndTime), c.DurationSec, c.SizeBytes, c.BytesUploaded,
 		string(statusVal), c.StatusDetail, c.ErrorMessage, boolToInt(c.AutoSaved), c.Result,
+		boolToInt(c.Upscore), boolToInt(c.PumbilityUp),
 		unixNanoOrZero(created), unixNanoOrZero(now), unixNanoOrZero(c.ExpiresAt))
 	return err
 }
@@ -1834,11 +1839,11 @@ func (s *SQLiteStore) UpdateClip(ctx context.Context, c Clip) error {
 UPDATE clips SET
 	arcade_slug=?, cab_name=?, title=?, start_time=?, end_time=?, duration_sec=?,
 	size_bytes=?, bytes_uploaded=?, status=?, status_detail=?,
-	error_message=?, auto_saved=?, result=?, updated_at=?, expires_at=?
+	error_message=?, auto_saved=?, result=?, upscore=?, pumbility_up=?, updated_at=?, expires_at=?
 WHERE id=?`,
 		c.ArcadeSlug, c.CabName, c.Title, unixNanoOrZero(c.StartTime), unixNanoOrZero(c.EndTime), c.DurationSec,
 		c.SizeBytes, c.BytesUploaded, string(c.Status), c.StatusDetail,
-		c.ErrorMessage, boolToInt(c.AutoSaved), c.Result, unixNanoOrZero(time.Now().UTC()), unixNanoOrZero(c.ExpiresAt), c.ID)
+		c.ErrorMessage, boolToInt(c.AutoSaved), c.Result, boolToInt(c.Upscore), boolToInt(c.PumbilityUp), unixNanoOrZero(time.Now().UTC()), unixNanoOrZero(c.ExpiresAt), c.ID)
 	if err != nil {
 		return err
 	}
@@ -2306,13 +2311,13 @@ func scanSQLiteClip(sc rowScanner) (Clip, error) {
 	var (
 		c                                     Clip
 		status                                string
-		autoSaved                             int
+		autoSaved, upscore, pumbilityUp       int
 		start, end, created, updated, expires int64
 	)
 	err := sc.Scan(
 		&c.ID, &c.ArcadeSlug, &c.CabID, &c.CabName, &c.UserSub, &c.Title,
 		&start, &end, &c.DurationSec, &c.SizeBytes, &c.BytesUploaded,
-		&status, &c.StatusDetail, &c.ErrorMessage, &autoSaved, &c.Result, &created, &updated, &expires,
+		&status, &c.StatusDetail, &c.ErrorMessage, &autoSaved, &c.Result, &upscore, &pumbilityUp, &created, &updated, &expires,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Clip{}, ErrNotFound
@@ -2321,7 +2326,7 @@ func scanSQLiteClip(sc rowScanner) (Clip, error) {
 		return Clip{}, err
 	}
 	c.Status = ClipStatus(status)
-	c.AutoSaved = autoSaved != 0
+	c.AutoSaved, c.Upscore, c.PumbilityUp = autoSaved != 0, upscore != 0, pumbilityUp != 0
 	c.StartTime = fromUnixNano(start)
 	c.EndTime = fromUnixNano(end)
 	c.CreatedAt = fromUnixNano(created)

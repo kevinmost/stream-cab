@@ -109,7 +109,10 @@ function PrivacyPage() {
           <p>
             While a cabinet is recording, its capture PC reads on-screen game tags, song titles,
             charts, and scores (including for players who have not signed up for Stream Cab) to
-            annotate the rolling DVR timeline. Arcade admins control what each approved player sees
+            annotate the rolling DVR timeline. It also reads the Pumbility rating and the points
+            gained on an old best score, but keeps only whether a song was a new best and whether
+            the rating went up. That is shown on automatically saved clips, to the player who owns
+            them. Arcade admins control what each approved player sees
             using a 4-tier Live View permission: <strong className="font-semibold text-ink">None</strong>{" "}
             (hidden), <strong className="font-semibold text-ink">Anonymized</strong> (default: P1/P2
             occupancy blocks over the last 6 hours with no names, tags, or video),{" "}
@@ -252,8 +255,8 @@ function PrivacyPage() {
             <li>
               <strong className="font-semibold text-ink">Diagnostic logs</strong> say what the
               server and the cabs did: which arcade and cab, when a song was played, its title and
-              chart, whether the P1 or P2 side could be read, whether a pass was found there, and
-              whether a clip was saved or why not. They never contain your display name, game tag,
+              chart, whether the P1 or P2 side could be read, whether a pass, a new best, or a
+              higher rating was found there, and whether a clip was saved or why not. They never contain your display name, game tag,
               Google account identifier, IP address, scores, clip titles, video, or audio. The
               server can record that two events were about the same player by using a scrambled code
               that is different at each arcade. Only the server has the key to that code.

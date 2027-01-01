@@ -967,6 +967,33 @@ func TestAutoSaveKeepsTheResult(t *testing.T) {
 	}
 }
 
+func TestAutoSaveKeepsUpscoreAndPumbility(t *testing.T) {
+	env := newAutoSaveTestEnv(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	env.approvePlayer(t, "sub-alice", "Alice", "ALICE#1111", true, now.Add(-time.Hour))
+	env.approvePlayer(t, "sub-bob", "Bob", "BOB#2222", true, now.Add(-time.Hour))
+	env.postTimeline(t,
+		[]cloudstore.DVRChunkMeta{{ID: "c1", Filename: "c1.mkv", StartTime: now.Add(-30 * time.Minute), EndTime: now}},
+		nil,
+		[]cloudstore.DVRSongAnnotation{{
+			StartTime: now.Add(-10 * time.Minute), EndTime: now.Add(-8 * time.Minute), Title: "Versus", Outcome: cloudstore.SongOutcomeFinished,
+			Players: []cloudstore.DVRSongPlayer{
+				{RawTag: "ALICE#1111", Side: 1, Chart: "D22", Score: 971_000, Result: cloudstore.PlayerPassed, Upscore: true},
+				{RawTag: "BOB#2222", Side: 2, Chart: "S21", Score: 981_000, Result: cloudstore.PlayerPassed, PumbilityUp: true},
+			},
+		}},
+	)
+	for sub, upscore := range map[string]bool{"sub-alice": true, "sub-bob": false} {
+		clips, err := env.store.ListClipsByUserAndArcade(context.Background(), sub, env.arcade.Slug, 10)
+		if err != nil || len(clips) != 1 {
+			t.Fatalf("%s: clips = %+v, err = %v", sub, clips, err)
+		}
+		if c := clips[0]; c.Upscore != upscore || c.PumbilityUp == upscore {
+			t.Errorf("%s: upscore = %v, Pumbility up = %v", sub, c.Upscore, c.PumbilityUp)
+		}
+	}
+}
+
 func TestFormatAutoSaveClipTitle(t *testing.T) {
 	nova := cloudstore.DVRSongPlayer{RawTag: "NOVA#7410", Chart: "S21", Score: 946612, Plate: "ROUGH"}
 	bob := cloudstore.DVRSongPlayer{RawTag: "BOB#2222", Chart: "S21", Score: 333792}

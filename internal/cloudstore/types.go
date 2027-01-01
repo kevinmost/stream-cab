@@ -328,6 +328,10 @@ type DVRSongPlayer struct {
 	Result string `json:"result,omitempty" firestore:"result,omitempty"`
 	// Plate is the award a passing player got, such as "ROUGH", or "" if unknown.
 	Plate string `json:"plate,omitempty" firestore:"plate,omitempty"`
+	// Upscore is set if the score beat the player's old best on the chart, or was their first one.
+	Upscore bool `json:"upscore,omitempty" firestore:"upscore,omitempty"`
+	// PumbilityUp is set if the player's Pumbility, their rating in the game, went up.
+	PumbilityUp bool `json:"pumbility_up,omitempty" firestore:"pumbility_up,omitempty"`
 }
 
 // DVRSongPlayer results.
@@ -443,10 +447,13 @@ type Clip struct {
 	AutoSaved     bool       `json:"auto_saved,omitempty" firestore:"auto_saved,omitempty"`
 	// Result is PlayerPassed, PlayerFailed, or PlayerUnknown for a clip of a song. It is "" for
 	// other clips, and for clips from before it was saved.
-	Result    string    `json:"result,omitempty" firestore:"result,omitempty"`
-	CreatedAt time.Time `json:"created_at" firestore:"created_at"`
-	UpdatedAt time.Time `json:"updated_at" firestore:"updated_at"`
-	ExpiresAt time.Time `json:"expires_at" firestore:"expires_at"`
+	Result string `json:"result,omitempty" firestore:"result,omitempty"`
+	// Upscore and PumbilityUp are those of the DVRSongPlayer, for an auto-saved clip.
+	Upscore     bool      `json:"upscore,omitempty" firestore:"upscore,omitempty"`
+	PumbilityUp bool      `json:"pumbility_up,omitempty" firestore:"pumbility_up,omitempty"`
+	CreatedAt   time.Time `json:"created_at" firestore:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at" firestore:"updated_at"`
+	ExpiresAt   time.Time `json:"expires_at" firestore:"expires_at"`
 }
 
 // JobRetention is how long finished or failed YouTube upload jobs are kept before automatic pruning.

@@ -345,6 +345,9 @@ func (s *Server) handleDaemonUploadDVRTimeline(w http.ResponseWriter, r *http.Re
 					Score:  score,
 					Result: result,
 					Plate:  plate,
+
+					Upscore:     sp.Upscore,
+					PumbilityUp: sp.PumbilityUp,
 				})
 			}
 			outcome := sng.Outcome

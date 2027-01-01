@@ -346,6 +346,10 @@ export interface ClipItem {
   auto_saved?: boolean;
   /** How the song ended for the player. Absent for clips that are not of a song, and for older clips. */
   result?: ClipResult;
+  /** An auto-saved clip whose score beat the player's old best, or was their first on the chart. */
+  upscore?: boolean;
+  /** An auto-saved clip of a song that raised the player's Pumbility. */
+  pumbility_up?: boolean;
   video_url?: string;
   download_url?: string;
   thumbnail_url?: string;

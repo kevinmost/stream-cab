@@ -163,15 +163,15 @@ func TestIsDoubles(t *testing.T) {
 func TestPlatesOnRealResults(t *testing.T) {
 	for file, want := range map[string][]DetectedSongPlayer{
 		"results_pass_fail.jpg": {
-			{Side: 1, Chart: "S21", Score: 946612, HasPlate: true, Plate: "ROUGH"},
+			{Side: 1, Chart: "S21", Score: 946612, HasPlate: true, Plate: "ROUGH", Upscore: true},
 			{Side: 2, Chart: "S21", Score: 333792},
 		},
 		"results_pass_pass.jpg": {
-			{Side: 1, Chart: "S16", Score: 991026, HasPlate: true, Plate: "EXTREME"},
-			{Side: 2, Chart: "S16", Score: 950486, HasPlate: true, Plate: "TALENTED"},
+			{Side: 1, Chart: "S16", Score: 991026, HasPlate: true, Plate: "EXTREME", Upscore: true},
+			{Side: 2, Chart: "S16", Score: 950486, HasPlate: true, Plate: "TALENTED", Upscore: true},
 		},
-		"results_doubles.jpg": {{RawTag: "BOB#2222", Side: 2, Chart: "D24", Score: 921561, HasPlate: true, Plate: "ROUGH"}},
-		"results_coop.jpg":    {{RawTag: "ALICE#1111", Side: 1, Chart: "CO-OP", Score: 964552, HasPlate: true, Plate: "FAIR"}},
+		"results_doubles.jpg": {{RawTag: "BOB#2222", Side: 2, Chart: "D24", Score: 921561, HasPlate: true, Plate: "ROUGH", Upscore: true}},
+		"results_coop.jpg":    {{RawTag: "ALICE#1111", Side: 1, Chart: "CO-OP", Score: 964552, HasPlate: true, Plate: "FAIR", Upscore: true}},
 	} {
 		texts := map[string]string{}
 		for _, p := range want {

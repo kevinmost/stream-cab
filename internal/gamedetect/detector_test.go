@@ -60,9 +60,9 @@ func TestPIUPhoenix2DetectAndRivalFiltering(t *testing.T) {
 	if !slices.Equal(res.IgnoredRivals, []string{"COMET#2864"}) {
 		t.Fatalf("IgnoredRivals = %v, want [COMET#2864]", res.IgnoredRivals)
 	}
-	// 5 header/marker regions plus title, and chart, level and score for both sides.
-	if len(res.Regions) != 12 || !strings.HasPrefix(res.FrameDataURL, "data:image/jpeg;base64,") {
-		t.Fatalf("expected 12 debug regions and a JPEG frame, got %d regions", len(res.Regions))
+	// 5 header/marker regions plus title, and chart, score, upscore, Pumbility and plate for both sides.
+	if len(res.Regions) != 16 || !strings.HasPrefix(res.FrameDataURL, "data:image/jpeg;base64,") {
+		t.Fatalf("expected 16 debug regions and a JPEG frame, got %d regions", len(res.Regions))
 	}
 
 	// Case 2: 2P active -> both tags returned sorted.

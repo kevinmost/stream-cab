@@ -128,6 +128,7 @@ const (
 	SongUpdated     = "song_updated"
 	ResultRead      = "result_read"
 	PlateChecked    = "plate_checked"
+	GainsChecked    = "gains_checked"
 	ClipClaimed     = "clip_claimed"
 	ClipSource      = "clip_source"
 	ClipSlice       = "clip_slice"
@@ -196,6 +197,8 @@ var kinds = map[string]kindSpec{
 	// PlateChecked says whether the plate that makes a song a pass was found next to a player's score.
 	// It is logged again if that changes while the results are showing.
 	PlateChecked: {area: AreaSongs, cab: true, fields: []string{"side", "chart", "song_start", "plate", "plate_match"}},
+	// GainsChecked says whether a side's results showed a new best score and a Pumbility that went up.
+	GainsChecked: {area: AreaSongs, cab: true, fields: []string{"side", "upscore", "pumbility"}},
 
 	ClipClaimed: {area: AreaClips, cab: true, fields: append([]string{"want_sec", "waited_ms"}, clipFields...)},
 	ClipSource: {area: AreaClips, cab: true, fields: []string{
@@ -280,7 +283,7 @@ var fieldSpecs = map[string]validator{
 
 	"on": boolean, "ok": boolean, "retry": boolean, "by_cab": boolean, "panic": boolean,
 	"titled": boolean, "tagged": boolean, "start_guessed": boolean,
-	"p1_tagged": boolean, "p1_scored": boolean, "p2_tagged": boolean, "p2_scored": boolean,
+	"p1_tagged": boolean, "p1_scored": boolean, "p2_tagged": boolean, "p2_scored": boolean, "upscore": boolean,
 	"low_space": boolean, "auto_save_paused": boolean, "restart_required": boolean, "ffmpeg_ok": boolean,
 	"update_pending": boolean, "obs_connected": boolean, "recording_on": boolean,
 	"split_supported": boolean, "has_recording_error": boolean, "detection_on": boolean, "auto_save_on": boolean,
@@ -300,13 +303,15 @@ var fieldSpecs = map[string]validator{
 	"plate": oneOf("read", "misread", "blank", "not_seen"),
 	// How much that spot looks like a plate, from 0 to 100. From 75 it counts as one.
 	"plate_match": number(0, 100),
-	"method":      oneOf("recording", "live_view", "none"),
-	"state":       oneOf("not_installed", "not_running", "websocket_disabled", "auth_failed", "connected", "other"),
-	"status":      oneOf("pending", "queued", "extracting", "uploading", "ready", "running", "done", "failed"),
-	"command":     oneOf("split_now", "test_detection", "restart", "configure_obs", "launch_obs", "restart_obs", "install_ffmpeg", "send_logs"),
-	"setting":     oneOf("live_retention", "split_length", "keep_recording", "low_bandwidth", "detection", "log_upload", "log_levels", "logging"),
-	"problem":     oneOf(ReportProblems...),
-	"reason":      oneOf(reasons...),
+	// What the rating did, not what it is.
+	"pumbility": oneOf("up", "same", "not_read"),
+	"method":    oneOf("recording", "live_view", "none"),
+	"state":     oneOf("not_installed", "not_running", "websocket_disabled", "auth_failed", "connected", "other"),
+	"status":    oneOf("pending", "queued", "extracting", "uploading", "ready", "running", "done", "failed"),
+	"command":   oneOf("split_now", "test_detection", "restart", "configure_obs", "launch_obs", "restart_obs", "install_ffmpeg", "send_logs"),
+	"setting":   oneOf("live_retention", "split_length", "keep_recording", "low_bandwidth", "detection", "log_upload", "log_levels", "logging"),
+	"problem":   oneOf(ReportProblems...),
+	"reason":    oneOf(reasons...),
 }
 
 var screens = []string{"none", "song_select", "stage", "demo", "fail", "result", "play_result", "basic_select", "basic_result"}

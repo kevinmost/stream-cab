@@ -85,6 +85,10 @@ export function ClipRow({
 
   const title = clip.title || "Untitled clip";
   const played = clip.auto_saved ? splitSongClipTitle(title, gameTags) : null;
+  const gains: string[] = [];
+  if (clip.auto_saved && clip.upscore) gains.push("Upscore");
+  if (clip.auto_saved && clip.pumbility_up) gains.push("Pumbility gain");
+  const fullTitle = [title, ...gains].join(", ");
   const isReady = clip.status === "ready";
   const isFailed = clip.status === "failed";
   const isPending = !isReady && !isFailed;
@@ -150,18 +154,28 @@ export function ClipRow({
               <span className="truncate"><ScoreText>{played.score}</ScoreText></span>
             </span>
           ) : null}
-          <span className="mt-0.5 block truncate text-xs tabular-nums text-subtle">
-            {[
-              isPending
-                ? pendingLabel(clip)
-                : playedMs
-                  ? formatClockTime(playedMs, timezone, false)
-                  : "",
-              showCabName ? clip.cab_name : "",
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-            {expiresSoon ? <span className="text-warn-ink"> · {expiresLabel}</span> : null}
+          <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="block max-w-full truncate text-xs tabular-nums text-subtle">
+              {[
+                isPending
+                  ? pendingLabel(clip)
+                  : playedMs
+                    ? formatClockTime(playedMs, timezone, false)
+                    : "",
+                showCabName ? clip.cab_name : "",
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+              {expiresSoon ? <span className="text-warn-ink"> · {expiresLabel}</span> : null}
+            </span>
+            {gains.map((gain) => (
+              <span
+                key={gain}
+                className="rounded-xs bg-grade-gold/15 px-1.5 py-0.5 text-xs leading-none font-medium whitespace-nowrap text-grade-gold"
+              >
+                {gain}
+              </span>
+            ))}
           </span>
         </span>
         <span className="hidden text-sm font-medium tabular-nums text-muted sm:block">
@@ -200,7 +214,7 @@ export function ClipRow({
             disabled={!canPlay}
             aria-expanded={isOpen}
             aria-label={
-              canPlay ? `${isOpen ? "Close" : "Play"} ${title}` : `${title} (cab offline)`
+              canPlay ? `${isOpen ? "Close" : "Play"} ${fullTitle}` : `${fullTitle} (cab offline)`
             }
             onClick={() => onToggle(clip.id)}
             className={`${summaryClass} disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-accent`}

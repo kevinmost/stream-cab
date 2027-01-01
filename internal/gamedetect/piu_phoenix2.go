@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -266,7 +267,8 @@ func (det piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, oc
 			res.Plates[i] = newPlateReading(plateMatch[i], hasPlate[i], stageTexts[plateSpec.Key])
 		}
 		scores := make(map[string]int, 2)
-		readSide := func(isRival bool, chartSpec, scoreSpec RegionSpec) {
+		var gains [2]int
+		readSide := func(side int, isRival bool, chartSpec, scoreSpec RegionSpec) {
 			if isRival && !includeDebug {
 				return
 			}
@@ -279,9 +281,20 @@ func (det piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, oc
 				stageTexts[scoreSpec.Key] = strconv.Itoa(scores[scoreSpec.Key])
 			}
 			stageDebugSpecs = append(stageDebugSpecs, chartSpec, scoreSpec)
+
+			gains[side-1] = readScoreGain(frame, side-1)
+			gainSpec := scoreGains[side-1].spec(fmt.Sprintf("p%d_gain", side), fmt.Sprintf("P%d Upscore", side))
+			if gains[side-1] > 0 {
+				stageTexts[gainSpec.Key] = fmt.Sprintf("+%d", gains[side-1])
+			}
+			pumbilitySpec := pumbilities[side-1].spec(fmt.Sprintf("p%d_pumbility", side), fmt.Sprintf("P%d Pumbility", side))
+			if v := readPumbility(frame, side-1); v >= 0 {
+				stageTexts[pumbilitySpec.Key] = fmt.Sprintf("%d.%02d", v/100, v%100)
+			}
+			stageDebugSpecs = append(stageDebugSpecs, gainSpec, pumbilitySpec)
 		}
-		readSide(p1Rival, piuPhoenix2Regions.P1Chart, piuPhoenix2Regions.P1Score)
-		readSide(p2Rival, piuPhoenix2Regions.P2Chart, piuPhoenix2Regions.P2Score)
+		readSide(1, p1Rival, piuPhoenix2Regions.P1Chart, piuPhoenix2Regions.P1Score)
+		readSide(2, p2Rival, piuPhoenix2Regions.P2Chart, piuPhoenix2Regions.P2Score)
 
 		title := CleanSongTitle(stageTexts[piuPhoenix2Regions.SongTitle.Key])
 		var songPlayers []DetectedSongPlayer
@@ -300,6 +313,7 @@ func (det piuPhoenix2Detector) Detect(ctx context.Context, frame image.Image, oc
 
 					HasPlate: hasPlate[side-1],
 					Plate:    parsePlate(stageTexts[plateSpec.Key]),
+					Upscore:  gains[side-1] > 0 && gains[side-1] <= score,
 				})
 			}
 		}
@@ -479,8 +493,13 @@ func (piuPhoenix2Detector) ReadResult(frame image.Image) [2]ResultSide {
 	var sides [2]ResultSide
 	for i, spec := range []RegionSpec{piuPhoenix2Regions.P1Score, piuPhoenix2Regions.P2Score} {
 		sides[i] = ResultSide{
-			Score:    readPIUScore(cropNormalized(frame, spec)),
-			HasPlate: plateTemplates[i].matchContrast(frame, plateContrastMin) >= screenMatchMin,
+			Score:     readPIUScore(cropNormalized(frame, spec)),
+			HasPlate:  plateTemplates[i].matchContrast(frame, plateContrastMin) >= screenMatchMin,
+			Pumbility: readPumbility(frame, i),
+		}
+		// A first score counts as a gain of all its points.
+		if gain := readScoreGain(frame, i); gain <= sides[i].Score {
+			sides[i].ScoreGain = gain
 		}
 	}
 	return sides
