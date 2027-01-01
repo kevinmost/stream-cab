@@ -149,6 +149,7 @@ export function PlayerView({
     [sortedClips],
   );
   const showSourceFilter = hasAutoSavedClips || clipFilter.source !== "all";
+  const showGainFilter = hasAutoSavedClips || clipFilter.gain !== "all";
   const showOutcomeFilter = hasFailedClips || hasAutoSavedClips || clipFilter.outcome !== "all";
   const showCabFilter = cabs.length > 1 || Boolean(clipFilter.cabID);
   const showClipFilterBar = sortedClips.length > 1 || clipFilterActive;
@@ -369,7 +370,7 @@ export function PlayerView({
               ) : null}
             </div>
 
-            {showSourceFilter || showOutcomeFilter || showCabFilter || clipFilterActive ? (
+            {showSourceFilter || showGainFilter || showOutcomeFilter || showCabFilter || clipFilterActive ? (
               <div className="flex flex-wrap items-center gap-2">
                 {showSourceFilter ? (
                   <Segmented
@@ -380,6 +381,19 @@ export function PlayerView({
                       { value: "all", label: "All" },
                       { value: "auto", label: "Auto" },
                       { value: "manual", label: "Manual" },
+                    ]}
+                  />
+                ) : null}
+
+                {showGainFilter ? (
+                  <Segmented
+                    label="Filter clips by upscore or Pumbility gain"
+                    value={clipFilter.gain}
+                    onChange={(gain) => updateClipFilter((prev) => ({ ...prev, gain }))}
+                    options={[
+                      { value: "all", label: "All" },
+                      { value: "upscore", label: "Upscore" },
+                      { value: "pumbility", label: "Pumbility gain" },
                     ]}
                   />
                 ) : null}

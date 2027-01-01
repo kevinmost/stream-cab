@@ -3,6 +3,7 @@ import type { ClipItem } from "../types";
 import {
   DEFAULT_CLIP_FILTER,
   DEFAULT_SONG_FILTER,
+  type GainFilter,
   type TimelineSongFilterItem,
   clipOutcome,
   filterClips,
@@ -89,6 +90,7 @@ describe("clip filters", () => {
     expect(hasActiveClipFilter({ ...DEFAULT_CLIP_FILTER, query: "   " })).toBe(false);
     expect(hasActiveClipFilter({ ...DEFAULT_CLIP_FILTER, query: "gargoyle" })).toBe(true);
     expect(hasActiveClipFilter({ ...DEFAULT_CLIP_FILTER, source: "auto" })).toBe(true);
+    expect(hasActiveClipFilter({ ...DEFAULT_CLIP_FILTER, gain: "upscore" })).toBe(true);
     expect(hasActiveClipFilter({ ...DEFAULT_CLIP_FILTER, outcome: "failed" })).toBe(true);
     expect(hasActiveClipFilter({ ...DEFAULT_CLIP_FILTER, cabID: "cab-1" })).toBe(true);
   });
@@ -143,6 +145,20 @@ describe("clip filters", () => {
     ]);
   });
 
+  it("filters by upscore and Pumbility gain", () => {
+    const withGains = [
+      ...clips,
+      makeClip({ id: "upscore", upscore: true }),
+      makeClip({ id: "pumbility", pumbility_up: true }),
+      makeClip({ id: "both", upscore: true, pumbility_up: true }),
+    ];
+    const ids = (gain: GainFilter) =>
+      filterClips(withGains, { ...DEFAULT_CLIP_FILTER, gain }).map((c) => c.id);
+    expect(ids("upscore")).toEqual(["upscore", "both"]);
+    expect(ids("pumbility")).toEqual(["pumbility", "both"]);
+    expect(ids("all")).toHaveLength(withGains.length);
+  });
+
   it("filters by outcome, leaving out clips without one", () => {
     const withUnknown = [...clips, makeClip({ id: "unknown", title: "Saturday set" })];
     expect(filterClips(withUnknown, { ...DEFAULT_CLIP_FILTER, outcome: "failed" }).map((c) => c.id)).toEqual([
@@ -164,6 +180,7 @@ describe("clip filters", () => {
     const combined = filterClips(clips, {
       query: "phoenix",
       source: "auto",
+      gain: "all",
       outcome: "failed",
       cabID: "cab-2",
     });
@@ -172,6 +189,7 @@ describe("clip filters", () => {
     const emptyCombined = filterClips(clips, {
       query: "phoenix",
       source: "auto",
+      gain: "all",
       outcome: "failed",
       cabID: "cab-1",
     });

@@ -2,6 +2,7 @@ import type { ClipItem, ClipResult, DVRSongItem, DVRSongPlayer } from "../types"
 import { CLIP_CHART, CLIP_SCORE } from "./hub";
 
 export type ClipSourceFilter = "all" | "auto" | "manual";
+export type GainFilter = "all" | "upscore" | "pumbility";
 export type OutcomeFilter = "all" | "passed" | "failed";
 export type ChartModeFilter = "all" | "singles" | "doubles";
 export type SongOutcome = "passed" | "failed" | "ended_early" | "";
@@ -9,6 +10,7 @@ export type SongOutcome = "passed" | "failed" | "ended_early" | "";
 export interface ClipFilterState {
   query: string;
   source: ClipSourceFilter;
+  gain: GainFilter;
   outcome: OutcomeFilter;
   cabID: string;
 }
@@ -16,6 +18,7 @@ export interface ClipFilterState {
 export const DEFAULT_CLIP_FILTER: ClipFilterState = {
   query: "",
   source: "all",
+  gain: "all",
   outcome: "all",
   cabID: "",
 };
@@ -68,6 +71,7 @@ export function hasActiveClipFilter(state: ClipFilterState): boolean {
   return (
     Boolean(state.query.trim()) ||
     state.source !== "all" ||
+    state.gain !== "all" ||
     state.outcome !== "all" ||
     Boolean(state.cabID)
   );
@@ -98,7 +102,10 @@ export function clipOutcome(clip: Pick<ClipItem, "status" | "title" | "result">)
 }
 
 export function filterClips<
-  T extends Pick<ClipItem, "title" | "cab_id" | "cab_name" | "auto_saved" | "status" | "result">,
+  T extends Pick<
+    ClipItem,
+    "title" | "cab_id" | "cab_name" | "auto_saved" | "status" | "result" | "upscore" | "pumbility_up"
+  >,
 >(clips: readonly T[], state: ClipFilterState): T[] {
   if (!hasActiveClipFilter(state)) {
     return clips.slice();
@@ -108,6 +115,8 @@ export function filterClips<
     if (state.cabID && clip.cab_id !== state.cabID) return false;
     if (state.source === "auto" && !clip.auto_saved) return false;
     if (state.source === "manual" && clip.auto_saved) return false;
+    if (state.gain === "upscore" && !clip.upscore) return false;
+    if (state.gain === "pumbility" && !clip.pumbility_up) return false;
     if (state.outcome !== "all" && clipOutcome(clip) !== state.outcome) return false;
     if (tokens.length > 0) {
       const haystack = `${clip.title || ""} ${clip.cab_name || ""}`;
